@@ -56,8 +56,8 @@ PCI IDs (from live `lspci -nn`):
 
 | Subsystem | Device | Details |
 | --- | --- | --- |
-| Wi-Fi | Qualcomm FastConnect 7800 Wi-Fi 7 HBS | MAC `00:D6:CB:98:03:95`, interface `WLAN` |
-| Bluetooth | Qualcomm FastConnect 7800 Dual Bluetooth Adapter | PAN MAC `00:D6:CB:97:EA:1D` |
+| Wi-Fi | Qualcomm FastConnect 7800 Wi-Fi 7 HBS | MAC `XX:XX:XX:XX:XX:01` (redacted), interface `WLAN` |
+| Bluetooth | Qualcomm FastConnect 7800 Dual Bluetooth Adapter | PAN MAC `XX:XX:XX:XX:XX:02` (redacted) |
 | Audio | Qualcomm Aqstic Audio Adapter Device | `ACPI\QCOM0D04\0` (BT ACX transport) |
 | Camera | PC Camera | `USB\VID_1BCF&PID_28C4&MI_00` |
 | Biometric | Realtek Moc Fingerprint | `USB\VID_3274&PID_9003` |

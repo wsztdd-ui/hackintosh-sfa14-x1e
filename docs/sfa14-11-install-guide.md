@@ -19,7 +19,7 @@ End-to-end steps and fixes for running native macOS 27.3 (`26C62`) via `sqlsec/S
 
 | Partition | LBA Range | Size | Type / Role |
 | --- | --- | --- | --- |
-| `nvme0n1p1` | `2048..1230847` | `600 MiB` | FAT32 ESP (`3850-1617`, `/boot/efi`) |
+| `nvme0n1p1` | `2048..1230847` | `600 MiB` | FAT32 ESP (`XXXX-XXXX`, `/boot/efi`) |
 | `nvme0n1p2` | `1230848..5425151` | `2.00 GiB` | ext4 (`/boot`) |
 | `nvme0n1p3` | `5425152..424855551` | `200.00 GiB` | Btrfs (`/`, `/home`) |
 | `nvme0n1p4` | `424855552..1999382527` | `750.79 GiB` | Apple APFS `macOS` (`7C3457EF-0000-11AA-AA11-00306543ECAC`) |
@@ -124,7 +124,7 @@ Because `efibootmgr` reports `EFI variables are not supported on this system` on
 menuentry "macOS (UniXNU / Snapdragon X Elite)" --class macosx {
     insmod part_gpt
     insmod fat
-    search --no-floppy --fs-uuid --set=root 3850-1617
+    search --no-floppy --fs-uuid --set=root XXXX-XXXX   # replace with your ESP UUID (blkid)
     chainloader /EFI/UniXNU/UniXNU.efi
 }
 ```
@@ -173,7 +173,7 @@ Run on the Mac (uses `sudo` for APFS ownership):
 ```bash
 bash ./scripts/install-metal-bundles.sh
 ```
-This installs into `Data` volume (`EB6520AA-DD8F-4685-BA16-D15081854313`):
+This installs into the `Data` volume (`<Data-Volume-UUID>`, redacted):
 - `/Library/GPUBundles/XnuCpuMetal.bundle` (`root:wheel`)
 - `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` (`root:wheel`, strictly codesigned)
 - `/Library/GPUBundles/NativeAdrenoMetal.publish` (`0644 root:wheel`)
@@ -224,7 +224,7 @@ All board-specific modifications are tracked cleanly in this repository under `p
 - **macOS 27.3 (`26C62`)**, 12 cores, `2560x1600 @ 60 Hz`, `NativeAdrenoMetalV2`, `X1EBacklight`, Wi-Fi (`en0` via `x1e-wpa_supplicant`).
 - **USB-A Ports & External USB 3.0 Storage (`0x0A400000`, `usb_mp`):** Fixed with patches `0004` (align `kControllers[]` so `usb-host1` = `0x0A600000` / `bus 2` and `usb-host2` = `0x0A400000` / `bus 3`), `0005` (multi-port `regWrite32` U3-suspend block & `usbU3GuardianThread` for 4-port `usb_mp`), and `0006` (`X1EHubResume::child()` root ports `1..8`). Both internal Genesys hubs (`05e3:0610` USB 2.1 + `05e3:0626` USB 3.1) and external USB 3.0 disks (`/dev/disk3`) enumerate and mount cleanly.
 - **Audio Auto-Start (`org.sfa14.audio.plist`):** Installed on `sfa14-mac`; 4× WSA8845 speakers + VA DMIC auto-start at boot (`st=70 err=0 gpr(st=0x0)`).
-- **Bluetooth (WCN7850):** `org.x1e.bluetool` (`x1e-bluetool`) + `com.apple.bluetoothd` enabled (`com.apple.BlueTool` disabled); controller `On` (`12:D1:54:E1:00:03`), persists across reboot, pairs/connects A2DP headphones.
+- **Bluetooth (WCN7850):** `org.x1e.bluetool` (`x1e-bluetool`) + `com.apple.bluetoothd` enabled (`com.apple.BlueTool` disabled); controller `On` (`XX:XX:XX:XX:XX:03`, redacted), persists across reboot, pairs/connects A2DP headphones.
 - **Battery Charge Limit (80%):** `/Library/LaunchDaemons/org.sfa14.batterylimit.plist` sets `debug.x1e_batt_limit=8075`, persists across reboot.
 - **Power Profile & Control App:** `/Library/LaunchDaemons/org.sfa14.powerprofile.plist` and `SFA14 Control` v1.1.0 (`/Applications/SFA14 Control.app`).
 
