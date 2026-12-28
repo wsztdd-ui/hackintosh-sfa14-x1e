@@ -1,0 +1,38 @@
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -26,6 +26,8 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ #include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
+ #include <sys/kernel.h>
+ #include <sys/kernel_types.h>
+ #include <sys/sysproto.h>
+@@ -265,8 +267,24 @@
+ 
+ 		break;
+ 
+-	default:
+-		return ENOTSUP;
++	default: {
++        /* DEVELOPMENT only. Once per opcode bucket for Core Audio.
++         * No user pointers, content, thread IDs or return-value changes. */
++#if DEVELOPMENT
++        static uint32_t seen;
++        uint32_t bit = 1u << (operation < 31u ? operation : 31u);
++        if (!(__atomic_load_n(&seen, __ATOMIC_RELAXED) & bit)) {
++            char comm[32] = {0};
++            proc_name(proc_pid(p), comm, sizeof(comm));
++            if (strcmp(comm, "coreaudiod") == 0 &&
++                !(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit)) {
++                printf("[sfa14-wi] unsupported op=%u len=%llu\n",
++                    (unsigned)operation, (unsigned long long)uap->len);
++            }
++        }
++#endif
++        return ENOTSUP;
++    }
+ 	}
+ 
+ 	return error;

@@ -1,0 +1,351 @@
+diff --git a/tools/stage1-kc/kc-keep-x1e.txt b/tools/stage1-kc/kc-keep-x1e.txt
+index 8a4e1f2..f2999a4 100644
+--- a/tools/stage1-kc/kc-keep-x1e.txt
++++ b/tools/stage1-kc/kc-keep-x1e.txt
+@@ -56,3 +56,5 @@ com.apple.driver.AppleHIDMouse
+ com.apple.driver.AppleUSBHIDMouse
+ com.apple.driver.AppleHIDKeyboard
+ com.apple.driver.FairPlayIOKit
++# USB UVC 摄像头内核桥接（供 UVCAssistant 枚举内置/外置 UVC 摄像头）
++com.apple.UVCService
+diff --git a/tools/stage1-kc/native-bt/X1EBluetooth.cpp b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+index 6d1d77d..cd05b65 100644
+--- a/tools/stage1-kc/native-bt/X1EBluetooth.cpp
++++ b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+@@ -987,7 +987,19 @@ public:
+ 
+         if (gBt.mode >= 4) {
+             publishBluetoothService();
+-            x1e_bt_tty_init(btTtyWakeCb, btTtyOpenCb, btlogC, nullptr);
++            auto *ttyRx = static_cast<uint8_t *>(IOMallocData(X1E_BT_TTY_FIFO_SIZE));
++            auto *ttyTx = static_cast<uint8_t *>(IOMallocData(X1E_BT_TTY_FIFO_SIZE));
++            if (ttyRx && ttyTx) {
++                memset(ttyRx, 0, X1E_BT_TTY_FIFO_SIZE);
++                memset(ttyTx, 0, X1E_BT_TTY_FIFO_SIZE);
++                x1e_bt_tty_init(btTtyWakeCb, btTtyOpenCb, btlogC, nullptr, ttyRx, ttyTx);
++            } else {
++                if (ttyRx)
++                    IOFreeData(ttyRx, X1E_BT_TTY_FIFO_SIZE);
++                if (ttyTx)
++                    IOFreeData(ttyTx, X1E_BT_TTY_FIFO_SIZE);
++                x1ebt_log("failed to allocate TTY FIFOs\n");
++            }
+         }
+ 
+         thread_t th = THREAD_NULL;
+diff --git a/tools/stage1-kc/native-bt/X1EBtTty.c b/tools/stage1-kc/native-bt/X1EBtTty.c
+index 78f3226..94403e8 100644
+--- a/tools/stage1-kc/native-bt/X1EBtTty.c
++++ b/tools/stage1-kc/native-bt/X1EBtTty.c
+@@ -78,11 +78,11 @@ static struct {
+     struct bt_termios64 termios;
+     uint32_t speed;
+ 
+-    uint8_t rx[X1E_BT_TTY_FIFO_SIZE];
++    uint8_t *rx;
+     uint32_t rx_head;
+     uint32_t rx_len;
+ 
+-    uint8_t tx[X1E_BT_TTY_FIFO_SIZE];
++    uint8_t *tx;
+     uint32_t tx_head;
+     uint32_t tx_len;
+ 
+@@ -177,7 +177,7 @@ static void tty_wake_writers_locked(void)
+ 
+ static int tty_io_status_locked(void)
+ {
+-    if (!g_tty.open || g_tty.closing)
++    if (!g_tty.open || g_tty.closing || !g_tty.rx || !g_tty.tx)
+         return ENXIO;
+     if (g_tty.boot_state < 0)
+         return EAGAIN;
+@@ -187,6 +187,10 @@ static int tty_io_status_locked(void)
+ static int bt_tty_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
+ {
+     lck_mtx_lock(&g_tty_lock);
++    if (!g_tty.rx || !g_tty.tx) {
++        lck_mtx_unlock(&g_tty_lock);
++        return ENOMEM;
++    }
+     if (g_tty.open) {
+         lck_mtx_unlock(&g_tty_lock);
+         return EBUSY;
+@@ -492,8 +496,13 @@ static void tty_node_thread(void *ctx __unused, wait_result_t wr __unused)
+ int x1e_bt_tty_init(void (*wake_cb)(void *ctx),
+                     void (*open_cb)(void *ctx, uint32_t open_gen),
+                     void (*log_cb)(void *ctx, const char *fmt, ...),
+-                    void *ctx)
++                    void *ctx,
++                    uint8_t *rx_buf,
++                    uint8_t *tx_buf)
+ {
++    if (!rx_buf || !tx_buf)
++        return ENOMEM;
++
+     if (!__atomic_load_n(&g_tty_inited, __ATOMIC_ACQUIRE)) {
+         g_tty_grp = lck_grp_alloc_init("x1e.bt.tty", LCK_GRP_ATTR_NULL);
+         lck_mtx_init(&g_tty_lock, g_tty_grp, LCK_ATTR_NULL);
+@@ -505,6 +514,8 @@ int x1e_bt_tty_init(void (*wake_cb)(void *ctx),
+     g_tty.open_cb = open_cb;
+     g_tty.log_cb = log_cb;
+     g_tty.cb_ctx = ctx;
++    g_tty.rx = rx_buf;
++    g_tty.tx = tx_buf;
+     lck_mtx_unlock(&g_tty_lock);
+ 
+     if (!tty_make_node_once()) {
+@@ -554,7 +565,7 @@ size_t x1e_bt_tty_rx_space(void)
+     if (!g_tty_inited)
+         return 0;
+     lck_mtx_lock(&g_tty_lock);
+-    size_t sp = (g_tty.open && !g_tty.closing && !g_tty.boot_state)
++    size_t sp = (g_tty.open && !g_tty.closing && !g_tty.boot_state && g_tty.rx)
+                     ? (X1E_BT_TTY_FIFO_SIZE - g_tty.rx_len)
+                     : 0u;
+     lck_mtx_unlock(&g_tty_lock);
+@@ -566,7 +577,7 @@ size_t x1e_bt_tty_rx_push(const uint8_t *data, size_t len)
+     if (!g_tty_inited || !data || !len)
+         return 0;
+     lck_mtx_lock(&g_tty_lock);
+-    if (!g_tty.open || g_tty.closing || g_tty.boot_state) {
++    if (!g_tty.open || g_tty.closing || g_tty.boot_state || !g_tty.rx) {
+         g_tty.rx_dropped += len;
+         lck_mtx_unlock(&g_tty_lock);
+         return 0;
+@@ -596,6 +607,10 @@ size_t x1e_bt_tty_tx_pop(uint8_t *out, size_t max_len)
+     if (!g_tty_inited || !out || !max_len)
+         return 0;
+     lck_mtx_lock(&g_tty_lock);
++    if (!g_tty.tx) {
++        lck_mtx_unlock(&g_tty_lock);
++        return 0;
++    }
+     uint32_t n = (uint32_t)(g_tty.tx_len < max_len ? g_tty.tx_len : max_len);
+     if (n) {
+         tty_fifo_get(g_tty.tx, &g_tty.tx_head, &g_tty.tx_len, out, n);
+diff --git a/tools/stage1-kc/native-bt/X1EBtTty.h b/tools/stage1-kc/native-bt/X1EBtTty.h
+index bdf0eca..2fb0f61 100644
+--- a/tools/stage1-kc/native-bt/X1EBtTty.h
++++ b/tools/stage1-kc/native-bt/X1EBtTty.h
+@@ -35,7 +35,9 @@ struct x1e_bt_tty_stats {
+ int x1e_bt_tty_init(void (*wake_cb)(void *ctx),
+                     void (*open_cb)(void *ctx, uint32_t open_gen),
+                     void (*log_cb)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3))),
+-                    void *ctx);
++                    void *ctx,
++                    uint8_t *rx_buf,
++                    uint8_t *tx_buf);
+ 
+ void x1e_bt_tty_set_ready(int err_errno, uint32_t baud);
+ bool x1e_bt_tty_is_open(void);
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index e73d4b8..b06e9de 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -9961,7 +9961,8 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+             st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
+         if ((opts & kMirOptScale) && !dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay))
+             opts &= ~kMirOptScale;
+-        if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
++        if ((extend || st->mode.pclkKhz > 300000u || st->mode.hdisplay > 2048u) &&
++            (opts & kMirOptScale) && (opts & kMirOptSplit) &&
+             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
+         const uint32_t control = mirrorCtl(opts);
+         const uint32_t internalFetch = fDpuMdp[(kMdpCtl0 + kCtlFetchActive) / 4u];
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index 57d48ee..c711168 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -1616,11 +1616,38 @@ struct MirrorReport {
+     uint32_t lmOp = 0, intfCfg = 0, panelFmt = 0;
+ };
+ 
++static inline bool dpuMirrorFitBox(uint32_t width, uint32_t height, uint32_t targetWidth, uint32_t targetHeight,
++                                   uint32_t &fitW, uint32_t &fitH, uint32_t &padX, uint32_t &padY)
++{
++    if (!width || !height || !targetWidth || !targetHeight || width > 5120u || height > 4096u ||
++        targetWidth > 2560u || targetHeight > 4096u)
++        return false;
++    const uint64_t lhs = uint64_t(width) * targetHeight;
++    const uint64_t rhs = uint64_t(height) * targetWidth;
++    if (lhs == rhs) {
++        fitW = targetWidth;
++        fitH = targetHeight;
++        padX = 0u;
++        padY = 0u;
++    } else if (lhs < rhs) {
++        fitH = targetHeight;
++        fitW = static_cast<uint32_t>((uint64_t(targetHeight) * width) / height) & ~31u;
++        padX = (targetWidth - fitW) / 2u;
++        padY = 0u;
++    } else {
++        fitW = targetWidth;
++        fitH = static_cast<uint32_t>((uint64_t(targetWidth) * height) / width) & ~1u;
++        padX = 0u;
++        padY = (targetHeight - fitH) / 2u;
++    }
++    return fitW >= 64u && fitH >= 64u && width >= fitW && width <= 2u * fitW &&
++           height >= fitH && height <= 2u * fitH;
++}
++
+ static inline bool dpuMirrorFit(uint32_t width, uint32_t height, uint32_t targetWidth, uint32_t targetHeight)
+ {
+-    return width && height && targetWidth && targetHeight && width <= 5120u && height <= 4096u &&
+-           targetWidth <= 2560u && targetHeight <= 4096u && width >= targetWidth && width <= 2u * targetWidth &&
+-           width * targetHeight == height * targetWidth;
++    uint32_t fitW = 0u, fitH = 0u, padX = 0u, padY = 0u;
++    return dpuMirrorFitBox(width, height, targetWidth, targetHeight, fitW, fitH, padX, padY);
+ }
+ 
+ static inline void dpuMirrorScaler(volatile uint32_t *mdp, uint32_t pipe, uint32_t source, uint32_t target)
+@@ -1712,6 +1739,8 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
+     const uint32_t outputSize = mdp[(kMdpVig3 + kSsppOutSize) / 4u];
+     const uint32_t halves = (opts & kMirOptDualFetch) ? 2u : 1u;
+     const uint32_t offset = mdp[((halves == 2u ? kMdpVig2 : kMdpVig3) + kSsppSrcXy) / 4u];
++    const uint32_t destOrigin = mdp[((halves == 2u ? kMdpVig2 : kMdpVig3) + kSsppOutXy) / 4u];
++    const uint32_t destOx = destOrigin & 0xffffu, destOy = destOrigin >> 16;
+     const uint32_t srcWidth = (sourceSize & 0xffffu) * halves, srcHeight = sourceSize >> 16;
+     const uint32_t width = (outputSize & 0xffffu) * halves, height = outputSize >> 16;
+     if (!srcWidth || !srcHeight || !width || !height) return;
+@@ -1722,17 +1751,19 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
+     const uint32_t glyphWidth = glyph & 0xffffu, glyphHeight = glyph >> 16;
+     const uint32_t clipLeft = left < 0 ? uint32_t(-left) : 0u;
+     const uint32_t clipTop = top < 0 ? uint32_t(-top) : 0u;
+-    const uint32_t destLeft = left <= 0 ? 0u : (uint32_t(left) * width) / srcWidth;
+-    const uint32_t destTop = top <= 0 ? 0u : (uint32_t(top) * height) / srcHeight;
++    const uint32_t destLeft = destOx + (left <= 0 ? 0u : (uint32_t(left) * width) / srcWidth);
++    const uint32_t destTop = destOy + (top <= 0 ? 0u : (uint32_t(top) * height) / srcHeight);
+     const bool show = (mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] & 1u) &&
+         glyphWidth <= 128u && glyphHeight <= 128u && clipLeft < glyphWidth && clipTop < glyphHeight &&
+-        destLeft < width && destTop < height;
++        destLeft < destOx + width && destTop < destOy + height;
+     const uint32_t active = mdp[control + kCtlFetchActive / 4u];
+     const bool staged = (active & 2u) != 0;
+     if (!show && !staged) return;
+     if (show) {
+-        const uint32_t span = glyphWidth - clipLeft < width - destLeft ? glyphWidth - clipLeft : width - destLeft;
+-        const uint32_t rows = glyphHeight - clipTop < height - destTop ? glyphHeight - clipTop : height - destTop;
++        const uint32_t remW = (destOx + width) - destLeft;
++        const uint32_t remH = (destOy + height) - destTop;
++        const uint32_t span = glyphWidth - clipLeft < remW ? glyphWidth - clipLeft : remW;
++        const uint32_t rows = glyphHeight - clipTop < remH ? glyphHeight - clipTop : remH;
+         const uint32_t size = (rows << 16) | span;
+         if (!staged) {
+             outer[kSsppClkCtrl / 4u] = inner[kSsppClkCtrl / 4u];
+@@ -1786,7 +1817,9 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
+     }
+     const uint32_t imgW = rep.imgSize & 0xFFFFu, imgH = rep.imgSize >> 16;
+     dpuMirrorCrop(imgW, imgH, m.hdisplay, m.vdisplay, !(opts & kMirOptCropOrigin), rep.sx, rep.sy, rep.w, rep.h);
+-    const bool scale = !dma && (opts & kMirOptScale) && dpuMirrorFit(imgW, imgH, m.hdisplay, m.vdisplay);
++    uint32_t fitW = 0u, fitH = 0u, padX = 0u, padY = 0u;
++    const bool scale = !dma && (opts & kMirOptScale) &&
++        dpuMirrorFitBox(imgW, imgH, m.hdisplay, m.vdisplay, fitW, fitH, padX, padY);
+     if (scale) {
+         rep.sx = rep.sy = 0u;
+         rep.w = imgW;
+@@ -1794,9 +1827,10 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
+     }
+     const uint32_t pipeCount = dual ? 2u : 1u;
+     const uint32_t srcWidth = rep.w / pipeCount;
+-    const uint32_t dstWidth = (scale ? m.hdisplay : rep.w) / pipeCount;
++    const uint32_t dstWidth = (scale ? fitW : rep.w) / pipeCount;
++    const uint32_t dstHeight = scale ? fitH : rep.h;
+     const uint32_t srcSize = (rep.h << 16) | srcWidth;
+-    const uint32_t outSize = ((scale ? uint32_t(m.vdisplay) : rep.h) << 16) | dstWidth;
++    const uint32_t outSize = (dstHeight << 16) | dstWidth;
+     for (uint32_t part = 0; !borderOnly && part < pipeCount; ++part) {
+         const uint32_t pipe = dma ? kMdpDma1 : (dual && !part ? kMdpVig2 : kMdpVig3);
+         W(pipe + kSsppClkCtrl, R(kMdpVig0 + kSsppClkCtrl));
+@@ -1807,7 +1841,9 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
+         W(pipe + kSsppImgSize, rep.imgSize);
+         W(pipe + kSsppSrcXy, (rep.sy << 16) | (rep.sx + part * srcWidth));
+         W(pipe + kSsppOutSize, outSize);
+-        W(pipe + kSsppOutXy, part * dstWidth);
++        const uint32_t outX = scale ? (padX + part * dstWidth) : (part * dstWidth);
++        const uint32_t outY = scale ? padY : 0u;
++        W(pipe + kSsppOutXy, (outY << 16) | outX);
+         if (!dma) dpuMirrorScaler(mdp, pipe, srcSize, outSize);
+         for (uint32_t c = 0; c < 3u; ++c) {            /* SW pixel extension: none, fetch the rectangle */
+             W(pipe + 0x100u + 0x10u * c, 0u);
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 5644cac..c45785c 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -943,7 +943,8 @@ void testDpuMirror()
+     assert(mdp[(kMdpIntf0 + kIntfTimingEn) / 4] == 0u && mdp[(kMdpCtl2 + kCtlIntfActive) / 4] == 0u);
+     assert((mdp[(kMdpCtl2 + kCtlFlush) / 4] & (1u << 17)) != 0u);
+     assert(dpuMirrorFit(2944, 1840, 2560, 1600));
+-    assert(!dpuMirrorFit(2944, 1840, 2560, 1440));
++    assert(dpuMirrorFit(2944, 1840, 2560, 1440));
++    assert(!dpuMirrorFit(2944, 1840, 640, 480));
+     assert(!dpuMirrorFit(2944, 1840, 0, 0));
+     const uint32_t flags = kMirOptSplit | kMirOptOpaque | kMirOptMisr | kMirOptScale;
+     dpuMirrorEnable(mdp, vbif, m, flags, rep);
+@@ -1250,6 +1251,58 @@ void testSelectBestFitEdidMode()
+     assert(conn.candidate() == kPortCount && conn.request() == 0u);
+ }
+ 
++void testDpuMirrorFitBox()
++{
++    using namespace x1e_typec_dp;
++    uint32_t fw = 0, fh = 0, px = 0, py = 0;
++
++    /* 2560x1600 -> 2560x1440 (16:10 -> 16:9 pillarbox) */
++    assert(dpuMirrorFitBox(2560u, 1600u, 2560u, 1440u, fw, fh, px, py));
++    assert(fw == 2304u && fh == 1440u && px == 128u && py == 0u);
++    assert(px + fw / 2u == 1280u); /* exact LM_2 | LM_3 seam */
++
++    /* 2560x1600 -> 1920x1080 */
++    assert(dpuMirrorFitBox(2560u, 1600u, 1920u, 1080u, fw, fh, px, py));
++    assert(fw == 1728u && fh == 1080u && px == 96u && py == 0u);
++    assert(px + fw / 2u == 960u);
++
++    /* Exact aspect matches: zero padding */
++    assert(dpuMirrorFitBox(2560u, 1600u, 2560u, 1600u, fw, fh, px, py));
++    assert(fw == 2560u && fh == 1600u && px == 0u && py == 0u);
++    assert(dpuMirrorFitBox(2944u, 1840u, 2560u, 1600u, fw, fh, px, py));
++    assert(fw == 2560u && fh == 1600u && px == 0u && py == 0u);
++
++    /* Verify dpuMirrorEnable dual-fetch pillarbox placement + dpuMirrorCursor mapping */
++    static uint32_t mdp[0x100000u / 4u];
++    static uint32_t vbif[0x400u / 4u];
++    memset(mdp, 0, sizeof(mdp));
++    memset(vbif, 0, sizeof(vbif));
++    mdp[(kMdpVig0 + kSsppImgSize) / 4u] = (1600u << 16) | 2560u;
++    mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] = 1u; /* internal cursor active */
++    const uint32_t flags = kMirOptSplit | kMirOptOpaque | kMirOptScale | kMirOptDualFetch | kMirOptCursor | kMirOptCtl1;
++    VideoMode m{};
++    m.hdisplay = 2560u; m.vdisplay = 1440u;
++    m.htotal = 2720u; m.vtotal = 1481u; m.pclkKhz = 301870u;
++    MirrorReport rep{};
++    dpuMirrorEnable(mdp, vbif, m, flags, rep, kDpPorts[2]);
++    assert(rep.sx == 0u && rep.sy == 0u && rep.w == 2560u && rep.h == 1600u);
++    assert(mdp[(kMdpVig2 + kSsppOutXy) / 4u] == 128u);
++    assert(mdp[(kMdpVig2 + kSsppOutSize) / 4u] == ((1440u << 16) | 1152u));
++    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4u] == 1280u);
++    assert(mdp[(kMdpVig3 + kSsppOutSize) / 4u] == ((1440u << 16) | 1152u));
++
++    /* Cursor at (0,0) -> (128,0) */
++    mdp[(0x24000u + kSsppOutSize) / 4u] = (32u << 16) | 32u;
++    mdp[(0x24000u + kSsppOutXy) / 4u] = 0u;
++    dpuMirrorCursor(mdp, flags);
++    assert(mdp[(kMdpDma1 + kSsppOutXy) / 4u] == 128u);
++
++    /* Cursor at center (1280,800) -> (1280,720) */
++    mdp[(0x24000u + kSsppOutXy) / 4u] = (800u << 16) | 1280u;
++    dpuMirrorCursor(mdp, flags);
++    assert(mdp[(kMdpDma1 + kSsppOutXy) / 4u] == ((720u << 16) | 1280u));
++}
++
+ } // namespace
+ 
+ int main()
+@@ -1279,6 +1332,7 @@ int main()
+     testVideoStreamMath();
+     testSelectBestFitEdidMode();
+     testDpuMirror();
++    testDpuMirrorFitBox();
+     testFastMirror();
+     testConnectorSelection();
+     testGeniI2cMock();

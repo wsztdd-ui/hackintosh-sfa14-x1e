@@ -1,0 +1,734 @@
+--- a/tools/stage1-kc/build-kc-x1e.sh
++++ b/tools/stage1-kc/build-kc-x1e.sh
+@@ -614,7 +614,11 @@
+ # xhci-abi.py renders every slot it does not gate as opaque. X1EUsbXhci also overrides slots 418 / 420, whose
+ # real symbols in abi-26C5035r-mac17j.json are __ZN12AppleUSBXHCI9regRead32Eyj / __ZN12AppleUSBXHCI10regWrite32Eyjj
+ # (PORTSC filtering for the Type-C ports): name them here instead of in a hand-edited header.
+-for opaque, named in (("virtual void opaque418_122748();", "virtual uint32_t regRead32(uint64_t, uint32_t);"),
++for opaque, named in (("#include <IOKit/IOService.h>", "#include <IOKit/IOService.h>\nclass AppleUSBXHCIEndpoint; class AppleUSBXHCICommandRing; class AppleUSBXHCIInterrupter; class AppleUSBXHCITransferRing; class AppleUSBXHCIIsochronousTransferRing; class IOMapper;"),
++                      ("virtual void opaque409_224373();", "virtual AppleUSBXHCITransferRing *createTransferRing(AppleUSBXHCIEndpoint *, uint32_t);"),
++                      ("virtual void opaque410_247684();", "virtual AppleUSBXHCIIsochronousTransferRing *createIsochronousTransferRing(AppleUSBXHCIEndpoint *);"),
++                      ("virtual void opaque412_119455();", "virtual AppleUSBXHCICommandRing *createCommandRing(AppleUSBXHCIInterrupter *, uint32_t, IOMapper *);"),
++                      ("virtual void opaque418_122748();", "virtual uint32_t regRead32(uint64_t, uint32_t);"),
+                       ("virtual void opaque420_269576();", "virtual void regWrite32(uint64_t, uint32_t, uint32_t);")):
+     if usb_abi.count(opaque) == 1:
+         usb_abi = usb_abi.replace(opaque, named)
+@@ -655,7 +659,51 @@
+ redef_file = usb_out / "redefs.txt"
+ redef_file.write_text("".join(redefs))
+ subprocess.check_call(["llvm-objcopy", f"--redefine-syms={redef_file}", str(usb_obj)])
+-print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symbols in {usb_obj.name}")
++# Strict PAC diversity gate for X1EUsbXhci, X1EUsbTransferRing, and X1EUsbIsochTransferRing
++import struct as _st
++_raw = usb_obj.read_bytes()
++_ncmds = _st.unpack_from("<I", _raw, 16)[0]
++_off = 32
++_sects, _syms, _symoff, _nsyms, _stroff = [], {}, 0, 0, 0
++for _ in range(_ncmds):
++    _cmd, _csz = _st.unpack_from("<II", _raw, _off)
++    if _cmd == 0x19:
++        _nsects = _st.unpack_from("<I", _raw, _off + 64)[0]
++        _soff = _off + 72
++        for _ in range(_nsects):
++            _sn = _raw[_soff:_soff+16].split(b"\0")[0].decode()
++            _saddr, _ssz, _sfoff, _, _sreloff, _snrel = _st.unpack_from("<QQIIII", _raw, _soff + 32)
++            _sects.append((_sn, _saddr, _ssz, _sfoff, _sreloff, _snrel))
++            _soff += 80
++    elif _cmd == 0x2:
++        _symoff, _nsyms, _stroff, _ = _st.unpack_from("<IIII", _raw, _off + 8)
++    _off += _csz
++for _i in range(_nsyms):
++    _strx, _, _sect, _, _val = _st.unpack_from("<IBBHQ", _raw, _symoff + _i * 16)
++    _end = _raw.find(b"\0", _stroff + _strx)
++    _syms[_raw[_stroff + _strx:_end].decode("utf-8", "replace")] = (_sect, _val)
++def _check_pac_vtable(vt_sym, expected):
++    assert vt_sym in _syms, f"Missing vtable symbol {vt_sym}"
++    _sect_idx, _val = _syms[vt_sym]
++    _sn, _saddr, _, _sfoff, _sreloff, _snrel = _sects[_sect_idx - 1]
++    _vt_off = _val - _saddr + 16
++    _rel_by_off = {}
++    for _r in range(_snrel):
++        _raddr, _rval = _st.unpack_from("<Ii", _raw, _sreloff + _r * 8)
++        _rtype = (_rval >> 28) & 0xf
++        if _rtype == 11:
++            _auth = _st.unpack_from("<Q", _raw, _sfoff + _raddr)[0]
++            _rel_by_off[_raddr] = (_auth >> 32) & 0xffff
++    for _slot, _want_div in expected.items():
++        _got = _rel_by_off.get(_vt_off + _slot * 8)
++        assert _got == _want_div, f"{vt_sym} slot {_slot} PAC div mismatch: got {hex(_got) if _got is not None else None}, want {hex(_want_div)}"
++_check_pac_vtable("__ZTV10X1EUsbXhci", {409: 0x4233, 410: 0x663c, 412: 0xd667})
++_tr_divs = {39+i: d for i, d in enumerate([0x1828,0x53e9,0x598b,0xbbb5,0x68b0,0x7149,0xf033,0xc2ef,0xdf7d,0x741d,0x448c,0x4fd8,0x5f8c,0x46ad,0xd155,0x4da3,0x2801,0x36af,0x0cfc])}
++_check_pac_vtable("__ZTV18X1EUsbTransferRing", _tr_divs)
++_itr_divs = dict(_tr_divs)
++_itr_divs[58] = 0x66d4
++_check_pac_vtable("__ZTV23X1EUsbIsochTransferRing", _itr_divs)
++print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symbols in {usb_obj.name} (PAC gates OK)")
+ (usb_out / "objects.json").write_text(json.dumps([str(usb_obj)], indent=2) + "\n")
+ (usb_out / "X1EUsbXhci.json").write_text(json.dumps({
+     "name": "X1EUsbXhci",
+@@ -714,6 +762,18 @@
+         "base": "AppleUSBXHCI",
+         "base_kext": "com.apple.driver.usb.AppleUSBXHCI",
+         "slots": 427,
++        "ignore_slots": [16]
++    }, {
++        "class": "X1EUsbTransferRing",
++        "base": "AppleUSBXHCITransferRing",
++        "base_kext": "com.apple.driver.usb.AppleUSBXHCI",
++        "slots": 58,
++        "ignore_slots": [16]
++    }, {
++        "class": "X1EUsbIsochTransferRing",
++        "base": "AppleUSBXHCIIsochronousTransferRing",
++        "base_kext": "com.apple.driver.usb.AppleUSBXHCI",
++        "slots": 59,
+         "ignore_slots": [16]
+     }, {
+         "class": "X1EUsbTouchDevice",
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -2711,7 +2711,17 @@
+ 
+     uint8_t edid[128] = {};
+     uint32_t edidIntr = 0u, edidFailPos = 0u;
+-    const int edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
++    int edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
++    uint8_t sinkCnt = 0u;
++    if (edidRc != 0 && dpcdRc == 0) {
++        uint8_t power = 1u;
++        (void)dpAuxTransfer(dio, kAuxNativeWr, 0x600u, &power, 1u, false);
++        IOSleep(50);
++        (void)dpAuxTransfer(dio, kAuxNativeRd, 0x200u, &sinkCnt, 1u, false);
++        edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
++    } else if (dpcdRc == 0) {
++        (void)dpAuxTransfer(dio, kAuxNativeRd, 0x200u, &sinkCnt, 1u, false);
++    }
+     uint8_t edid1[128] = {};
+     int edid1Rc = -1;
+     if (edidRc == 0 && edid[126] != 0u)
+@@ -2749,10 +2759,10 @@
+     }
+     if (edidOk) st->edidSum = es;
+     snprintf(st->status, sizeof(st->status),
+-             "dp%u ver=0x%x com=0x%x->0x%x phyPd=0x%x->0x%x dpcdRc=%d(intr=0x%x) dpcd=%02x.%02x.%02x.%02x edidRc=%d(intr=0x%x,pos=%u,phyAux=0x%x) ext=%u/%d ok=%d mfg=%s prod=0x%04x name='%s' %ux%u@%u.%03uHz pclk=%ukHz",
++             "dp%u ver=0x%x com=0x%x->0x%x phyPd=0x%x->0x%x dpcdRc=%d(intr=0x%x) dpcd=%02x.%02x.%02x.%02x edidRc=%d(intr=0x%x,pos=%u,phyAux=0x%x,sink=0x%x) ext=%u/%d ok=%d mfg=%s prod=0x%04x name='%s' %ux%u@%u.%03uHz pclk=%ukHz",
+              st->portIndex, dpVer, comModeBefore, comModeAfter, phyPdBefore, phyPdAfter,
+              dpcdRc, dpcdIntr, dpcd[0], dpcd[1], dpcd[2], dpcd[3],
+-             edidRc, edidIntr, edidFailPos, auxSt, edid[126], edid1Rc,
++             edidRc, edidIntr, edidFailPos, auxSt, sinkCnt, edid[126], edid1Rc,
+              edidOk ? 1 : 0, es.mfg, es.product, es.monitorName,
+              es.hActive, es.vActive, es.refreshMilliHz / 1000u, es.refreshMilliHz % 1000u,
+              es.pixelClkKhz);
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbTransferRingABI.h
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EUsbTransferRingABI.h: Clean-room minimal ABI declarations for
++// AppleUSBXHCITransferRing and AppleUSBXHCIIsochronousTransferRing
++// from com.apple.driver.usb.AppleUSBXHCI (macOS 27.3 26C60/26C62).
++//
++// Zero Apple code or private field layout; opaque padding matches the exact
++// MetaClass instance sizes (0x78 and 0x88) and vtable slot order so PAC
++// diversities match the Apple kernel collection identically.
++
++#pragma once
++
++#include <IOKit/IOService.h>
++#include "X1EUsbVirtualIr.hpp"
++
++class AppleUSBXHCI;
++class AppleUSBXHCICommandRing;
++class AppleUSBXHCIEndpoint;
++class AppleUSBXHCIInterrupter;
++class AppleUSBXHCIRequest;
++class IOTimerEventSource;
++class IOMapper;
++
++namespace StandardUSBXHCI {
++struct StandardUSBXHCITRB;
++}
++
++struct X1EAppleXhciTd {
++    x1e_usb_virt::Trb *trbs; // +0x00
++    uint32_t trbCount;       // +0x08
++    uint32_t pad;            // +0x0c
++    uint64_t physAddr;       // +0x10
++    X1EAppleXhciTd *next;    // +0x18
++};
++static_assert(sizeof(X1EAppleXhciTd) == 0x20, "AppleUSBXHCITD prefix layout");
++
++extern "C" X1EAppleXhciTd *x1eXhciReqGetHeadTD(const AppleUSBXHCIRequest *req)
++    __asm("__ZNK19AppleUSBXHCIRequest9getHeadTDEv");
++
++class AppleUSBXHCITransferRing : public OSObject {
++    OSDeclareAbstractStructors(AppleUSBXHCITransferRing)
++    uint8_t _xhciTransferRingPrivate[0x78 - sizeof(OSObject)];
++
++public:
++    void free() override;
++
++    // Slots 39..57 in exact vtable order
++    virtual uint64_t getDequeuePointer();
++    virtual uint32_t getSlotIndex();
++    virtual uint32_t getEndpointIndex();
++    virtual uint32_t getStreamID();
++    virtual IOReturn enqueueRequest(AppleUSBXHCIRequest *request);
++    virtual bool hasRequests(IOService *forClient);
++    virtual IOReturn transferEvent(StandardUSBXHCI::StandardUSBXHCITRB *trb, unsigned long long time);
++    virtual void scavengeRequests();
++    virtual IOReturn abortRequest(int status);
++    virtual IOReturn abortAllRequests(int status, IOService *forClient);
++    virtual void setRefreshDequeuePointer();
++    virtual void refreshDequeuePointer();
++    virtual void adjustTimeout(bool);
++    virtual void destroy();
++    virtual uint64_t getFirstAvailableFrame() const;
++    virtual uint64_t transferStartTime();
++    virtual uint32_t getState() const;
++    virtual bool initWithParameters(AppleUSBXHCI *controller,
++                                    AppleUSBXHCICommandRing *commandRing,
++                                    AppleUSBXHCIEndpoint *endpoint,
++                                    unsigned int streamID);
++    virtual void timeout(IOTimerEventSource *sender);
++};
++static_assert(sizeof(AppleUSBXHCITransferRing) == 0x78, "AppleUSBXHCITransferRing size");
++
++class AppleUSBXHCIIsochronousTransferRing : public AppleUSBXHCITransferRing {
++    OSDeclareAbstractStructors(AppleUSBXHCIIsochronousTransferRing)
++    uint8_t _xhciIsochTransferRingPrivate[0x88 - sizeof(AppleUSBXHCITransferRing)];
++
++public:
++    void free() override;
++
++    IOReturn enqueueRequest(AppleUSBXHCIRequest *request) override;
++    IOReturn transferEvent(StandardUSBXHCI::StandardUSBXHCITRB *trb, unsigned long long time) override;
++    void scavengeRequests() override;
++    IOReturn abortRequest(int status) override;
++    IOReturn abortAllRequests(int status, IOService *forClient) override;
++    uint64_t getFirstAvailableFrame() const override;
++
++    // Slot 58
++    virtual bool initWithParameters(AppleUSBXHCI *controller,
++                                    AppleUSBXHCICommandRing *commandRing,
++                                    AppleUSBXHCIEndpoint *endpoint);
++};
++static_assert(sizeof(AppleUSBXHCIIsochronousTransferRing) == 0x88, "AppleUSBXHCIIsochronousTransferRing size");
+--- a/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
++++ b/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
+@@ -16,11 +16,11 @@
+ 
+ static constexpr uint32_t kVirtRtsOff = 0x1000u;
+ static constexpr uint32_t kVirtIrCount = 3u;
+-static constexpr uint32_t kHwRingTrbs = 256u;
++static constexpr uint32_t kHwRingTrbs = 2048u;
+ static constexpr uint32_t kMaxSlots = 64u;
+ static constexpr uint32_t kMaxDci = 31u;
+-static constexpr uint32_t kMaxScanTrbs = 2048u;
+-static constexpr uint32_t kMaxLinkHops = 8u;
++static constexpr uint32_t kMaxScanTrbs = 8192u;
++static constexpr uint32_t kMaxLinkHops = 512u;
+ 
+ struct Trb {
+     uint64_t param;
+@@ -65,6 +65,7 @@
+     bool initialized = false;
+     bool needResync = false;
+     bool isIsoch = false;
++    bool epTypeKnown = false;
+ };
+ 
+ struct Stats {
+@@ -74,6 +75,9 @@
+     uint64_t trbsPatched = 0;
+     uint64_t resyncs = 0;
+     uint64_t dropped = 0;
++    uint64_t preReqsIsoch = 0;
++    uint64_t preReqsOther = 0;
++    uint64_t prePatched = 0;
+     uint32_t swIman[kVirtIrCount] = { 0, 0, 0 };
+     uint32_t swReady[kVirtIrCount] = { 0, 0, 0 };
+     uint32_t swEnq[kVirtIrCount] = { 0, 0, 0 };
+@@ -314,10 +318,21 @@
+         return false;
+     }
+ 
+-    uint32_t pollHwAndDemux(const MmioOps &mmio, const PhysOps &phys)
+-    {
+-        if (!hwIrProgrammed || !hwRingVa)
++    void recordPreSanitize(bool isIsoch, uint32_t patchedCount)
++    {
++        if (isIsoch)
++            stats.preReqsIsoch++;
++        else
++            stats.preReqsOther++;
++        stats.prePatched += patchedCount;
++    }
++
++    uint32_t pollHwAndDemux(const MmioOps &mmio, const PhysOps &phys, uint32_t *outDrained = nullptr)
++    {
++        if (!hwIrProgrammed || !hwRingVa) {
++            if (outDrained) *outDrained = 0u;
+             return 0u;
++        }
+ 
+         uint32_t drained = 0u;
+         while (drained < kHwRingTrbs) {
+@@ -349,10 +364,12 @@
+                 bool isIsoch = false;
+                 if (slot >= 1u && slot <= hwMaxSlots && dci >= 1u && dci <= kMaxDci) {
+                     EpTrack &tr = ep[slot][dci];
+-                    if (!tr.initialized) {
++                    if (!tr.epTypeKnown) {
+                         const uint32_t epType = readEpType(slot, dci, phys);
+-                        if (epType == 1u || epType == 5u)
+-                            tr.isIsoch = true;
++                        if (epType != 0u) {
++                            tr.isIsoch = (epType == 1u || epType == 5u);
++                            tr.epTypeKnown = true;
++                        }
+                     }
+                     isIsoch = tr.isIsoch;
+                 }
+@@ -363,6 +380,9 @@
+ 
+             pushSwEvent(targetIr, param, status, ctrl, phys);
+         }
++
++        if (outDrained)
++            *outDrained = drained;
+ 
+         const uint32_t ir0 = hwRtsOff + 0x20u;
+         const uint32_t hwIman = mmio.read32(mmio.ctx, ir0 + 0x00u);
+@@ -521,9 +541,11 @@
+             e.initialized = true;
+             e.needResync = false;
+             e.isIsoch = (epType == 1u || epType == 5u);
++            e.epTypeKnown = true;
+             stats.resyncs++;
+-        } else if (epType == 1u || epType == 5u) {
+-            e.isIsoch = true;
++        } else if (!e.epTypeKnown) {
++            e.isIsoch = (epType == 1u || epType == 5u);
++            e.epTypeKnown = true;
+         }
+ 
+         uint32_t linkHops = 0u;
+@@ -532,9 +554,18 @@
+             if (!phys.validPhys(phys.ctx, e.curPa) || (e.curPa & 0xFULL) != 0u)
+                 break;
+             const uint32_t ctrl = phys.read32(phys.ctx, e.curPa + 12u);
+-            if ((ctrl & 1u) != e.curCycle)
+-                break;
+             const uint32_t trbType = (ctrl >> 10) & 0x3Fu;
++            if ((ctrl & 1u) != e.curCycle) {
++                if (trbType == 6u) {
++                    const uint32_t status = phys.read32(phys.ctx, e.curPa + 8u);
++                    if (((status >> 22) & 0x3FFu) != 0u) {
++                        phys.write32(phys.ctx, e.curPa + 8u, status & ~(0x3FFu << 22));
++                        stats.trbsPatched++;
++                        patchedAny = true;
++                    }
++                }
++                break;
++            }
+             const uint32_t status = phys.read32(phys.ctx, e.curPa + 8u);
+             const uint32_t irTarget = (status >> 22) & 0x3FFu;
+             if (irTarget != 0u) {
+@@ -609,6 +640,13 @@
+                 const uint64_t dqPa = newDq & ~0xFULL;
+                 if (phys.validPhys(phys.ctx, dqPa)) {
+                     EpTrack &e = ep[cmdSlot][cmdDci];
++                    if (!e.epTypeKnown) {
++                        const uint32_t epType = readEpType(cmdSlot, cmdDci, phys);
++                        if (epType != 0u) {
++                            e.isIsoch = (epType == 1u || epType == 5u);
++                            e.epTypeKnown = true;
++                        }
++                    }
+                     e.curPa = dqPa;
+                     e.curCycle = static_cast<uint32_t>(newDq & 1u);
+                     e.initialized = true;
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -19,11 +19,10 @@
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <IOKit/hid/IOHIDInterface.h>
+ #include <kern/clock.h>
+-#if X1E_USB_TOUCH_TEST
+ #include <sys/sysctl.h>
+-#endif
+ #include "X1EUsbTouch.h"
+ #include "X1EUsbXhciABI.h"
++#include "X1EUsbTransferRingABI.h"
+ #include "../native-display/X1EPlatformShared.h"
+ #if X1E_USB4_HANDOFF
+ #include "../native-usb4/X1EUsb4Reservation.h"
+@@ -333,8 +332,10 @@
+ static x1e_usb_virt::VirtualIrController *gCamVirt = nullptr;
+ static IOService *gCamVirtNub = nullptr;
+ static void *gCamVirtController = nullptr;
++static AppleUSBXHCICommandRing *gCamVirtCmdRing = nullptr;
+ static uint64_t gCamVirtCapVa = 0;
+ static bool gCamVirtActive = false;
++static bool gCamVirtSysctlRegistered = false;
+ 
+ static inline boolean_t camVirtLock()
+ {
+@@ -826,9 +827,15 @@
+         if (fUseCamVirt && base && __atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
+             x1e_usb_virt::MmioOps mmio = makeCamVirtMmio(base);
+             x1e_usb_virt::PhysOps phys = makeCamVirtPhys();
+-            boolean_t prev = camVirtLock();
+-            uint32_t fireMask = gCamVirt->pollHwAndDemux(mmio, phys);
+-            camVirtUnlock(prev);
++            uint32_t fireMask = 0u;
++            for (int pass = 0; pass < 3; pass++) {
++                uint32_t passDrained = 0u;
++                boolean_t prev = camVirtLock();
++                fireMask |= gCamVirt->pollHwAndDemux(mmio, phys, &passDrained);
++                camVirtUnlock(prev);
++                if (passDrained < 64u)
++                    break;
++            }
+             for (int s = 0; s < 3; s++) {
+                 if ((fireMask & (1u << s)) &&
+                     __atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) &&
+@@ -1285,6 +1292,128 @@
+                   nullptr, 0, x1eUsbTouchTestSysctl, "I", "Lab only: fixed external display tap (1-3)");
+ #endif
+ 
++static void sanitizeRequestTds(AppleUSBXHCIRequest *request, bool isIsoch)
++{
++    if (!request)
++        return;
++    uint32_t patched = 0u;
++    X1EAppleXhciTd *td = x1eXhciReqGetHeadTD(request);
++    for (uint32_t hops = 0; td && hops < 2048u; hops++) {
++        if (reinterpret_cast<uintptr_t>(td) < 0xffff000000000000ULL)
++            break;
++        x1e_usb_virt::Trb *trbs = td->trbs;
++        uint32_t cnt = td->trbCount;
++        if (reinterpret_cast<uintptr_t>(trbs) >= 0xffff000000000000ULL && cnt > 0u && cnt <= 256u) {
++            for (uint32_t i = 0; i < cnt; i++) {
++                uint32_t st = trbs[i].status;
++                if ((st & (0x3FFu << 22)) != 0u) {
++                    trbs[i].status = st & ~(0x3FFu << 22);
++                    patched++;
++                }
++            }
++        }
++        td = td->next;
++    }
++    if (patched > 0u)
++        __asm__ volatile("dsb sy" ::: "memory");
++    if (gCamVirtLock && gCamVirt) {
++        boolean_t prev = camVirtLock();
++        gCamVirt->recordPreSanitize(isIsoch, patched);
++        camVirtUnlock(prev);
++    }
++}
++
++class X1EUsbTransferRing : public AppleUSBXHCITransferRing {
++    OSDeclareDefaultStructors(X1EUsbTransferRing)
++
++public:
++    static AppleUSBXHCITransferRing *withParameters(AppleUSBXHCI *ctrl,
++                                                    AppleUSBXHCICommandRing *cmd,
++                                                    AppleUSBXHCIEndpoint *ep,
++                                                    unsigned int streamID)
++    {
++        auto *ring = OSTypeAlloc(X1EUsbTransferRing);
++        if (ring && !ring->initWithParameters(ctrl, cmd, ep, streamID))
++            OSSafeReleaseNULL(ring);
++        return ring;
++    }
++
++    IOReturn enqueueRequest(AppleUSBXHCIRequest *request) override
++    {
++        sanitizeRequestTds(request, false);
++        return AppleUSBXHCITransferRing::enqueueRequest(request);
++    }
++
++    uint32_t getState() const override
++    {
++        return *reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(this) + 0x64u);
++    }
++};
++static_assert(sizeof(X1EUsbTransferRing) == 0x78, "X1EUsbTransferRing size");
++OSDefineMetaClassAndStructors(X1EUsbTransferRing, AppleUSBXHCITransferRing)
++
++class X1EUsbIsochTransferRing : public AppleUSBXHCIIsochronousTransferRing {
++    OSDeclareDefaultStructors(X1EUsbIsochTransferRing)
++
++public:
++    static AppleUSBXHCIIsochronousTransferRing *withParameters(AppleUSBXHCI *ctrl,
++                                                               AppleUSBXHCICommandRing *cmd,
++                                                               AppleUSBXHCIEndpoint *ep)
++    {
++        auto *ring = OSTypeAlloc(X1EUsbIsochTransferRing);
++        if (ring && !ring->initWithParameters(ctrl, cmd, ep))
++            OSSafeReleaseNULL(ring);
++        return ring;
++    }
++
++    IOReturn enqueueRequest(AppleUSBXHCIRequest *request) override
++    {
++        sanitizeRequestTds(request, true);
++        return AppleUSBXHCIIsochronousTransferRing::enqueueRequest(request);
++    }
++
++    uint32_t getState() const override
++    {
++        return *reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(this) + 0x64u);
++    }
++};
++static_assert(sizeof(X1EUsbIsochTransferRing) == 0x88, "X1EUsbIsochTransferRing size");
++OSDefineMetaClassAndStructors(X1EUsbIsochTransferRing, AppleUSBXHCIIsochronousTransferRing)
++
++static int x1eUsbCamVirtSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    char buf[256];
++    if (!__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) || !gCamVirtLock || !gCamVirt) {
++        snprintf(buf, sizeof(buf), "inactive");
++    } else {
++        boolean_t prev = camVirtLock();
++        x1e_usb_virt::Stats st = gCamVirt->getStats();
++        camVirtUnlock(prev);
++        snprintf(buf, sizeof(buf),
++                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u)",
++                 (unsigned long long)st.hwEvts,
++                 (unsigned long long)st.swEvts[0],
++                 (unsigned long long)st.swEvts[1],
++                 (unsigned long long)st.swEvts[2],
++                 (unsigned long long)st.dbRings,
++                 (unsigned long long)st.trbsPatched,
++                 (unsigned long long)st.preReqsIsoch,
++                 (unsigned long long)st.preReqsOther,
++                 (unsigned long long)st.prePatched,
++                 (unsigned long long)st.resyncs,
++                 (unsigned long long)st.dropped,
++                 st.hwIdx, st.hwCycle,
++                 __atomic_load_n(&gCamVirtCmdRing, __ATOMIC_ACQUIRE) ? 1u : 0u,
++                 st.swIman[0], st.swReady[0], st.swEnq[0],
++                 st.swIman[1], st.swReady[1], st.swEnq[1],
++                 st.swIman[2], st.swReady[2], st.swEnq[2]);
++    }
++    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_cam_virt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eUsbCamVirtSysctl, "A", "Read-only usb-host0 1-intr->3-intr virtualizer stats");
++
+ class X1EUsbXhci : public AppleUSBXHCI {
+     OSDeclareDefaultStructors(X1EUsbXhci)
+ 
+@@ -1324,6 +1453,40 @@
+ 
+     // Slot 292: desired power state = 3 (on)
+     uint32_t XHCI_DESIRED_POWER() override { return 3; }
++
++    // Slot 409: intercept non-isoch transfer ring creation on usb-host0
++    AppleUSBXHCITransferRing *createTransferRing(AppleUSBXHCIEndpoint *ep, uint32_t streamID) override
++    {
++        AppleUSBXHCICommandRing *cmd = __atomic_load_n(&gCamVirtCmdRing, __ATOMIC_ACQUIRE);
++        if (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) && cmd) {
++            if (auto *ring = X1EUsbTransferRing::withParameters(this, cmd, ep, streamID))
++                return ring;
++        }
++        return AppleUSBXHCI::createTransferRing(ep, streamID);
++    }
++
++    // Slot 410: intercept isoch transfer ring creation on usb-host0
++    AppleUSBXHCIIsochronousTransferRing *createIsochronousTransferRing(AppleUSBXHCIEndpoint *ep) override
++    {
++        AppleUSBXHCICommandRing *cmd = __atomic_load_n(&gCamVirtCmdRing, __ATOMIC_ACQUIRE);
++        if (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) && cmd) {
++            if (auto *ring = X1EUsbIsochTransferRing::withParameters(this, cmd, ep))
++                return ring;
++        }
++        return AppleUSBXHCI::createIsochronousTransferRing(ep);
++    }
++
++    // Slot 412: capture usb-host0 command ring for ring wrappers
++    AppleUSBXHCICommandRing *createCommandRing(AppleUSBXHCIInterrupter *intr, uint32_t size, IOMapper *mapper) override
++    {
++        AppleUSBXHCICommandRing *ring = AppleUSBXHCI::createCommandRing(intr, size, mapper);
++        if (ring &&
++            (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) ||
++             (__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) && getProvider() == gCamVirtNub))) {
++            __atomic_store_n(&gCamVirtCmdRing, ring, __ATOMIC_RELEASE);
++        }
++        return ring;
++    }
+ 
+     // Slot 418: pass-through 32-bit read (with 1-intr -> 3-intr virtualization for usb-host0)
+     uint32_t regRead32(uint64_t base, uint32_t offset) override
+@@ -1701,13 +1864,16 @@
+         boolean_t prev = camVirtLock();
+         x1e_usb_virt::Stats st = gCamVirt->getStats();
+         camVirtUnlock(prev);
+-        IOLog("[x1e-usb]   cam-virt-ir: hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu resync=%llu drop=%llu hw=%u/c%u prog=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u)\n",
++        IOLog("[x1e-usb]   cam-virt-ir: hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u prog=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u)\n",
+               (unsigned long long)st.hwEvts,
+               (unsigned long long)st.swEvts[0],
+               (unsigned long long)st.swEvts[1],
+               (unsigned long long)st.swEvts[2],
+               (unsigned long long)st.dbRings,
+               (unsigned long long)st.trbsPatched,
++              (unsigned long long)st.preReqsIsoch,
++              (unsigned long long)st.preReqsOther,
++              (unsigned long long)st.prePatched,
+               (unsigned long long)st.resyncs,
+               (unsigned long long)st.dropped,
+               st.hwIdx, st.hwCycle, st.hwIrProgrammed ? 1u : 0u,
+@@ -1939,7 +2105,7 @@
+                     gCamVirtDma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                         kernel_task,
+                         static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPhysicallyContiguous,
+-                        8192u, 0x0000000FFFFFF000ULL);
++                        36864u, 0x0000000FFFFFF000ULL);
+                 }
+                 if (!gCamVirt) {
+                     gCamVirt = static_cast<x1e_usb_virt::VirtualIrController *>(
+@@ -1952,9 +2118,9 @@
+                     IOPhysicalAddress pa = gCamVirtDma->getPhysicalAddress();
+                     gCamVirt->init(camVirtCapLen, camVirtHcs1, camVirtRtsOff, camVirtDbOff,
+                                    camVirtMaxPorts, camVirtMaxSlots, camVirtCtxSize,
+-                                   pa, pa + 4096u,
++                                   pa, pa + 32768u,
+                                    reinterpret_cast<x1e_usb_virt::Trb *>(v),
+-                                   reinterpret_cast<uint64_t *>(v + 4096u));
++                                   reinterpret_cast<uint64_t *>(v + 32768u));
+                     gCamVirtNub = nub;
+                     nub->setUseCamVirt(true);
+                     __atomic_store_n(&gCamVirtActive, true, __ATOMIC_RELEASE);
+@@ -1987,6 +2153,10 @@
+ #endif
+ #endif
+     if (published > 0) {
++        if (!gCamVirtSysctlRegistered) {
++            sysctl_register_oid(&sysctl__debug_x1e_usb_cam_virt);
++            gCamVirtSysctlRegistered = true;
++        }
+         retain();
+         thread_t th = THREAD_NULL;
+         if (kernel_thread_start(diagThreadEntry, this, &th) == KERN_SUCCESS)
+@@ -2007,6 +2177,8 @@
+ 
+ kern_return_t x1e_usb_xhci_stop(kmod_info_t *, void *)
+ {
++    if (gCamVirtSysctlRegistered)
++        sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_virt);
+ #if X1E_USB_TOUCH_TEST
+     if (gUsbTouchTestRegistered)
+         sysctl_unregister_oid(&sysctl__debug_x1e_usb_touch_test);
+--- a/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
++++ b/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
+@@ -117,8 +117,8 @@
+     VirtualIrController virt;
+ 
+     // Layout inside simulated DRAM (all >= kSimDramBase)
+-    static constexpr uint64_t kHwRingPa   = kSimDramBase + 0x00000u;
+-    static constexpr uint64_t kHwErstPa   = kSimDramBase + 0x01000u;
++    static constexpr uint64_t kHwRingPa   = kSimDramBase + 0x40000u; // 32 KiB (2048 TRBs)
++    static constexpr uint64_t kHwErstPa   = kSimDramBase + 0x48000u;
+     static constexpr uint64_t kDcbaaPa    = kSimDramBase + 0x02000u;
+     static constexpr uint64_t kSlot1CtxPa = kSimDramBase + 0x03000u;
+     static constexpr uint64_t kInCtxPa    = kSimDramBase + 0x04000u;
+@@ -457,6 +457,87 @@
+     assert((older.control & 1u) == 1u);
+ }
+ 
++void testIsochLongChainSetDequeueAnd2048Wrap()
++{
++    Fixture f;
++    for (uint32_t ir = 0; ir < 3; ir++)
++        f.programSwIr(ir);
++    (void)f.virt.handleRegWrite64(0x50u, Fixture::kDcbaaPa, f.phys);
++    assert(f.virt.handleRegWrite32(0x20u, 1u, f.mmio, f.phys));
++
++    // Slot 1, DCI 3 = Isoch IN (epType = 5)
++    physW64(&f.env, Fixture::kDcbaaPa + 1u * 8u, Fixture::kSlot1CtxPa);
++    const uint64_t ep3CtxPa = Fixture::kSlot1CtxPa + 3u * 64u;
++    const uint64_t tdBasePa = kSimDramBase + 0x50000ULL;
++    physW32(&f.env, ep3CtxPa + 4u, (5u << 3));
++    physW32(&f.env, ep3CtxPa + 8u, static_cast<uint32_t>(tdBasePa) | 1u);
++    physW32(&f.env, ep3CtxPa + 12u, static_cast<uint32_t>(tdBasePa >> 32));
++
++    // 1. Test 25-TD chained Isoch ring (> 8 link hops, 16 TRBs/TD = 400 TRBs) + inactive tail Link TRB
++    for (uint32_t td = 0; td < 25u; td++) {
++        uint64_t tdPa = tdBasePa + td * 0x200ULL;
++        for (uint32_t j = 0; j < 15u; j++) {
++            uint64_t trbPa = tdPa + j * 16ULL;
++            physW32(&f.env, trbPa + 8u, (2u << 22));
++            physW32(&f.env, trbPa + 12u, (5u << 10) | 1u); // Isoch TRB, cycle=1
++        }
++        uint64_t linkPa = tdPa + 15u * 16ULL;
++        uint64_t nextPa = tdBasePa + (td + 1u) * 0x200ULL;
++        physW64(&f.env, linkPa + 0u, (td < 24u) ? nextPa : tdBasePa);
++        physW32(&f.env, linkPa + 8u, (2u << 22));
++        // Last TD's tail Link TRB has cycle=0 (inactive) and InterrupterTarget=2
++        physW32(&f.env, linkPa + 12u, (6u << 10) | ((td < 24u) ? 1u : 0u));
++    }
++
++    assert(f.virt.handleRegWrite32(0x480u + 1u * 4u, 3u, f.mmio, f.phys));
++    for (uint32_t td = 0; td < 25u; td++) {
++        uint64_t tdPa = tdBasePa + td * 0x200ULL;
++        for (uint32_t j = 0; j < 16u; j++) {
++            uint64_t trbPa = tdPa + j * 16ULL;
++            assert(((physR32(&f.env, trbPa + 8u) >> 22) & 0x3FFu) == 0u);
++        }
++    }
++
++    // 2. Test Set TR Dequeue Pointer (cmdType=16) preserves epTypeKnown (Isoch -> IR[2])
++    const uint64_t newRingPa = kSimDramBase + 0x60000ULL;
++    const uint64_t cmdPa = Fixture::kCmdRingPa + 0x100ULL;
++    physW64(&f.env, cmdPa + 0u, newRingPa | 1u);
++    physW32(&f.env, cmdPa + 12u, (1u << 24) | (3u << 16) | (16u << 10) | 1u);
++    f.emitHwEvent(cmdPa, (1u << 24), (1u << 24) | (33u << 10));
++    uint32_t mask = f.virt.pollHwAndDemux(f.mmio, f.phys);
++    assert(mask == (1u << 0));
++    // Acknowledge IR[0] ERDP (clear EHB) before testing IR[2]
++    assert(f.virt.handleRegWrite64(kVirtRtsOff + 0x20u + 0x18u, (Fixture::kSwRingBase + sizeof(Trb)) | 8ULL, f.phys));
++
++    // Isoch Transfer Event after Set TR Dequeue must still route to IR[2]
++    f.emitHwEvent(newRingPa, (1u << 24), (1u << 24) | (3u << 16) | (32u << 10));
++    mask = f.virt.pollHwAndDemux(f.mmio, f.phys);
++    assert(mask == (1u << 2));
++
++    // 3. Test 2048-TRB HW Event Ring burst (500 events/poll, crossing 2048 wrap) -> drop=0
++    uint32_t hwBurst = 0u;
++    for (uint32_t b = 0; b < 5u; b++) {
++        for (uint32_t i = 0; i < 500u; i++) {
++            f.emitHwEvent(newRingPa + i * 16ULL, (1u << 24), (1u << 24) | (3u << 16) | (32u << 10));
++            hwBurst++;
++        }
++        uint32_t drained = 0u;
++        uint32_t m2 = f.virt.pollHwAndDemux(f.mmio, f.phys, &drained);
++        assert(m2 == (1u << 2));
++        assert(drained == 500u);
++    }
++
++    // 4. Test recordPreSanitize counters
++    f.virt.recordPreSanitize(true, 265u);
++    f.virt.recordPreSanitize(false, 3u);
++    Stats st = f.virt.getStats();
++    assert(st.dropped == 0u);
++    assert(st.swEvts[2] == 1u + hwBurst);
++    assert(st.preReqsIsoch == 1u);
++    assert(st.preReqsOther == 1u);
++    assert(st.prePatched == 268u);
++}
++
+ } // namespace
+ 
+ int main()
+@@ -466,6 +547,7 @@
+     testUsbCmdAndPortScVsDoorbell();
+     testTransferRingSanitizerAndCommands();
+     testRingWrapAround();
++    testIsochLongChainSetDequeueAnd2048Wrap();
+     printf("test_usb_virtual_ir: ALL_PASSED\n");
+     return 0;
+ }

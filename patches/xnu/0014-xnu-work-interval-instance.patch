@@ -1,0 +1,26 @@
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -264,7 +264,23 @@
+ 		if (kret != KERN_SUCCESS) {
+ 			return EINVAL;
+ 		}
++
++		break;
+ 
++	/*
++	 * work interval instance operations (from libsystem_kernel's
++	 * os_workgroup_interval_start/update/finish): 6=start, 7=update, 8=finish.
++	 * Each audio IO cycle calls them; without a performance controller there is
++	 * nothing to report them to, so validate the arguments and succeed.
++	 * Uplifted from UniXNU/UniXNU patches/xnu/native-work-interval-instance.patch
++	 * (commit 8b6a0f5f, "fix(xnu): accept work interval instance operations").
++	 */
++	case 6:
++	case 7:
++	case 8:
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0) {
++			return EINVAL;
++		}
+ 		break;
+ 
+ 	default: {

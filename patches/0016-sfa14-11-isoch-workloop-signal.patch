@@ -1,0 +1,87 @@
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -37,6 +37,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOFilterInterruptEventSource.h>
+ #include <IOKit/IOService.h>
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSData.h>
+@@ -336,6 +337,15 @@
+ static uint64_t gCamVirtCapVa = 0;
+ static bool gCamVirtActive = false;
+ static bool gCamVirtSysctlRegistered = false;
++
++// 0016: Apple's isochronousFilterInterrupt only calls the event source's
++// signalInterrupt() when ml_at_interrupt_context() is true. Our polled-interrupt
++// thread runs with IF=0 but cpu_int_state==NULL, so the workloop handler
++// (isochronousInterrupt -> scavengeRequests -> request completion -> UVC callback)
++// was never scheduled. Record completion events and kick the workloop ourselves.
++static volatile uint32_t gCamIsoNeedSignal = 0;
++static uint64_t gCamIsoSignalPulse = 0;
++static uint64_t gCamIsoSignalFail = 0;
+ 
+ static inline boolean_t camVirtLock()
+ {
+@@ -847,6 +857,15 @@
+                         boolean_t irqPrev = ml_set_interrupts_enabled(FALSE);
+                         fn(tgt, ref, this, s);
+                         ml_set_interrupts_enabled(irqPrev);
++                    }
++                    if (s == 2 && tgt &&
++                        __atomic_exchange_n(&gCamIsoNeedSignal, 0u, __ATOMIC_ACQ_REL)) {
++                        if (auto *src = OSDynamicCast(IOFilterInterruptEventSource, tgt)) {
++                            src->signalInterrupt();
++                            __atomic_fetch_add(&gCamIsoSignalPulse, 1u, __ATOMIC_RELAXED);
++                        } else {
++                            __atomic_fetch_add(&gCamIsoSignalFail, 1u, __ATOMIC_RELAXED);
++                        }
+                     }
+                 }
+             }
+@@ -877,6 +896,15 @@
+                         fn(tgt, ref, this, s);
+                         ml_set_interrupts_enabled(prev);
+                     }
++                    if (s == 2 && tgt &&
++                        __atomic_exchange_n(&gCamIsoNeedSignal, 0u, __ATOMIC_ACQ_REL)) {
++                        if (auto *src = OSDynamicCast(IOFilterInterruptEventSource, tgt)) {
++                            src->signalInterrupt();
++                            __atomic_fetch_add(&gCamIsoSignalPulse, 1u, __ATOMIC_RELAXED);
++                        } else {
++                            __atomic_fetch_add(&gCamIsoSignalFail, 1u, __ATOMIC_RELAXED);
++                        }
++                    }
+                 }
+             }
+         }
+@@ -1458,6 +1486,8 @@
+         const unsigned cc = (status >> 24) & 0xffu;
+         if (cc < 32u) __atomic_fetch_add(&camCbCc[cc], 1u, __ATOMIC_RELAXED);
+         auto rc = AppleUSBXHCIIsochronousTransferRing::transferEvent(event, time);
++        if (rc == 0)
++            __atomic_store_n(&gCamIsoNeedSignal, 1u, __ATOMIC_RELEASE);
+         if (rc && (cc == 1 || cc == 13 || cc == 15)) {
+             unsigned idx = cc == 1 ? 0 : (cc == 13 ? 1 : 2);
+             __atomic_fetch_add(&camNonzero[idx], 1u, __ATOMIC_RELAXED);
+@@ -1575,7 +1605,7 @@
+     char buf[2048];
+     size_t used = 0u;
+     int n = snprintf(buf, sizeof(buf),
+-                     "enq=%llu enqErr=%llu enqTds=%llu enqTrbs=%llu scan=%llu cb=%llu zero=%llu busy=%llu bad=%llu other=%llu cc=",
++                     "enq=%llu enqErr=%llu enqTds=%llu enqTrbs=%llu scan=%llu cb=%llu zero=%llu busy=%llu bad=%llu other=%llu isoSig=%llu isoSigFail=%llu cc=",
+                      (unsigned long long)__atomic_load_n(&camEnqTotal, __ATOMIC_RELAXED),
+                      (unsigned long long)__atomic_load_n(&camEnqueueErrors, __ATOMIC_RELAXED),
+                      (unsigned long long)__atomic_load_n(&camEnqTds, __ATOMIC_RELAXED),
+@@ -1585,7 +1615,9 @@
+                      (unsigned long long)__atomic_load_n(&camCbZero, __ATOMIC_RELAXED),
+                      (unsigned long long)__atomic_load_n(&camCbBusy, __ATOMIC_RELAXED),
+                      (unsigned long long)__atomic_load_n(&camCbBad, __ATOMIC_RELAXED),
+-                     (unsigned long long)__atomic_load_n(&camCbOther, __ATOMIC_RELAXED));
++                     (unsigned long long)__atomic_load_n(&camCbOther, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&gCamIsoSignalPulse, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&gCamIsoSignalFail, __ATOMIC_RELAXED));
+     if (n > 0 && static_cast<size_t>(n) < sizeof(buf))
+         used = static_cast<size_t>(n);
+     for (unsigned i = 0u; i < 32u && used + 32u < sizeof(buf); i++) {

@@ -1,0 +1,168 @@
+--- a/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
++++ b/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
+@@ -27,6 +27,16 @@
+     uint32_t status;
+     uint32_t control;
+ };
++
++// Only unchained, final data TRBs in isoch requests. Never edit link or event-data TRBs.
++static inline uint32_t isoNotifyControl(uint32_t ctrl, bool last, bool enabled)
++{
++    const uint32_t type = (ctrl >> 10) & 63u;
++    if (!enabled || !last || (ctrl & (1u << 4)) || (type != 1u && type != 5u))
++        return ctrl;
++    return (ctrl | (1u << 5)) & ~(1u << 9);
++}
++
+ static_assert(sizeof(Trb) == 16, "xHCI TRB must be 16 bytes");
+ 
+ struct PhysOps {
+--- a/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
++++ b/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
+@@ -570,6 +570,18 @@
+     testUsbCmdAndPortScVsDoorbell();
+     testTransferRingSanitizerAndCommands();
+     testRingWrapAround();
++    for (unsigned type=0; type<64; ++type) {
++        for (unsigned bits=0; bits<1024; ++bits) {
++            const unsigned c=0xa5000000u | (type<<10) | bits;
++            using x1e_usb_virt::isoNotifyControl;
++            assert(isoNotifyControl(c,true,false)==c);
++            assert(isoNotifyControl(c,false,true)==c);
++            const unsigned result=isoNotifyControl(c,true,true);
++            if ((type==1 || type==5) && !(bits & 16))
++                assert(result==((c | 32u) & ~512u));
++            else assert(result==c);
++        }
++    }
+     testIsochLongChainSetDequeueAnd2048Wrap();
+     printf("test_usb_virtual_ir: ALL_PASSED\n");
+     return 0;
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -1292,11 +1292,14 @@
+                   nullptr, 0, x1eUsbTouchTestSysctl, "I", "Lab only: fixed external display tap (1-3)");
+ #endif
+ 
++static int camNotify;
++static uint32_t camChanged, camLastRc[3], camNonzero[3];
+ static void sanitizeRequestTds(AppleUSBXHCIRequest *request, bool isIsoch)
+ {
+     if (!request)
+         return;
+     uint32_t patched = 0u;
++    const bool notify = isIsoch && __atomic_load_n(&camNotify, __ATOMIC_RELAXED);
+     X1EAppleXhciTd *td = x1eXhciReqGetHeadTD(request);
+     for (uint32_t hops = 0; td && hops < 2048u; hops++) {
+         if (reinterpret_cast<uintptr_t>(td) < 0xffff000000000000ULL)
+@@ -1305,6 +1308,14 @@
+         uint32_t cnt = td->trbCount;
+         if (reinterpret_cast<uintptr_t>(trbs) >= 0xffff000000000000ULL && cnt > 0u && cnt <= 256u) {
+             for (uint32_t i = 0; i < cnt; i++) {
++                if (notify && i + 1u == cnt) {
++                    const uint32_t c = trbs[i].control;
++                    const uint32_t nc = x1e_usb_virt::isoNotifyControl(c, true, notify);
++                    if (nc != c) {
++                        trbs[i].control = nc;
++                        __atomic_fetch_add(&camChanged, 1u, __ATOMIC_RELAXED);
++                    }
++                }
+                 uint32_t st = trbs[i].status;
+                 if ((st & (0x3FFu << 22)) != 0u) {
+                     trbs[i].status = st & ~(0x3FFu << 22);
+@@ -1314,7 +1325,7 @@
+         }
+         td = td->next;
+     }
+-    if (patched > 0u)
++    if (patched > 0u || notify)
+         __asm__ volatile("dsb sy" ::: "memory");
+     if (gCamVirtLock && gCamVirt) {
+         boolean_t prev = camVirtLock();
+@@ -1376,7 +1387,15 @@
+     }
+     IOReturn transferEvent(StandardUSBXHCI::StandardUSBXHCITRB *event, unsigned long long time) override {
+         __atomic_fetch_add(&camCallbacks, 1, __ATOMIC_RELAXED);
++        uint32_t status = 0;
++        if (event) __builtin_memcpy(&status, reinterpret_cast<const uint8_t *>(event)+8, sizeof(status));
++        const unsigned cc = status >> 24;
+         auto rc = AppleUSBXHCIIsochronousTransferRing::transferEvent(event, time);
++        if (rc && (cc == 1 || cc == 13 || cc == 15)) {
++            unsigned idx = cc == 1 ? 0 : (cc == 13 ? 1 : 2);
++            __atomic_fetch_add(&camNonzero[idx], 1u, __ATOMIC_RELAXED);
++            __atomic_store_n(&camLastRc[idx], static_cast<uint32_t>(rc), __ATOMIC_RELAXED);
++        }
+         if (rc) __atomic_fetch_add(&camErrors, 1, __ATOMIC_RELAXED);
+         return rc;
+     }
+@@ -1392,6 +1411,18 @@
+ };
+ static_assert(sizeof(X1EUsbIsochTransferRing) == 0x88, "X1EUsbIsochTransferRing size");
+ OSDefineMetaClassAndStructors(X1EUsbIsochTransferRing, AppleUSBXHCIIsochronousTransferRing)
++
++static int camNotifyCtl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int value = __atomic_load_n(&camNotify, __ATOMIC_RELAXED);
++    int rc = sysctl_handle_int(oidp, &value, 0, req);
++    if (rc || !req->newptr) return rc;
++    if (value != 0 && value != 1) return EINVAL;
++    __atomic_store_n(&camNotify, value, __ATOMIC_RELAXED);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_cam_notify, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, camNotifyCtl, "I", "Request completion interrupts on terminal isoch data TRBs");
+ 
+ static int camLimitCtl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ {
+@@ -1412,7 +1443,7 @@
+ 
+ static int x1eUsbCamVirtSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ {
+-    char buf[768];
++    char buf[1024];
+     if (!__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) || !gCamVirtLock || !gCamVirt) {
+         snprintf(buf, sizeof(buf), "inactive");
+     } else {
+@@ -1420,7 +1451,7 @@
+         x1e_usb_virt::Stats st = gCamVirt->getStats();
+         camVirtUnlock(prev);
+         snprintf(buf, sizeof(buf),
+-                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u) isoOk=%llu isoShort=%llu isoMiss=%llu isoUnder=%llu isoOver=%llu isoTxn=%llu isoOther=%llu isoEd=%llu lastCC=%u lastLenField=%u limit=%d merged=%llu callbacks=%llu cbErr=%llu scans=%llu enqErr=%llu",
++                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u) isoOk=%llu isoShort=%llu isoMiss=%llu isoUnder=%llu isoOver=%llu isoTxn=%llu isoOther=%llu isoEd=%llu lastCC=%u lastLenField=%u limit=%d merged=%llu callbacks=%llu cbErr=%llu scans=%llu enqErr=%llu notify=%d changed=%u nz1=%u/0x%x nz13=%u/0x%x nz15=%u/0x%x",
+                  (unsigned long long)st.hwEvts,
+                  (unsigned long long)st.swEvts[0],
+                  (unsigned long long)st.swEvts[1],
+@@ -1449,7 +1480,15 @@
+                  (unsigned long long)__atomic_load_n(&camCallbacks, __ATOMIC_RELAXED),
+                  (unsigned long long)__atomic_load_n(&camErrors, __ATOMIC_RELAXED),
+                  (unsigned long long)__atomic_load_n(&camScans, __ATOMIC_RELAXED),
+-                 (unsigned long long)__atomic_load_n(&camEnqueueErrors, __ATOMIC_RELAXED));
++                 (unsigned long long)__atomic_load_n(&camEnqueueErrors, __ATOMIC_RELAXED),
++                 __atomic_load_n(&camNotify, __ATOMIC_RELAXED),
++                 __atomic_load_n(&camChanged, __ATOMIC_RELAXED),
++                 __atomic_load_n(&camNonzero[0], __ATOMIC_RELAXED),
++                 __atomic_load_n(&camLastRc[0], __ATOMIC_RELAXED),
++                 __atomic_load_n(&camNonzero[1], __ATOMIC_RELAXED),
++                 __atomic_load_n(&camLastRc[1], __ATOMIC_RELAXED),
++                 __atomic_load_n(&camNonzero[2], __ATOMIC_RELAXED),
++                 __atomic_load_n(&camLastRc[2], __ATOMIC_RELAXED));
+     }
+     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+ }
+@@ -2198,6 +2237,7 @@
+     if (published > 0) {
+         if (!gCamVirtSysctlRegistered) {
+             sysctl_register_oid(&sysctl__debug_x1e_usb_cam_virt);
++            sysctl_register_oid(&sysctl__debug_x1e_usb_cam_notify);
+             sysctl_register_oid(&sysctl__debug_x1e_usb_cam_limit);
+             gCamVirtSysctlRegistered = true;
+         }
+@@ -2221,6 +2261,8 @@
+ 
+ kern_return_t x1e_usb_xhci_stop(kmod_info_t *, void *)
+ {
++    if (gCamVirtSysctlRegistered)
++        sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_notify);
+     if (gCamVirtSysctlRegistered)
+         sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_limit);
+     if (gCamVirtSysctlRegistered)

@@ -1,0 +1,542 @@
+--- a/tools/stage1-kc/native-display/X1EAppleSmcProto.h
++++ b/tools/stage1-kc/native-display/X1EAppleSmcProto.h
+@@ -32,9 +32,61 @@
+ static constexpr uint32_t kKeyBscl                   = 0x4253434cu; // 'BSCL'
+ static constexpr uint32_t kKeyBsei                   = 0x42534549u; // 'BSEI'
+ 
++constexpr uint32_t smcFourCC(char a, char b, char c, char d)
++{
++    return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
++           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 16) |
++           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 8) |
++           static_cast<uint32_t>(static_cast<uint8_t>(d));
++}
++
++static constexpr uint32_t kKeyKeyCount               = smcFourCC('#', 'K', 'E', 'Y');
++static constexpr uint32_t kKeyFNum                   = smcFourCC('F', 'N', 'u', 'm');
++static constexpr uint32_t kKeyF0Ac                   = smcFourCC('F', '0', 'A', 'c');
++static constexpr uint32_t kKeyF0Mn                   = smcFourCC('F', '0', 'M', 'n');
++static constexpr uint32_t kKeyF0Mx                   = smcFourCC('F', '0', 'M', 'x');
++static constexpr uint32_t kKeyF0Tg                   = smcFourCC('F', '0', 'T', 'g');
++static constexpr uint32_t kKeyF0md                   = smcFourCC('F', '0', 'm', 'd');
++static constexpr uint32_t kKeyF0Md                   = smcFourCC('F', '0', 'M', 'd');
++
++// Apple Silicon SMC temperature keys probed by Stats (Mac16,1 / m4Gen layout).
++static constexpr uint32_t kKeyTe05                   = smcFourCC('T', 'e', '0', '5');
++static constexpr uint32_t kKeyTe0S                   = smcFourCC('T', 'e', '0', 'S');
++static constexpr uint32_t kKeyTe09                   = smcFourCC('T', 'e', '0', '9');
++static constexpr uint32_t kKeyTe0H                   = smcFourCC('T', 'e', '0', 'H');
++static constexpr uint32_t kKeyTp01                   = smcFourCC('T', 'p', '0', '1');
++static constexpr uint32_t kKeyTp05                   = smcFourCC('T', 'p', '0', '5');
++static constexpr uint32_t kKeyTp09                   = smcFourCC('T', 'p', '0', '9');
++static constexpr uint32_t kKeyTp0D                   = smcFourCC('T', 'p', '0', 'D');
++static constexpr uint32_t kKeyTp0V                   = smcFourCC('T', 'p', '0', 'V');
++static constexpr uint32_t kKeyTp0Y                   = smcFourCC('T', 'p', '0', 'Y');
++static constexpr uint32_t kKeyTp0b                   = smcFourCC('T', 'p', '0', 'b');
++static constexpr uint32_t kKeyTp0e                   = smcFourCC('T', 'p', '0', 'e');
++static constexpr uint32_t kKeyTg0G                   = smcFourCC('T', 'g', '0', 'G');
++static constexpr uint32_t kKeyTg0H                   = smcFourCC('T', 'g', '0', 'H');
++static constexpr uint32_t kKeyTg0K                   = smcFourCC('T', 'g', '0', 'K');
++static constexpr uint32_t kKeyTg0L                   = smcFourCC('T', 'g', '0', 'L');
++static constexpr uint32_t kKeyTg0d                   = smcFourCC('T', 'g', '0', 'd');
++static constexpr uint32_t kKeyTg0e                   = smcFourCC('T', 'g', '0', 'e');
++static constexpr uint32_t kKeyTg0j                   = smcFourCC('T', 'g', '0', 'j');
++static constexpr uint32_t kKeyTg0k                   = smcFourCC('T', 'g', '0', 'k');
++
+ static constexpr uint32_t kTypeHex                   = 0x6865785fu; // 'hex_'
+ static constexpr uint32_t kTypeUi8                   = 0x75693820u; // 'ui8 '
++static constexpr uint32_t kTypeUi32                  = 0x75693332u; // 'ui32'
++static constexpr uint32_t kTypeFlt                   = 0x666c7420u; // 'flt '
+ 
++// Keys exposed through GET_KEY_FROM_INDEX (#KEY count includes itself).
++static constexpr uint32_t kExposedKeys[] = {
++    kKeyKeyCount,
++    kKeyChls, kKeyBsec, kKeyBscl, kKeyBsei,
++    kKeyFNum, kKeyF0Ac, kKeyF0Mn, kKeyF0Mx, kKeyF0Tg, kKeyF0md, kKeyF0Md,
++    kKeyTe05, kKeyTe0S, kKeyTe09, kKeyTe0H,
++    kKeyTp01, kKeyTp05, kKeyTp09, kKeyTp0D, kKeyTp0V, kKeyTp0Y, kKeyTp0b, kKeyTp0e,
++    kKeyTg0G, kKeyTg0H, kKeyTg0K, kKeyTg0L, kKeyTg0d, kKeyTg0e, kKeyTg0j, kKeyTg0k,
++};
++static constexpr uint32_t kExposedKeyCount = sizeof(kExposedKeys) / sizeof(kExposedKeys[0]);
++
+ static constexpr uint8_t  kAttrRead                  = 0x80u;
+ static constexpr uint8_t  kAttrReadWrite             = 0xC0u;
+ 
+@@ -63,13 +115,39 @@
+ static_assert(offsetof(SmcParam80, data32) == 0x2cu, "SmcParam80 data32 offset");
+ static_assert(offsetof(SmcParam80, bytes) == 0x30u, "SmcParam80 bytes offset");
+ 
++struct SmcSensors {
++    float   cpuC[3] = { 0.0f, 0.0f, 0.0f };
++    float   gpuC = 0.0f;
++    float   nspC = 0.0f;
++    float   overallC = 0.0f;
++    int32_t fanRpm = 0;
++    bool    valid = false;
++};
++
+ struct SmcState {
+     uint8_t chlsSoc;
+     uint8_t chlsFlags;
+     bool    shipEnabled;
+     bool    shipHeld;
++    SmcSensors sensors{};
+ };
+ 
++static inline bool isSmcSensorKey(uint32_t key)
++{
++    switch (key) {
++        case kKeyFNum: case kKeyF0Ac: case kKeyF0Mn: case kKeyF0Mx:
++        case kKeyF0Tg: case kKeyF0md: case kKeyF0Md:
++        case kKeyTe05: case kKeyTe0S: case kKeyTe09: case kKeyTe0H:
++        case kKeyTp01: case kKeyTp05: case kKeyTp09: case kKeyTp0D:
++        case kKeyTp0V: case kKeyTp0Y: case kKeyTp0b: case kKeyTp0e:
++        case kKeyTg0G: case kKeyTg0H: case kKeyTg0K: case kKeyTg0L:
++        case kKeyTg0d: case kKeyTg0e: case kKeyTg0j: case kKeyTg0k:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ enum class SmcIoStatus : uint8_t {
+     Success = 0,
+     BadArgument,
+@@ -91,6 +169,7 @@
+     uint8_t        smcResult      = kSmcSuccess;
+     bool           knownKey       = false;
+     bool           isKeyEnum      = false;
++    bool           quiet          = false; // suppress per-call logging (sensor reads)
+     SmcWriteAction writeAction    = SmcWriteAction::None;
+     uint8_t        writeChlsSoc   = 0u;
+     uint8_t        writeChlsFlags = 0u;
+@@ -134,16 +213,26 @@
+     plan.key = in.key;
+     plan.cmd = in.data8;
+ 
+-    // 优先处理 GET_KEY_FROM_INDEX (cmd 8)，避免被 switch (in.key) 拦截；
+-    // 返回 0xb8 让 libSMC / PLSMCMetricsAgent::getAllKeys() 立即结束枚举。
++    // GET_KEY_FROM_INDEX (cmd 8): enumerate the keys we actually expose.
++    // Stats calls #KEY then walks indexes until 0xb8 (kSMCKeyIndexOutOfBounds).
+     if (in.data8 == kCmdGetKeyFromIndex) {
++        const uint32_t index = in.data32;
+         plan.out.key      = 0u;
+         plan.out.data8    = in.data8;
+-        plan.out.result   = kSmcKeyIndexOutOfBounds;
+-        plan.smcResult    = kSmcKeyIndexOutOfBounds;
++        plan.out.data32   = index;
+         plan.isKeyEnum    = true;
+-        plan.knownKey     = false;
+-        plan.ioStatus     = SmcIoStatus::Success;
++        plan.quiet        = true;
++        if (index < kExposedKeyCount) {
++            plan.out.key    = kExposedKeys[index];
++            plan.out.result = kSmcSuccess;
++            plan.smcResult  = kSmcSuccess;
++            plan.knownKey   = true;
++        } else {
++            plan.out.result = kSmcKeyIndexOutOfBounds;
++            plan.smcResult  = kSmcKeyIndexOutOfBounds;
++            plan.knownKey   = false;
++        }
++        plan.ioStatus = SmcIoStatus::Success;
+         memcpy(outBuf, &plan.out, sizeof(plan.out));
+         return plan;
+     }
+@@ -153,7 +242,97 @@
+     plan.out.result = kSmcSuccess;
+     plan.knownKey   = true;
+ 
++    auto setFloat = [&](float v) {
++        plan.out.dataSize       = 4u;
++        plan.out.dataType       = kTypeFlt;
++        plan.out.dataAttributes = kAttrRead;
++        plan.quiet              = true;
++        if (in.data8 == kCmdGetKeyInfo) {
++            // Metadata only.
++        } else if (in.data8 == kCmdReadKey) {
++            memcpy(plan.out.bytes, &v, sizeof(v));
++        } else if (in.data8 == kCmdWriteKey) {
++            plan.ioStatus = SmcIoStatus::NotWritable;
++        } else {
++            plan.ioStatus = SmcIoStatus::Unsupported;
++        }
++    };
++    auto setUi8 = [&](uint8_t v, uint8_t attr) {
++        plan.out.dataSize       = 1u;
++        plan.out.dataType       = kTypeUi8;
++        plan.out.dataAttributes = attr;
++        plan.quiet              = true;
++        if (in.data8 == kCmdGetKeyInfo) {
++            // Metadata only.
++        } else if (in.data8 == kCmdReadKey) {
++            plan.out.bytes[0] = v;
++        } else if (in.data8 == kCmdWriteKey) {
++            plan.ioStatus = SmcIoStatus::NotWritable;
++        } else {
++            plan.ioStatus = SmcIoStatus::Unsupported;
++        }
++    };
++    auto setUi32 = [&](uint32_t v) {
++        plan.out.dataSize       = 4u;
++        plan.out.dataType       = kTypeUi32;
++        plan.out.dataAttributes = kAttrRead;
++        plan.quiet              = true;
++        if (in.data8 == kCmdGetKeyInfo) {
++            // Metadata only.
++        } else if (in.data8 == kCmdReadKey) {
++            plan.out.bytes[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
++            plan.out.bytes[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
++            plan.out.bytes[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
++            plan.out.bytes[3] = static_cast<uint8_t>(v & 0xFFu);
++        } else if (in.data8 == kCmdWriteKey) {
++            plan.ioStatus = SmcIoStatus::NotWritable;
++        } else {
++            plan.ioStatus = SmcIoStatus::Unsupported;
++        }
++    };
++
+     switch (in.key) {
++        case kKeyKeyCount:
++            setUi32(kExposedKeyCount);
++            break;
++
++        // CPU temperature keys (flt Celsius). Map the 4 E-core names to cluster 0,
++        // 4+4 P-core names to clusters 1/2 so Stats' average tracks cluster maxima.
++        case kKeyTe05: case kKeyTe0S: case kKeyTe09: case kKeyTe0H:
++            setFloat(state.sensors.cpuC[0]);
++            break;
++        case kKeyTp01: case kKeyTp05: case kKeyTp09: case kKeyTp0D:
++            setFloat(state.sensors.cpuC[1]);
++            break;
++        case kKeyTp0V: case kKeyTp0Y: case kKeyTp0b: case kKeyTp0e:
++            setFloat(state.sensors.cpuC[2]);
++            break;
++
++        // GPU temperature keys.
++        case kKeyTg0G: case kKeyTg0H: case kKeyTg0K: case kKeyTg0L:
++        case kKeyTg0d: case kKeyTg0e: case kKeyTg0j: case kKeyTg0k:
++            setFloat(state.sensors.gpuC);
++            break;
++
++        // Fan keys (Stats FNum / F0Ac / F0Mn / F0Mx / F0Tg / F0md).
++        case kKeyFNum:
++            setUi8(1u, kAttrRead);
++            break;
++        case kKeyF0Ac:
++        case kKeyF0Tg:
++            setFloat(static_cast<float>(state.sensors.fanRpm > 0 ? state.sensors.fanRpm : 0));
++            break;
++        case kKeyF0Mn:
++            setFloat(0.0f);
++            break;
++        case kKeyF0Mx:
++            setFloat(6000.0f);
++            break;
++        case kKeyF0md:
++        case kKeyF0Md:
++            setUi8(0u, kAttrReadWrite); // automatic mode
++            break;
++
+         case kKeyChls:
+             plan.out.dataSize       = 2u;
+             plan.out.dataType       = kTypeHex;
+--- a/tools/stage1-kc/native-display/X1EAppleSmc.h
++++ b/tools/stage1-kc/native-display/X1EAppleSmc.h
+@@ -20,6 +20,7 @@
+     void (*readState)(uint8_t *chlsSoc, uint8_t *chlsFlags, bool *shipEnabled, bool *shipHeld);
+     IOReturn (*writeChls)(uint8_t soc, uint8_t flags, const char *caller);
+     IOReturn (*writeBscl)(uint8_t val, const char *caller);
++    void (*readSensors)(x1e_smc::SmcSensors &sensors);
+ };
+ 
+ struct SmcLogEntry {
+@@ -110,9 +111,12 @@
+         if (cbs.readState)
+             cbs.readState(&state.chlsSoc, &state.chlsFlags, &state.shipEnabled, &state.shipHeld);
+ 
+-        // 仅在写键命令时才检查管理员权限，避免给高频读/枚举路径增加开销。
+         x1e_smc::SmcParam80 peek{};
+         memcpy(&peek, inBuf, sizeof(peek));
++        if (cbs.readSensors && x1e_smc::isSmcSensorKey(peek.key))
++            cbs.readSensors(state.sensors);
++
++        // 仅在写键命令时才检查管理员权限，避免给高频读/枚举路径增加开销。
+         bool isAdmin = false;
+         if (peek.data8 == x1e_smc::kCmdWriteKey) {
+             isAdmin = (IOUserClient::clientHasPrivilege(
+@@ -140,14 +144,17 @@
+             }
+         }
+ 
+-        recordCall(plan.key, plan.cmd, plan.smcResult, ioStatus, caller, plan.knownKey, plan.isKeyEnum);
++        recordCall(plan.key, plan.cmd, plan.smcResult, ioStatus, caller, plan.knownKey, plan.isKeyEnum, plan.quiet);
+         return ioStatus;
+     }
+ 
+ private:
+     void recordCall(uint32_t key, uint8_t cmd, uint8_t smcResult,
+-                    IOReturn ioStatus, const char *caller, bool knownKey, bool isKeyEnum)
++                    IOReturn ioStatus, const char *caller, bool knownKey, bool isKeyEnum,
++                    bool quiet = false)
+     {
++        if (quiet)
++            return;
+         bool logToConsole = knownKey;
+         char fourcc[5] = {};
+         x1e_smc::formatFourCC(key, fourcc);
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -2785,9 +2785,8 @@
+ static IOLock *gX1EEcLock = nullptr;
+ static int gX1EEcFanRpm = -1;
+ 
+-static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++static int x1eEcFanSampleOnce(void)
+ {
+-    (void)arg1; (void)arg2;
+     if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
+     if (gX1EEcLock) IOLockLock(gX1EEcLock);
+ 
+@@ -2815,7 +2814,13 @@
+                  fr.rc, fr.rpm, fr.fwRev, fr.irqSt, fr.reply[0], fr.reply[1], fr.reply[2]);
+         gX1EDisplay->setProperty("X1EYogaEcFan", buf);
+     }
+-    int val = gX1EEcFanRpm;
++    return gX1EEcFanRpm;
++}
++
++static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    (void)arg1; (void)arg2;
++    int val = x1eEcFanSampleOnce();
+     return sysctl_handle_int(oidp, &val, 0, req);
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_fan, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+@@ -3941,6 +3946,34 @@
+     if (shipEnabled) *shipEnabled = enabled;
+     if (shipHeld) *shipHeld = gX1EBattSnap.limitHeld;
+     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
++}
++
++// Stats sensor keys: cached 500 ms so a round of 15+ SMC key reads only samples TSENS/EC once.
++static void x1eSmcReadSensors(x1e_smc::SmcSensors &out)
++{
++    static uint64_t lastNs = 0;
++    static x1e_tsens::Snapshot cachedSnap = {};
++    static int cachedFanRpm = 0;
++    uint64_t nowNs = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
++    if (lastNs == 0 || nowNs - lastNs >= 500000000ULL) {
++        cachedSnap = x1eTsensSampleAndUpdate();
++        cachedFanRpm = x1eEcFanSampleOnce();
++        lastNs = nowNs;
++    }
++    if (cachedSnap.valid) {
++        auto toC = [](int32_t mc) -> float {
++            return mc > -90000 ? static_cast<float>(mc) / 1000.0f : 0.0f;
++        };
++        out.cpuC[0] = toC(cachedSnap.clusterMaxMc[0]);
++        out.cpuC[1] = toC(cachedSnap.clusterMaxMc[1]);
++        out.cpuC[2] = toC(cachedSnap.clusterMaxMc[2]);
++        out.gpuC = toC(cachedSnap.gpuMaxMc);
++        out.nspC = toC(cachedSnap.nspMaxMc);
++        out.overallC = toC(cachedSnap.overallMaxMc);
++        out.valid = true;
++    }
++    out.fanRpm = cachedFanRpm > 0 ? cachedFanRpm : 0;
+ }
+ 
+ static IOReturn x1eSmcApplyLimit(uint32_t stop, uint32_t resume, uint32_t loggedValue,
+@@ -4012,6 +4045,7 @@
+                     x1eSmcReadState,
+                     x1eSmcWriteChls,
+                     x1eSmcWriteBscl,
++                    x1eSmcReadSensors,
+                 };
+                 smc->setCallbacks(cbs);
+                 IOService *parent = IOService::getResourceService();
+--- a/tools/stage1-kc/native-display/test_apple_smc.cpp
++++ b/tools/stage1-kc/native-display/test_apple_smc.cpp
+@@ -40,7 +40,7 @@
+     using namespace x1e_smc;
+     const SmcState state{80u, 0x01u, false, false};
+ 
+-    // 80 B 与 168 B 下的 cmd 8 (GET_KEY_FROM_INDEX)
++    // 80 B 与 168 B 下的 cmd 8 (GET_KEY_FROM_INDEX)：前 kExposedKeyCount 项有效，越界 0xb8
+     const size_t sizes[] = {kStructSize80, kStructSize168};
+     for (size_t sz : sizes) {
+         uint8_t inBuf[168] = {};
+@@ -50,7 +50,7 @@
+         SmcParam80 req{};
+         req.key    = 0u;
+         req.data8  = kCmdGetKeyFromIndex;
+-        req.data32 = 0u;
++        req.data32 = kExposedKeyCount;
+         memcpy(inBuf, &req, sizeof(req));
+ 
+         const SmcCallPlan plan = evaluateStructCall(inBuf, sz, outBuf, sz, state, false);
+@@ -71,24 +71,31 @@
+         }
+     }
+ 
+-    // 即使 in.key 恰好是 kKeyChls，cmd 8 仍优先返回 0xb8
++    // index 0 返回 #KEY，即使 in.key 恰好是 kKeyChls 也以 data32 下标为准
+     {
+         uint8_t inBuf[168] = {};
+         uint8_t outBuf[168] = {};
+         SmcParam80 req{};
+-        req.key   = kKeyChls;
+-        req.data8 = kCmdGetKeyFromIndex;
++        req.key    = kKeyChls;
++        req.data8  = kCmdGetKeyFromIndex;
++        req.data32 = 0u;
+         memcpy(inBuf, &req, sizeof(req));
+ 
+         const SmcCallPlan plan = evaluateStructCall(inBuf, 168u, outBuf, 168u, state, false);
+         assert(plan.ioStatus == SmcIoStatus::Success);
+         assert(plan.isKeyEnum);
+-        assert(plan.smcResult == kSmcKeyIndexOutOfBounds);
++        assert(plan.knownKey);
++        assert(plan.quiet);
++        assert(plan.smcResult == kSmcSuccess);
++        SmcParam80 rep{};
++        memcpy(&rep, outBuf, sizeof(rep));
++        assert(rep.result == kSmcSuccess);
++        assert(rep.key == kKeyKeyCount);
+     }
+ 
+-    // 模拟 PLSMCMetricsAgent::getAllKeys() 循环：第一次即得 0xb8 并退出
++    // 模拟 Stats getAllKeys()：一直枚举到 0xb8
+     uint32_t iterations = 0u;
+-    for (uint32_t idx = 0u; idx < 16u; ++idx) {
++    for (uint32_t idx = 0u; idx < 128u; ++idx) {
+         uint8_t inBuf[168] = {};
+         uint8_t outBuf[168] = {};
+         SmcParam80 req{};
+@@ -101,12 +108,113 @@
+         ++iterations;
+         SmcParam80 rep{};
+         memcpy(&rep, outBuf, sizeof(rep));
+-        if (rep.result == kSmcKeyIndexOutOfBounds)
++        if (idx < kExposedKeyCount) {
++            assert(rep.result == kSmcSuccess);
++            assert(rep.key == kExposedKeys[idx]);
++        } else {
++            assert(rep.result == kSmcKeyIndexOutOfBounds);
+             break;
++        }
+     }
+-    assert(iterations == 1u);
++    assert(iterations == kExposedKeyCount + 1u);
+ }
+ 
++void testSensorKeys()
++{
++    using namespace x1e_smc;
++    SmcState state{80u, 0x00u, false, false};
++    state.sensors.cpuC[0] = 51.25f;
++    state.sensors.cpuC[1] = 63.5f;
++    state.sensors.cpuC[2] = 47.0f;
++    state.sensors.gpuC = 55.75f;
++    state.sensors.fanRpm = 3456;
++    state.sensors.valid = true;
++
++    // #KEY = kExposedKeyCount, big-endian ui32
++    {
++        SmcParam80 req{};
++        SmcParam80 rep{};
++        req.key = kKeyKeyCount;
++        req.data8 = kCmdGetKeyInfo;
++        SmcCallPlan plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false);
++        assert(plan.ioStatus == SmcIoStatus::Success);
++        assert(plan.quiet);
++        assert(rep.dataSize == 4u && rep.dataType == kTypeUi32);
++        req.data8 = kCmdReadKey;
++        plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false);
++        assert(plan.ioStatus == SmcIoStatus::Success);
++        const uint32_t count = (uint32_t(rep.bytes[0]) << 24) | (uint32_t(rep.bytes[1]) << 16) |
++                               (uint32_t(rep.bytes[2]) << 8) | uint32_t(rep.bytes[3]);
++        assert(count == kExposedKeyCount);
++    }
++
++    // temperature keys: flt, 4 bytes LE
++    struct TempCase { uint32_t key; float expected; };
++    const TempCase temps[] = {
++        { kKeyTe05, 51.25f }, { kKeyTe0S, 51.25f }, { kKeyTe09, 51.25f }, { kKeyTe0H, 51.25f },
++        { kKeyTp01, 63.5f }, { kKeyTp05, 63.5f }, { kKeyTp09, 63.5f }, { kKeyTp0D, 63.5f },
++        { kKeyTp0V, 47.0f }, { kKeyTp0Y, 47.0f }, { kKeyTp0b, 47.0f }, { kKeyTp0e, 47.0f },
++        { kKeyTg0G, 55.75f }, { kKeyTg0H, 55.75f }, { kKeyTg0K, 55.75f }, { kKeyTg0L, 55.75f },
++        { kKeyTg0d, 55.75f }, { kKeyTg0e, 55.75f }, { kKeyTg0j, 55.75f }, { kKeyTg0k, 55.75f },
++    };
++    for (const auto &tc : temps) {
++        SmcParam80 req{};
++        SmcParam80 rep{};
++        req.key = tc.key;
++        req.data8 = kCmdGetKeyInfo;
++        SmcCallPlan plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false);
++        assert(plan.ioStatus == SmcIoStatus::Success && plan.quiet && plan.knownKey);
++        assert(rep.dataSize == 4u && rep.dataType == kTypeFlt && rep.dataAttributes == kAttrRead);
++        req.data8 = kCmdReadKey;
++        plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false);
++        assert(plan.ioStatus == SmcIoStatus::Success);
++        float got = 0.0f;
++        memcpy(&got, rep.bytes, sizeof(got));
++        assert(got == tc.expected);
++        req.data8 = kCmdWriteKey;
++        plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, true);
++        assert(plan.ioStatus == SmcIoStatus::NotWritable);
++    }
++
++    // fan keys
++    {
++        SmcParam80 req{};
++        SmcParam80 rep{};
++        req.key = kKeyFNum;
++        req.data8 = kCmdReadKey;
++        assert(evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false).ioStatus == SmcIoStatus::Success);
++        assert(rep.bytes[0] == 1u);
++        req.key = kKeyF0Ac;
++        req.data8 = kCmdReadKey;
++        assert(evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false).ioStatus == SmcIoStatus::Success);
++        float rpm = 0.0f;
++        memcpy(&rpm, rep.bytes, sizeof(rpm));
++        assert(rpm == 3456.0f);
++        req.key = kKeyF0Mx;
++        assert(evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false).ioStatus == SmcIoStatus::Success);
++        memcpy(&rpm, rep.bytes, sizeof(rpm));
++        assert(rpm == 6000.0f);
++        req.key = kKeyF0md;
++        req.data8 = kCmdReadKey;
++        assert(evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false).ioStatus == SmcIoStatus::Success);
++        assert(rep.bytes[0] == 0u);
++    }
++
++    // all exposed keys are readable / enumerable and unique
++    for (uint32_t i = 0; i < kExposedKeyCount; ++i) {
++        for (uint32_t j = i + 1; j < kExposedKeyCount; ++j)
++            assert(kExposedKeys[i] != kExposedKeys[j]);
++        SmcParam80 req{};
++        SmcParam80 rep{};
++        req.key = kExposedKeys[i];
++        req.data8 = kCmdGetKeyInfo;
++        const SmcCallPlan plan = evaluateStructCall(&req, sizeof(req), &rep, sizeof(rep), state, false);
++        assert(plan.ioStatus == SmcIoStatus::Success);
++        assert(rep.result == kSmcSuccess);
++        assert(rep.dataSize > 0u && rep.dataSize <= 32u && rep.dataType != 0u);
++    }
++}
++
+ void testChlsAndBatteryKeys()
+ {
+     using namespace x1e_smc;
+@@ -281,7 +389,8 @@
+     testClientTypeAndSize();
+     testKeyEnumAndTailZeroing();
+     testChlsAndBatteryKeys();
++    testSensorKeys();
+     testUnknownKeyAndFourCC();
+-    puts("PASS: AppleSMC type-0/1, 80/168B struct, cmd 8->0xb8 enum, and CHLS/BSEC/BSCL/BSEI verified");
++    puts("PASS: AppleSMC type-0/1, 80/168B struct, key enumeration, battery and sensor keys verified");
+     return 0;
+ }

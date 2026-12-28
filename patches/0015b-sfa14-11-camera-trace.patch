@@ -1,0 +1,177 @@
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -1364,6 +1364,62 @@
+ OSDefineMetaClassAndStructors(X1EUsbTransferRing, AppleUSBXHCITransferRing)
+ 
+ static uint64_t camCallbacks, camErrors, camScans, camEnqueueErrors;
++
++// 0015 diagnostic trace: distinguish intermediate isoch events from request completion
++// and record the last 16 transferEvent inputs/return codes. Read via debug.x1e_usb_cam_trace.
++static uint64_t camEnqTotal, camEnqTds, camEnqTrbs;
++static uint64_t camCbCc[32];
++static uint64_t camCbZero, camCbBusy, camCbBad, camCbOther;
++struct CamTraceEvent {
++    uint32_t seq;
++    uint64_t param;
++    uint32_t cc;
++    uint32_t rc;
++    uint32_t residual;
++    uint32_t ctrl;
++    uint32_t trbType;
++    uint32_t slot;
++    uint32_t dci;
++};
++static CamTraceEvent camTraceEvents[16];
++static uint32_t camTraceSeq;
++
++static void camCountRequestTds(AppleUSBXHCIRequest *request, uint32_t *outTds, uint32_t *outTrbs)
++{
++    uint32_t tds = 0u, trbs = 0u;
++    X1EAppleXhciTd *td = request ? x1eXhciReqGetHeadTD(request) : nullptr;
++    for (uint32_t hops = 0; td && hops < 2048u; hops++) {
++        if (reinterpret_cast<uintptr_t>(td) < 0xffff000000000000ULL)
++            break;
++        x1e_usb_virt::Trb *trbsPtr = td->trbs;
++        const uint32_t cnt = td->trbCount;
++        if (reinterpret_cast<uintptr_t>(trbsPtr) >= 0xffff000000000000ULL && cnt > 0u && cnt <= 256u) {
++            tds++;
++            trbs += cnt;
++        }
++        td = td->next;
++    }
++    if (outTds) *outTds = tds;
++    if (outTrbs) *outTrbs = trbs;
++}
++
++static void camRecordTraceEvent(uint32_t cc, uint32_t rc, uint64_t param,
++                                uint32_t status, uint32_t ctrl, uint32_t trbType,
++                                uint32_t slot, uint32_t dci)
++{
++    const uint32_t seq = __atomic_add_fetch(&camTraceSeq, 1u, __ATOMIC_RELAXED);
++    CamTraceEvent &ev = camTraceEvents[(seq - 1u) % 16u];
++    ev.param = param;
++    ev.cc = cc;
++    ev.rc = rc;
++    ev.residual = status & 0xffffffu;
++    ev.ctrl = ctrl;
++    ev.trbType = trbType;
++    ev.slot = slot;
++    ev.dci = dci;
++    __atomic_store_n(&ev.seq, seq, __ATOMIC_RELEASE);
++}
++
+ class X1EUsbIsochTransferRing : public AppleUSBXHCIIsochronousTransferRing {
+     OSDeclareDefaultStructors(X1EUsbIsochTransferRing)
+ 
+@@ -1381,21 +1437,39 @@
+     IOReturn enqueueRequest(AppleUSBXHCIRequest *request) override
+     {
+         sanitizeRequestTds(request, true);
++        uint32_t tds = 0u, trbs = 0u;
++        camCountRequestTds(request, &tds, &trbs);
++        __atomic_fetch_add(&camEnqTotal, 1u, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&camEnqTds, static_cast<uint64_t>(tds), __ATOMIC_RELAXED);
++        __atomic_fetch_add(&camEnqTrbs, static_cast<uint64_t>(trbs), __ATOMIC_RELAXED);
+         auto rc = AppleUSBXHCIIsochronousTransferRing::enqueueRequest(request);
+         if (rc) __atomic_fetch_add(&camEnqueueErrors, 1, __ATOMIC_RELAXED);
+         return rc;
+     }
+     IOReturn transferEvent(StandardUSBXHCI::StandardUSBXHCITRB *event, unsigned long long time) override {
+         __atomic_fetch_add(&camCallbacks, 1, __ATOMIC_RELAXED);
+-        uint32_t status = 0;
+-        if (event) __builtin_memcpy(&status, reinterpret_cast<const uint8_t *>(event)+8, sizeof(status));
+-        const unsigned cc = status >> 24;
++        uint32_t status = 0, ctrl = 0;
++        uint64_t param = 0;
++        if (event) {
++            __builtin_memcpy(&param, reinterpret_cast<const uint8_t *>(event), sizeof(param));
++            __builtin_memcpy(&status, reinterpret_cast<const uint8_t *>(event)+8, sizeof(status));
++            __builtin_memcpy(&ctrl, reinterpret_cast<const uint8_t *>(event)+12, sizeof(ctrl));
++        }
++        const unsigned cc = (status >> 24) & 0xffu;
++        if (cc < 32u) __atomic_fetch_add(&camCbCc[cc], 1u, __ATOMIC_RELAXED);
+         auto rc = AppleUSBXHCIIsochronousTransferRing::transferEvent(event, time);
+         if (rc && (cc == 1 || cc == 13 || cc == 15)) {
+             unsigned idx = cc == 1 ? 0 : (cc == 13 ? 1 : 2);
+             __atomic_fetch_add(&camNonzero[idx], 1u, __ATOMIC_RELAXED);
+             __atomic_store_n(&camLastRc[idx], static_cast<uint32_t>(rc), __ATOMIC_RELAXED);
+         }
++        const uint32_t urc = static_cast<uint32_t>(rc);
++        if (urc == 0u) __atomic_fetch_add(&camCbZero, 1u, __ATOMIC_RELAXED);
++        else if (urc == 0xe00002d5u) __atomic_fetch_add(&camCbBusy, 1u, __ATOMIC_RELAXED);
++        else if (urc == 0xe00002c2u) __atomic_fetch_add(&camCbBad, 1u, __ATOMIC_RELAXED);
++        else __atomic_fetch_add(&camCbOther, 1u, __ATOMIC_RELAXED);
++        camRecordTraceEvent(cc, urc, param, status, ctrl,
++                            (ctrl >> 10) & 0x3fu, (ctrl >> 24) & 0xffu, (ctrl >> 16) & 0x1fu);
+         if (rc) __atomic_fetch_add(&camErrors, 1, __ATOMIC_RELAXED);
+         return rc;
+     }
+@@ -1496,6 +1570,51 @@
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_cam_virt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                   nullptr, 0, x1eUsbCamVirtSysctl, "A", "Read-only usb-host0 1-intr->3-intr virtualizer stats");
+ 
++static int x1eUsbCamTraceSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    char buf[2048];
++    size_t used = 0u;
++    int n = snprintf(buf, sizeof(buf),
++                     "enq=%llu enqErr=%llu enqTds=%llu enqTrbs=%llu scan=%llu cb=%llu zero=%llu busy=%llu bad=%llu other=%llu cc=",
++                     (unsigned long long)__atomic_load_n(&camEnqTotal, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camEnqueueErrors, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camEnqTds, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camEnqTrbs, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camScans, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camCallbacks, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camCbZero, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camCbBusy, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camCbBad, __ATOMIC_RELAXED),
++                     (unsigned long long)__atomic_load_n(&camCbOther, __ATOMIC_RELAXED));
++    if (n > 0 && static_cast<size_t>(n) < sizeof(buf))
++        used = static_cast<size_t>(n);
++    for (unsigned i = 0u; i < 32u && used + 32u < sizeof(buf); i++) {
++        const uint64_t c = __atomic_load_n(&camCbCc[i], __ATOMIC_RELAXED);
++        if (!c) continue;
++        n = snprintf(buf + used, sizeof(buf) - used, "%u:%llu ",
++                     i, (unsigned long long)c);
++        if (n > 0 && used + static_cast<size_t>(n) < sizeof(buf))
++            used += static_cast<size_t>(n);
++    }
++    n = snprintf(buf + used, sizeof(buf) - used, "\n");
++    if (n > 0 && used + static_cast<size_t>(n) < sizeof(buf))
++        used += static_cast<size_t>(n);
++    for (unsigned i = 0u; i < 16u && used + 128u < sizeof(buf); i++) {
++        const uint32_t seq = __atomic_load_n(&camTraceEvents[i].seq, __ATOMIC_ACQUIRE);
++        if (!seq) continue;
++        CamTraceEvent ev = camTraceEvents[i];
++        n = snprintf(buf + used, sizeof(buf) - used,
++                     "ev#%u cc=%u rc=0x%x res=%u ctrl=0x%x type=%u slot=%u dci=%u param=0x%llx\n",
++                     ev.seq, ev.cc, ev.rc, ev.residual, ev.ctrl, ev.trbType,
++                     ev.slot, ev.dci, (unsigned long long)ev.param);
++        if (n > 0 && used + static_cast<size_t>(n) < sizeof(buf))
++            used += static_cast<size_t>(n);
++    }
++    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_cam_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eUsbCamTraceSysctl, "A", "Read-only isoch callback/event trace (last 16 events)");
++
+ class X1EUsbXhci : public AppleUSBXHCI {
+     OSDeclareDefaultStructors(X1EUsbXhci)
+ 
+@@ -2239,6 +2358,7 @@
+             sysctl_register_oid(&sysctl__debug_x1e_usb_cam_virt);
+             sysctl_register_oid(&sysctl__debug_x1e_usb_cam_notify);
+             sysctl_register_oid(&sysctl__debug_x1e_usb_cam_limit);
++            sysctl_register_oid(&sysctl__debug_x1e_usb_cam_trace);
+             gCamVirtSysctlRegistered = true;
+         }
+         retain();
+@@ -2267,6 +2387,8 @@
+         sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_limit);
+     if (gCamVirtSysctlRegistered)
+         sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_virt);
++    if (gCamVirtSysctlRegistered)
++        sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_trace);
+ #if X1E_USB_TOUCH_TEST
+     if (gUsbTouchTestRegistered)
+         sysctl_unregister_oid(&sysctl__debug_x1e_usb_touch_test);

@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import SwiftUI
 
 enum Shell {
@@ -15,8 +16,8 @@ enum Shell {
         } catch {
             return (1, error.localizedDescription)
         }
-        proc.waitUntilExit()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
         let out = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return (proc.terminationStatus, out)
     }
@@ -31,199 +32,180 @@ enum Shell {
 
     static func sysctlRead(_ key: String) -> String {
         let (rc, out) = run("/usr/sbin/sysctl", ["-n", key])
-        return rc == 0 ? out : "unavailable"
-    }
-
-    static func ioregValue(_ key: String) -> String {
-        let (_, out) = run("/bin/sh", ["-c", "/usr/sbin/ioreg -l -w0 | /usr/bin/grep -m1 '\"\(key)\"'"])
-        if let eq = out.range(of: "= ") {
-            return String(out[eq.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
-        }
-        return out.isEmpty ? "not found" : out
+        return rc == 0 ? out : "不可用"
     }
 
     static func isLaunchDaemonLoaded(_ label: String) -> Bool {
         let (rc, _) = run("/bin/launchctl", ["print", "system/\(label)"])
         return rc == 0
     }
+
+    static func isProcessRunning(_ name: String) -> Bool {
+        let (rc, _) = run("/usr/bin/pgrep", ["-x", name])
+        return rc == 0
+    }
+
+    static func defaultsRead(_ path: String, _ key: String) -> String {
+        let (rc, out) = run("/usr/bin/defaults", ["read", path, key])
+        return rc == 0 ? out : "未设置"
+    }
 }
 
-final class AppState: ObservableObject {
-    @Published var currentUser: String = NSUserName()
-    @Published var autoLoginStatus: String = "Checking…"
-    @Published var newPassword: String = ""
-    @Published var confirmPassword: String = ""
-    @Published var passwordMessage: String = ""
+final class Model: ObservableObject {
+    @Published var info = [String: String]()
+    @Published var brightness = 28.0
+    @Published var limit = 100.0
+    @Published var inputBoostOn = true
+    @Published var audioAutoStartOn = false
+    @Published var smcEnabled = false
+    @Published var message = ""
+    @Published var tab = 0
 
-    @Published var brightnessPct: Double = 50
-    @Published var oledBrightnessInfo: String = "—"
-    @Published var backlightDiagInfo: String = "—"
-    @Published var displayInfo: String = "—"
+    let audioPlistLabel = "org.sfa14.audio"
+    let audioPlistPath = "/Library/LaunchDaemons/org.sfa14.audio.plist"
+    let powerPlistPath = "/Library/LaunchDaemons/org.sfa14.powerprofile.plist"
+    let smcPlistLabel = "com.x1e.smc-enable"
+    let vtPlistLabel = "com.x1e.vt-encoderd"
 
-    @Published var audioPluginInstalled: Bool = false
-    @Published var coreAudioRunning: Bool = false
-    @Published var audioAutoStartEnabled: Bool = false
-    @Published var audioAutoStartStatus: String = "Not installed"
-    @Published var adspStatus: String = "—"
-    @Published var audioStatus: String = "—"
-    @Published var audioMessage: String = ""
-    private let audioPlistLabel = "org.sfa14.audio"
-    private let audioPlistPath = "/Library/LaunchDaemons/org.sfa14.audio.plist"
-
-    @Published var diskPhysical: String = "—"
-    @Published var diskContainer: String = "—"
-    @Published var diskMessage: String = ""
-
-    @Published var batteryInfo: String = "—"
-    @Published var batteryLimitRaw: String = "—"
-    @Published var batteryLimitDecoded: String = "—"
-    @Published var batteryStopPct: Double = 80
-    @Published var batteryPersistEnabled: Bool = false
-    @Published var batteryPersistStatus: String = "Not installed"
-    @Published var batteryLimitMessage: String = ""
-    private let batteryPlistLabel = "org.sfa14.batterylimit"
-    private let batteryPlistPath = "/Library/LaunchDaemons/org.sfa14.batterylimit.plist"
-
-    @Published var wifiInfo: String = "—"
-    @Published var caPrefsInfo: String = "—"
-
-    @Published var cpuGov: String = "—"
-    @Published var inputBoostOn: Bool = true
-    @Published var cpuClusters: String = "—"
-    @Published var bootPowerStatus: String = "Not configured"
-    @Published var powerMessage: String = ""
-    private let powerPlistPath = "/Library/LaunchDaemons/org.sfa14.powerprofile.plist"
-
-    func refreshAll() {
-        refreshAccount()
-        refreshDisplay()
-        refreshPower()
-        refreshBatteryLimit()
-        refreshAudio()
-        refreshDisk()
-        refreshStatus()
-    }
-
-    func refreshAccount() {
-        let (rc, autoUser) = Shell.run("/usr/bin/defaults", ["read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
-        let hasKc = FileManager.default.fileExists(atPath: "/etc/kcpassword")
-        if rc == 0 && !autoUser.isEmpty {
-            autoLoginStatus = "Enabled (\(autoUser), kcpassword=\(hasKc ? "present" : "missing"))"
-        } else {
-            autoLoginStatus = hasKc ? "Disabled (kcpassword still present)" : "Disabled"
-        }
-    }
-
-    func changePassword() {
-        guard !newPassword.isEmpty else {
-            passwordMessage = "Password cannot be empty."
-            return
-        }
-        guard newPassword == confirmPassword else {
-            passwordMessage = "Passwords do not match."
-            return
-        }
-        let user = currentUser
-        let tmpPw = FileManager.default.temporaryDirectory.appendingPathComponent("sfa14-pw-\(UUID().uuidString)")
-        do {
-            try newPassword.data(using: .utf8)?.write(to: tmpPw, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpPw.path)
-        } catch {
-            passwordMessage = "Failed to stage temporary file: \(error.localizedDescription)"
-            return
-        }
-        defer { try? FileManager.default.removeItem(at: tmpPw) }
-
-        let py = """
-        import hashlib, os, plistlib, shutil, sys
-        user = sys.argv[1]
-        pw_file = sys.argv[2]
-        with open(pw_file, "rb") as f:
-            pw = f.read()
-        p = f"/var/db/dslocal/nodes/Default/users/{user}.plist"
-        shutil.copy2(p, p + ".bak")
-        salt = os.urandom(32)
-        iters = 50000
-        entropy = hashlib.pbkdf2_hmac("sha512", pw, salt, iters, dklen=128)
-        shadow = plistlib.dumps({
-            "SALTED-SHA512-PBKDF2": {
-                "entropy": entropy,
-                "iterations": iters,
-                "salt": salt,
+    static func parseMaxTemp(_ tsens: String) -> String {
+        for part in tsens.split(separator: " ") {
+            if part.hasPrefix("max=") {
+                return String(part.dropFirst(4))
             }
-        }, fmt=plistlib.FMT_BINARY)
-        with open(p, "rb") as f:
-            rec = plistlib.load(f)
-        rec["ShadowHashData"] = [shadow]
-        rec["authentication_authority"] = [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"]
-        with open(p, "wb") as f:
-            plistlib.dump(rec, f, fmt=plistlib.FMT_BINARY)
-        os.chmod(p, 0o600)
-        """
-        let pyFile = FileManager.default.temporaryDirectory.appendingPathComponent("sfa14-pw-\(UUID().uuidString).py")
-        do {
-            try py.write(to: pyFile, atomically: true, encoding: .utf8)
-        } catch {
-            passwordMessage = "Failed to write helper script: \(error.localizedDescription)"
-            return
         }
-        defer { try? FileManager.default.removeItem(at: pyFile) }
+        return "—"
+    }
 
-        let cmd = "/usr/bin/python3 '\(pyFile.path)' '\(user)' '\(tmpPw.path)' && /usr/bin/killall opendirectoryd"
-        let (rc, out) = Shell.runAdmin(cmd)
-        if rc != 0 {
-            passwordMessage = "Update failed: \(out)"
-            return
+    static func decodeBatteryLimit(_ raw: String) -> String {
+        guard let val = Int(raw), val >= 100 else {
+            return raw == "0" ? "未限制 (0)" : raw
+        }
+        let stop = val / 100
+        let resume = val % 100
+        guard (50...100).contains(stop), (0...100).contains(resume) else {
+            return raw
+        }
+        return "\(stop)% 停充 / \(resume)% 恢复 (\(val))"
+    }
+
+    private func countFiles(at path: String, suffix: String? = nil) -> Int {
+        guard let enumerator = FileManager.default.enumerator(atPath: path) else { return 0 }
+        var count = 0
+        for case let item as String in enumerator {
+            let full = (path as NSString).appendingPathComponent(item)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else {
+                continue
+            }
+            if let suffix = suffix {
+                if item.hasSuffix(suffix) { count += 1 }
+            } else {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    func refresh() {
+        let keys = [
+            "batt", "batt_limit", "brightness",
+            "cpufreq_clusters", "cpufreq_gov", "input_boost",
+            "tsens", "ec_fan",
+            "adsp_pas_status", "audio_status",
+            "vpu_status", "vtpv_status",
+            "smc", "typec_status", "typec_pan", "dp0_status"
+        ]
+        for k in keys {
+            info[k] = Shell.sysctlRead("debug.x1e_" + k)
         }
 
-        // Wait briefly for opendirectoryd to restart, then self-verify
-        Thread.sleep(forTimeInterval: 1.5)
-        let (vrc, vout) = Shell.run("/usr/bin/dscl", [".", "-authonly", user, newPassword])
-        if vrc == 0 {
-            newPassword = ""
-            confirmPassword = ""
-            passwordMessage = "Password updated and verified (AUTH_OK). Backup saved at \(user).plist.bak."
+        if let b = Double(info["brightness"] ?? "") {
+            brightness = min(max(b, 5), 100)
+        }
+        if let rawLimit = Int(info["batt_limit"] ?? ""), rawLimit >= 100 {
+            limit = Double(min(max(rawLimit / 100, 55), 100))
+        }
+        inputBoostOn = (info["input_boost"] == "1")
+        smcEnabled = (info["smc"] == "1")
+        info["max_temp"] = Self.parseMaxTemp(info["tsens"] ?? "")
+        info["batt_limit_desc"] = Self.decodeBatteryLimit(info["batt_limit"] ?? "")
+        info["wifi"] = Shell.run("/sbin/ifconfig", ["en0"]).1.contains("status: active") ? "已连接" : "未连接"
+
+        // Boot power profile
+        if FileManager.default.fileExists(atPath: powerPlistPath) {
+            let comment = Shell.defaultsRead(powerPlistPath, "Comment")
+            info["boot_power"] = comment == "未设置" ? "已启用" : comment
         } else {
-            passwordMessage = "Written, but verification failed: \(vout). Restore \(user).plist.bak if needed."
+            info["boot_power"] = "未配置（默认性能）"
         }
+
+        // Audio & Video daemon states
+        let audioDriver = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/X1EAudio.driver")
+        info["audio_driver"] = audioDriver ? "已安装" : "缺失"
+        info["coreaudiod"] = Shell.isProcessRunning("coreaudiod") ? "运行中" : "未运行"
+        let audioInstalled = FileManager.default.fileExists(atPath: audioPlistPath)
+        let audioLoaded = audioInstalled && Shell.isLaunchDaemonLoaded(audioPlistLabel)
+        audioAutoStartOn = audioInstalled
+        info["audio_daemon"] = audioInstalled ? (audioLoaded ? "已安装（已加载）" : "已安装（未加载）") : "未安装"
+        info["vt_daemon"] = Shell.isLaunchDaemonLoaded(vtPlistLabel) ? "已加载" : "未加载"
+
+        // SMC & protection & cache
+        info["smc_daemon"] = Shell.isLaunchDaemonLoaded(smcPlistLabel) ? "已加载" : "未加载"
+        let cacheRoot = "/Library/GPUBundles/NativeAdrenoMetal.cache"
+        let fm = FileManager.default
+        var pcmDirs = [String]()
+        if let entries = try? fm.contentsOfDirectory(atPath: cacheRoot) {
+            pcmDirs = entries.filter { $0.hasPrefix("msl-modules-") }.sorted()
+        }
+        let pcmCount = pcmDirs.reduce(0) { $0 + countFiles(at: "\(cacheRoot)/\($1)", suffix: ".pcm") }
+        let airCount = countFiles(at: "\(cacheRoot)/air-v3")
+        info["metal_cache"] = pcmDirs.isEmpty
+            ? "未创建（air-v3: \(airCount) 个文件）"
+            : "\(pcmDirs.joined(separator: ", ")): \(pcmCount) 个 .pcm · air-v3: \(airCount) 个文件"
+        info["ca_fbc"] = Shell.defaultsRead("/Library/Preferences/com.apple.windowserver", "CAEnableFramebufferCompression")
+        info["sw_auto_dl"] = Shell.defaultsRead("/Library/Preferences/com.apple.SoftwareUpdate", "AutomaticDownload")
+
+        // USB
+        info["usb"] = Shell.run("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0"]).1
+            .components(separatedBy: "\n")
+            .compactMap { line in
+                line.components(separatedBy: "+-o ").dropFirst().first?.components(separatedBy: "@").first
+            }
+            .filter { !$0.hasPrefix("Root") }
+            .joined(separator: "\n")
+
+        // Read-only system & disk
+        info["sw_vers"] = Shell.run("/usr/bin/sw_vers", []).1
+        info["timezone"] = TimeZone.current.identifier
+        info["user"] = NSUserName()
+        let (arc, autoUser) = Shell.run("/usr/bin/defaults", ["read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
+        info["autologin"] = (arc == 0 && !autoUser.isEmpty) ? "已开启（\(autoUser)）" : "未开启"
+        info["disk"] = Shell.run("/usr/sbin/diskutil", ["list", "disk0"]).1
+        info["df"] = Shell.run("/bin/df", ["-h", "/", "/System/Volumes/Data"]).1
     }
 
-    func disableAutoLogin() {
-        let cmd = "/usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true; /bin/rm -f /etc/kcpassword"
-        let (rc, out) = Shell.runAdmin(cmd)
-        passwordMessage = rc == 0 ? "Auto-login disabled." : "Failed: \(out)"
-        refreshAccount()
-    }
+    func value(_ k: String) -> String { info[k] ?? "读取中" }
 
-    func refreshDisplay() {
-        let raw = Shell.sysctlRead("debug.x1e_brightness")
-        if let val = Double(raw) {
-            brightnessPct = min(max(val, 0), 100)
-        }
-        oledBrightnessInfo = Shell.ioregValue("X1EOledBrightness")
-        backlightDiagInfo = Shell.ioregValue("X1EBacklightDiag")
-        let (_, sp) = Shell.run("/bin/sh", ["-c", "/usr/sbin/system_profiler SPDisplaysDataType 2>/dev/null | /usr/bin/grep -E 'Resolution:|UI Looks like:'"])
-        displayInfo = sp.isEmpty ? "Unavailable" : sp
+    func write(_ args: [String], admin: Bool = false, okText: String = "设置已应用") {
+        let pair = admin
+            ? Shell.runAdmin("/usr/sbin/sysctl -w " + args.joined(separator: " "))
+            : Shell.run("/usr/sbin/sysctl", ["-w"] + args)
+        message = pair.0 == 0 ? okText : pair.1
+        refresh()
     }
 
     func applyBrightness(_ pct: Int) {
-        let clamped = max(0, min(100, pct))
-        _ = Shell.run("/usr/sbin/sysctl", ["-w", "debug.x1e_brightness=\(clamped)"])
-        brightnessPct = Double(clamped)
-        oledBrightnessInfo = Shell.ioregValue("X1EOledBrightness")
-        backlightDiagInfo = Shell.ioregValue("X1EBacklightDiag")
+        let clamped = max(5, min(100, pct))
+        brightness = Double(clamped)
+        write(["debug.x1e_brightness=\(clamped)"], okText: "亮度已设为 \(clamped)%")
     }
 
-    func refreshPower() {
-        cpuGov = Shell.sysctlRead("debug.x1e_cpufreq_gov")
-        inputBoostOn = Shell.sysctlRead("debug.x1e_input_boost") == "1"
-        cpuClusters = Shell.sysctlRead("debug.x1e_cpufreq_clusters")
-        if FileManager.default.fileExists(atPath: powerPlistPath) {
-            let (_, out) = Shell.run("/usr/bin/defaults", ["read", powerPlistPath, "Comment"])
-            bootPowerStatus = out.isEmpty ? "Enabled" : out
-        } else {
-            bootPowerStatus = "Not configured (defaults to Performance)"
+    func applyPowerPreset(name: String, gov: Int, boost: Int, khz: Int? = nil) {
+        var args = ["debug.x1e_input_boost=\(boost)", "debug.x1e_cpufreq_gov=\(gov)"]
+        if let khz = khz {
+            args.append("debug.x1e_cpufreq_khz=\(khz)")
         }
+        write(args, okText: "已切换档位：\(name)")
     }
 
     func saveBootPowerProfile(name: String, gov: Int, boost: Int, khz: Int? = nil) {
@@ -254,181 +236,58 @@ final class AppState: ObservableObject {
         do {
             try plist.write(to: tmp, atomically: true, encoding: .utf8)
         } catch {
-            powerMessage = "Failed to stage plist: \(error.localizedDescription)"
+            message = "写入临时配置失败：\(error.localizedDescription)"
             return
         }
         defer { try? FileManager.default.removeItem(at: tmp) }
-
         let cmd = "/usr/bin/install -o root -g wheel -m 644 '\(tmp.path)' '\(powerPlistPath)'"
         let (rc, out) = Shell.runAdmin(cmd)
         if rc == 0 {
-            applyPowerPreset(name: "\(name) (saved for boot)", gov: gov, boost: boost, khz: khz)
+            applyPowerPreset(name: "\(name)（已设为开机保持）", gov: gov, boost: boost, khz: khz)
         } else {
-            powerMessage = "Failed to install LaunchDaemon: \(out)"
+            message = "保存开机档位失败：\(out)"
         }
     }
 
     func clearBootPowerProfile() {
         let (rc, out) = Shell.runAdmin("/bin/rm -f '\(powerPlistPath)'")
-        powerMessage = rc == 0 ? "Boot power profile removed." : "Failed: \(out)"
-        refreshPower()
+        message = rc == 0 ? "已清除开机性能档位" : "清除失败：\(out)"
+        refresh()
     }
 
-    func applyPowerPreset(name: String, gov: Int, boost: Int, khz: Int? = nil) {
-        var args = ["-w", "debug.x1e_input_boost=\(boost)", "debug.x1e_cpufreq_gov=\(gov)"]
-        if let khz = khz {
-            args.append("debug.x1e_cpufreq_khz=\(khz)")
-        }
-        let (rc, out) = Shell.run("/usr/sbin/sysctl", args)
-        powerMessage = rc == 0 ? "Applied preset: \(name)" : "Failed: \(out)"
-        refreshPower()
-    }
-
-    func toggleInputBoost(_ on: Bool) {
-        let (rc, out) = Shell.run("/usr/sbin/sysctl", ["-w", "debug.x1e_input_boost=\(on ? 1 : 0)"])
-        powerMessage = rc == 0 ? "Input boost \(on ? "enabled" : "disabled")." : "Failed: \(out)"
-        refreshPower()
-    }
-
-    static func encodeBatteryLimit(stopPct: Int) -> Int {
+    func applyTempBatteryLimit(_ stopPct: Int) {
         let stop = max(55, min(100, stopPct))
         let resume = max(50, stop - 5)
-        return stop * 100 + resume
-    }
-
-    static func decodeBatteryLimit(_ raw: String) -> (stop: Int, resume: Int, encoded: Int)? {
-        guard let val = Int(raw), val >= 100 else { return nil }
-        let stop = val / 100
-        let resume = val % 100
-        guard (50...100).contains(stop), (0...100).contains(resume) else { return nil }
-        return (stop, resume, val)
-    }
-
-    func refreshBatteryLimit() {
-        let raw = Shell.sysctlRead("debug.x1e_batt_limit")
-        batteryLimitRaw = raw
-        if let decoded = Self.decodeBatteryLimit(raw) {
-            batteryLimitDecoded = "\(decoded.stop)% stop / \(decoded.resume)% resume (\(decoded.encoded))"
-            batteryStopPct = Double(max(55, min(100, decoded.stop)))
-        } else if raw == "0" {
-            batteryLimitDecoded = "Unrestricted (0)"
-        } else {
-            batteryLimitDecoded = raw
-        }
-        batteryInfo = Shell.ioregValue("X1EBattery")
-        let installed = FileManager.default.fileExists(atPath: batteryPlistPath)
-        let loaded = installed && Shell.isLaunchDaemonLoaded(batteryPlistLabel)
-        batteryPersistEnabled = installed
-        if installed {
-            let (rc, comment) = Shell.run("/usr/bin/defaults", ["read", batteryPlistPath, "Comment"])
-            let stateText = loaded ? "loaded" : "not loaded"
-            if rc == 0 && !comment.isEmpty {
-                batteryPersistStatus = "Installed (\(stateText)) — \(comment)"
-            } else {
-                batteryPersistStatus = "Installed (\(stateText))"
-            }
-        } else {
-            batteryPersistStatus = "Not installed"
-        }
-    }
-
-    func applyBatteryLimit(stopPct: Int) {
-        let stop = max(55, min(100, stopPct))
-        let resume = max(50, stop - 5)
-        let encoded = Self.encodeBatteryLimit(stopPct: stop)
-        batteryStopPct = Double(stop)
-        let (rc, out) = Shell.run("/usr/sbin/sysctl", ["-w", "debug.x1e_batt_limit=\(encoded)"])
-        batteryLimitMessage = rc == 0
-            ? "Applied battery limit: \(stop)% stop / \(resume)% resume (\(encoded))."
-            : "Failed to set debug.x1e_batt_limit=\(encoded): \(out)"
-        refreshBatteryLimit()
-    }
-
-    func setBatteryLimitPersist(_ enabled: Bool) {
-        if !enabled {
-            let cmd = "(/bin/launchctl bootout system/\(batteryPlistLabel) 2>/dev/null || true) && /bin/rm -f '\(batteryPlistPath)'"
-            let (rc, out) = Shell.runAdmin(cmd)
-            batteryLimitMessage = rc == 0 ? "Battery limit LaunchDaemon removed." : "Failed to remove LaunchDaemon: \(out)"
-            refreshBatteryLimit()
-            return
-        }
-
-        let stop = max(55, min(100, Int(batteryStopPct)))
-        let resume = max(50, stop - 5)
-        let encoded = Self.encodeBatteryLimit(stopPct: stop)
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(batteryPlistLabel)</string>
-            <key>Comment</key>
-            <string>\(stop)% stop / \(resume)% resume (\(encoded))</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>/usr/sbin/sysctl</string>
-                <string>-w</string>
-                <string>debug.x1e_batt_limit=\(encoded)</string>
-            </array>
-            <key>RunAtLoad</key>
-            <true/>
-        </dict>
-        </plist>
-        """
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("org.sfa14.batterylimit.plist")
-        do {
-            try plist.write(to: tmp, atomically: true, encoding: .utf8)
-        } catch {
-            batteryLimitMessage = "Failed to stage plist: \(error.localizedDescription)"
-            refreshBatteryLimit()
-            return
-        }
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        let cmd = "/bin/cp '\(tmp.path)' '\(batteryPlistPath)' && /usr/sbin/chown root:wheel '\(batteryPlistPath)' && /bin/chmod 644 '\(batteryPlistPath)' && (/bin/launchctl bootout system/\(batteryPlistLabel) 2>/dev/null || true) && /bin/launchctl bootstrap system '\(batteryPlistPath)'"
-        let (rc, out) = Shell.runAdmin(cmd)
-        batteryLimitMessage = rc == 0
-            ? "Persistent battery limit installed & loaded (\(stop)% / \(resume)%, \(encoded))."
-            : "Failed to install LaunchDaemon: \(out)"
-        refreshBatteryLimit()
+        let encoded = stop * 100 + resume
+        limit = Double(stop)
+        write(
+            ["debug.x1e_batt_limit=\(encoded)"],
+            admin: true,
+            okText: "已临时设为 \(stop)% 停充 / \(resume)% 恢复（不持久化）"
+        )
     }
 
     func startFullAudio() {
-        let (rc1, out1) = Shell.run("/usr/sbin/sysctl", ["-w", "debug.x1e_adsp_pas=2"])
-        if rc1 != 0 {
-            audioMessage = "ADSP PAS start failed: \(out1)"
-            refreshAudio()
-            return
-        }
-        Thread.sleep(forTimeInterval: 2.0)
-        let (rc2, out2) = Shell.runAdmin("/usr/sbin/sysctl -w debug.x1e_audio_ctrl=50")
-        audioMessage = rc2 == 0 ? "Full audio bring-up triggered (PAS=2 + ctrl=50)." : "ctrl=50 failed: \(out2)"
-        Thread.sleep(forTimeInterval: 2.0)
-        refreshAudio()
+        let cmd = "/usr/sbin/sysctl -w debug.x1e_adsp_pas=2 && sleep 2 && /usr/sbin/sysctl -w debug.x1e_audio_ctrl=50"
+        let (rc, out) = Shell.runAdmin(cmd)
+        message = rc == 0 ? "已触发音频拉起（PAS=2 + ctrl=50）" : "拉起音频失败：\(out)"
+        refresh()
     }
 
-    func refreshAudio() {
-        audioPluginInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/X1EAudio.driver")
-        let (rc, _) = Shell.run("/usr/bin/pgrep", ["-x", "coreaudiod"])
-        coreAudioRunning = (rc == 0)
-        let installed = FileManager.default.fileExists(atPath: audioPlistPath)
-        let loaded = installed && Shell.isLaunchDaemonLoaded(audioPlistLabel)
-        audioAutoStartEnabled = installed
-        audioAutoStartStatus = installed ? "Installed (\(loaded ? "loaded" : "not loaded"))" : "Not installed"
-        adspStatus = Shell.sysctlRead("debug.x1e_adsp_pas_status")
-        audioStatus = Shell.sysctlRead("debug.x1e_audio_status")
+    func restartCoreAudio() {
+        let (rc, out) = Shell.runAdmin("/bin/launchctl kickstart -k system/com.apple.audio.coreaudiod")
+        message = rc == 0 ? "已重启 coreaudiod" : "重启失败：\(out)"
+        refresh()
     }
 
     func setAudioAutoStart(_ enabled: Bool) {
         if !enabled {
             let cmd = "(/bin/launchctl bootout system/\(audioPlistLabel) 2>/dev/null || true) && /bin/rm -f '\(audioPlistPath)'"
             let (rc, out) = Shell.runAdmin(cmd)
-            audioMessage = rc == 0 ? "Audio auto-start LaunchDaemon removed." : "Failed to remove LaunchDaemon: \(out)"
-            refreshAudio()
+            message = rc == 0 ? "已关闭音频开机自启（org.sfa14.audio）" : "关闭失败：\(out)"
+            refresh()
             return
         }
-
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -451,288 +310,262 @@ final class AppState: ObservableObject {
         do {
             try plist.write(to: tmp, atomically: true, encoding: .utf8)
         } catch {
-            audioMessage = "Failed to stage plist: \(error.localizedDescription)"
-            refreshAudio()
+            message = "写入临时配置失败：\(error.localizedDescription)"
             return
         }
         defer { try? FileManager.default.removeItem(at: tmp) }
-
-        let cmd = "/bin/cp '\(tmp.path)' '\(audioPlistPath)' && /usr/sbin/chown root:wheel '\(audioPlistPath)' && /bin/chmod 644 '\(audioPlistPath)' && (/bin/launchctl bootout system/\(audioPlistLabel) 2>/dev/null || true) && /bin/launchctl bootstrap system '\(audioPlistPath)'"
+        let cmd = "/usr/bin/install -o root -g wheel -m 644 '\(tmp.path)' '\(audioPlistPath)' && (/bin/launchctl bootout system/\(audioPlistLabel) 2>/dev/null || true) && /bin/launchctl bootstrap system '\(audioPlistPath)'"
         let (rc, out) = Shell.runAdmin(cmd)
-        audioMessage = rc == 0
-            ? "Audio auto-start LaunchDaemon installed & loaded."
-            : "Failed to install LaunchDaemon: \(out)"
-        refreshAudio()
+        message = rc == 0 ? "已安装并加载音频开机自启（org.sfa14.audio）" : "安装失败：\(out)"
+        refresh()
     }
 
-    func enableCoreAudio() {
-        let cmd = "/bin/launchctl enable system/com.apple.audio.coreaudiod && (/bin/launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist || /bin/launchctl kickstart -k system/com.apple.audio.coreaudiod)"
-        let (rc, out) = Shell.runAdmin(cmd)
-        audioMessage = rc == 0 ? "coreaudiod enabled and started." : "Failed: \(out)"
-        Thread.sleep(forTimeInterval: 1.0)
-        refreshAudio()
-    }
-
-    func runAdspSurvey() {
-        let (rc, out) = Shell.run("/usr/sbin/sysctl", ["-w", "debug.x1e_adsp_pas=1"])
-        audioMessage = rc == 0 ? "ADSP survey completed." : "Survey failed: \(out)"
-        refreshAudio()
-    }
-
-    func refreshDisk() {
-        let (_, phys) = Shell.run("/bin/sh", ["-c", "/usr/sbin/diskutil info disk0s4 2>/dev/null | /usr/bin/grep 'Disk Size:'"])
-        let (_, cont) = Shell.run("/bin/sh", ["-c", "/usr/sbin/diskutil apfs list disk2 2>/dev/null | /usr/bin/grep 'Size (Capacity Ceiling):'"])
-        diskPhysical = phys.isEmpty ? "Unavailable" : phys
-        diskContainer = cont.isEmpty ? "Unavailable" : cont
-    }
-
-    func expandApfs() {
-        let (rc, out) = Shell.runAdmin("/usr/sbin/diskutil apfs resizeContainer disk0s4 0")
-        diskMessage = rc == 0 ? "APFS container resized to fill disk0s4." : "Resize failed: \(out)"
-        refreshDisk()
-    }
-
-    func refreshStatus() {
-        batteryInfo = Shell.ioregValue("X1EBattery")
-        let (_, wf) = Shell.run("/bin/sh", ["-c", "/sbin/ifconfig en0 2>/dev/null | /usr/bin/grep -E 'inet |status:'"])
-        wifiInfo = wf.isEmpty ? "en0 unavailable" : wf
-        let (_, ca) = Shell.run("/usr/bin/defaults", ["read", "/Library/Preferences/com.apple.windowserver", "CAEnableFramebufferCompression"])
-        caPrefsInfo = "CAEnableFramebufferCompression = \(ca.isEmpty ? "unset" : ca)"
+    func toggleSmc() {
+        let next = smcEnabled ? 0 : 1
+        write(
+            ["debug.x1e_smc=\(next)"],
+            admin: true,
+            okText: next == 1 ? "已启用 AppleSMC 兼容层" : "已关闭 AppleSMC 兼容层"
+        )
     }
 }
 
-struct ContentView: View {
-    @StateObject private var state = AppState()
+struct Panel: View {
+    @StateObject var m = Model()
+
+    func details(_ k: String) -> some View {
+        Text(m.value(k))
+            .font(.system(.caption, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     var body: some View {
-        TabView {
-            passwordTab
-                .tabItem { Label("Password", systemImage: "key.fill") }
-            displayTab
-                .tabItem { Label("Display", systemImage: "sun.max.fill") }
-            powerTab
-                .tabItem { Label("Power", systemImage: "bolt.fill") }
-            audioTab
-                .tabItem { Label("Audio", systemImage: "speaker.wave.2.fill") }
-            diskTab
-                .tabItem { Label("Disk", systemImage: "internaldrive.fill") }
-            statusTab
-                .tabItem { Label("Status", systemImage: "info.circle.fill") }
-        }
-        .padding(16)
-        .frame(minWidth: 640, minHeight: 520)
-        .onAppear { state.refreshAll() }
-    }
-
-    private var passwordTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Account Password (\(state.currentUser))").font(.headline)
-            Text("Updates SALTED-SHA512-PBKDF2 directly in dslocal (works around eDSOperationFailed -14483), saves a .bak backup, and self-verifies with dscl -authonly.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            SecureField("New password", text: $state.newPassword)
-            SecureField("Confirm password", text: $state.confirmPassword)
-
-            HStack {
-                Button("Change Password (Safe)") { state.changePassword() }
-                    .keyboardShortcut(.defaultAction)
-                Button("Disable Auto-Login") { state.disableAutoLogin() }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "laptopcomputer")
+                    .font(.title)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Acer Swift 14 AI").font(.title2.bold())
+                    Text("SFA14-11 · Snapdragon X Elite · v1.2.0").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                HStack(spacing: 10) {
+                    Label(m.value("wifi"), systemImage: "wifi")
+                    Label(m.value("batt") + "%", systemImage: "battery.75percent")
+                    Label(m.value("max_temp"), systemImage: "thermometer.medium")
+                    Label(m.value("ec_fan") + " RPM", systemImage: "fan")
+                }
+                .font(.caption.monospacedDigit())
+                Button("刷新") { m.refresh() }.keyboardShortcut("r")
             }
 
-            Divider()
-            LabeledContent("Auto-Login", value: state.autoLoginStatus)
-            if !state.passwordMessage.isEmpty {
-                Text(state.passwordMessage)
-                    .font(.callout)
-                    .foregroundColor(.accentColor)
-                    .textSelection(.enabled)
+            Picker("", selection: $m.tab) {
+                Text("显示与性能").tag(0)
+                Text("音频与视频").tag(1)
+                Text("系统与硬件").tag(2)
+                Text("磁盘与系统").tag(3)
             }
-            Spacer()
-        }
-    }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
-    private var displayTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Display & PMIC Backlight").font(.headline)
-            Text(state.displayInfo).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-
-            HStack {
-                Text("Brightness: \(Int(state.brightnessPct))%").frame(width: 120, alignment: .leading)
-                Slider(value: $state.brightnessPct, in: 5...100, step: 1) { editing in
-                    if !editing {
-                        state.applyBrightness(Int(state.brightnessPct))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch m.tab {
+                    case 0:
+                        displayAndPerformanceTab
+                    case 1:
+                        audioAndVideoTab
+                    case 2:
+                        systemAndHardwareTab
+                    default:
+                        diskAndSystemTab
                     }
                 }
-                Button("Apply") { state.applyBrightness(Int(state.brightnessPct)) }
+                .padding(8)
             }
 
+            Divider()
+            Text(m.message.isEmpty ? "就绪" : m.message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .textSelection(.enabled)
+        }
+        .padding(20)
+        .frame(minWidth: 780, minHeight: 590)
+        .onAppear { m.refresh() }
+        .onChange(of: m.tab) {
+            m.refresh()
+            m.message = ""
+        }
+    }
+
+    private var displayAndPerformanceTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("内置屏幕 • 2560 × 1600").font(.headline)
             HStack {
-                ForEach([15, 35, 50, 75, 100], id: \.self) { pct in
-                    Button("\(pct)%") { state.applyBrightness(pct) }
+                Slider(value: $m.brightness, in: 5...100, step: 1)
+                Text("\(Int(m.brightness))%").monospacedDigit().frame(width: 44, alignment: .trailing)
+                Button("应用亮度") { m.applyBrightness(Int(m.brightness)) }
+            }
+            HStack(spacing: 8) {
+                ForEach([25, 50, 75, 100], id: \.self) { pct in
+                    Button("\(pct)%") { m.applyBrightness(pct) }
                 }
             }
 
             Divider()
-            Text("Live Driver Readback").font(.subheadline).bold()
-            Text("X1EOledBrightness: \(state.oledBrightnessInfo)")
-                .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            Text("X1EBacklightDiag: \(state.backlightDiagInfo)")
-                .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            Button("Refresh") { state.refreshDisplay() }
-            Spacer()
-        }
-    }
+            Text("CPU 性能档位（X1E SCMI）").font(.headline)
+            HStack(spacing: 16) {
+                LabeledContent("调度器", value: m.value("cpufreq_gov"))
+                LabeledContent("温度", value: m.value("max_temp"))
+                LabeledContent("风扇", value: m.value("ec_fan") + " RPM")
+            }
+            .font(.callout)
+            details("cpufreq_clusters")
+            details("tsens")
 
-    private var powerTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("CPU Power Profiles (X1E SCMI)").font(.headline)
-            Text("Switches live CPU governor and cluster frequencies without rebooting or sudo.")
+            HStack(spacing: 8) {
+                Button("性能") { m.applyPowerPreset(name: "性能", gov: 3, boost: 1) }
+                Button("均衡") { m.applyPowerPreset(name: "均衡", gov: 3, boost: 0) }
+                Button("静音降温") { m.applyPowerPreset(name: "静音降温 (1.92 GHz)", gov: 0, boost: 0, khz: 1920000) }
+                Button("省电") { m.applyPowerPreset(name: "省电 (1.19 GHz)", gov: 0, boost: 0, khz: 1190400) }
+            }
+
+            Toggle("输入加速（250 ms HID 响应）", isOn: Binding(
+                get: { m.inputBoostOn },
+                set: { on in
+                    m.write(["debug.x1e_input_boost=\(on ? 1 : 0)"], okText: on ? "已开启输入加速" : "已关闭输入加速")
+                }
+            ))
+
+            HStack(spacing: 8) {
+                Button("开机均衡") { m.saveBootPowerProfile(name: "均衡（DVFS 无加速）", gov: 3, boost: 0) }
+                Button("开机静音") { m.saveBootPowerProfile(name: "静音降温（1.92 GHz）", gov: 0, boost: 0, khz: 1920000) }
+                Button("清除开机档位") { m.clearBootPowerProfile() }
+            }
+            LabeledContent("开机保持", value: m.value("boot_power"))
+                .font(.callout)
+
+            Divider()
+            Text("电池与供电（临时调节，无持久化）").font(.headline)
+            HStack(spacing: 16) {
+                LabeledContent("当前电量", value: m.value("batt") + "%")
+                LabeledContent("当前上限", value: m.value("batt_limit_desc"))
+            }
+            .font(.callout)
+            HStack {
+                Slider(value: $m.limit, in: 55...100, step: 1)
+                Text("\(Int(m.limit))% 停充 / \(max(50, Int(m.limit) - 5))% 恢复")
+                    .monospacedDigit()
+                    .frame(width: 170, alignment: .trailing)
+                Button("临时应用") { m.applyTempBatteryLimit(Int(m.limit)) }
+            }
+            HStack(spacing: 8) {
+                Button("临时 80%") { m.applyTempBatteryLimit(80) }
+                Button("临时 100%") { m.applyTempBatteryLimit(100) }
+            }
+            Text("仅对当前运行的系统生效，不安装开机限充服务（需管理员授权）。")
                 .font(.caption)
-                .foregroundColor(.secondary)
-
-            HStack(spacing: 8) {
-                Button("Performance") {
-                    state.applyPowerPreset(name: "Performance (DVFS + boost)", gov: 3, boost: 1)
-                }
-                Button("Balanced") {
-                    state.applyPowerPreset(name: "Balanced (DVFS, no boost)", gov: 3, boost: 0)
-                }
-                Button("Cool / Quiet") {
-                    state.applyPowerPreset(name: "Cool / Quiet (1.92 GHz)", gov: 0, boost: 0, khz: 1920000)
-                }
-                Button("Power Saver") {
-                    state.applyPowerPreset(name: "Power Saver (1.19 GHz)", gov: 0, boost: 0, khz: 1190400)
-                }
-            }
-
-            Toggle("250 ms HID / cursor input boost", isOn: Binding(
-                get: { state.inputBoostOn },
-                set: { state.toggleInputBoost($0) }
-            ))
-
-            HStack(spacing: 8) {
-                Button("Set Balanced at Boot") {
-                    state.saveBootPowerProfile(name: "Balanced (DVFS, no boost)", gov: 3, boost: 0)
-                }
-                Button("Set Cool/Quiet at Boot") {
-                    state.saveBootPowerProfile(name: "Cool / Quiet (1.92 GHz)", gov: 0, boost: 0, khz: 1920000)
-                }
-                Button("Clear Boot Profile") {
-                    state.clearBootPowerProfile()
-                }
-            }
-            LabeledContent("At Boot", value: state.bootPowerStatus)
-
-            if !state.powerMessage.isEmpty {
-                Text(state.powerMessage).font(.callout).foregroundColor(.accentColor)
-            }
-
-            Divider()
-            LabeledContent("Governor", value: state.cpuGov)
-            Text("Clusters: \(state.cpuClusters)")
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-            Button("Refresh") { state.refreshPower() }
-
-            Divider()
-            Text("Battery Charge Limit").font(.headline)
-            LabeledContent("Current Limit", value: state.batteryLimitDecoded)
-            Text("X1EBattery: \(state.batteryInfo)")
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-
-            HStack {
-                Text("Limit: \(Int(state.batteryStopPct))%").frame(width: 85, alignment: .leading)
-                Slider(value: $state.batteryStopPct, in: 55...100, step: 1)
-                Button("Apply") { state.applyBatteryLimit(stopPct: Int(state.batteryStopPct)) }
-            }
-
-            HStack(spacing: 8) {
-                Button("80% (80/75)") { state.applyBatteryLimit(stopPct: 80) }
-                Button("100% (100/95)") { state.applyBatteryLimit(stopPct: 100) }
-                Button("Refresh") { state.refreshBatteryLimit() }
-            }
-
-            Toggle("Persist at boot (\(Int(state.batteryStopPct))% / \(max(50, Int(state.batteryStopPct) - 5))%)", isOn: Binding(
-                get: { state.batteryPersistEnabled },
-                set: { state.setBatteryLimitPersist($0) }
-            ))
-            LabeledContent("LaunchDaemon", value: state.batteryPersistStatus)
-
-            if !state.batteryLimitMessage.isEmpty {
-                Text(state.batteryLimitMessage)
-                    .font(.callout)
-                    .foregroundColor(.accentColor)
-                    .textSelection(.enabled)
-            }
-            Spacer()
+                .foregroundStyle(.secondary)
         }
     }
 
-    private var audioTab: some View {
+    private var audioAndVideoTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Audio & ADSP Status").font(.headline)
-            LabeledContent("X1EAudio.driver", value: state.audioPluginInstalled ? "Installed" : "Missing")
-            LabeledContent("coreaudiod", value: state.coreAudioRunning ? "Running" : "Stopped / Disabled")
-            LabeledContent("Auto-Start Daemon", value: state.audioAutoStartStatus)
-
-            HStack {
-                Button("Enable & Start coreaudiod") { state.enableCoreAudio() }
-                Button("Start Full Audio (PAS=2 + 50)") { state.startFullAudio() }
-                Button("Survey (PAS=1)") { state.runAdspSurvey() }
-                Button("Refresh") { state.refreshAudio() }
+            Text("内置音频").font(.headline)
+            HStack(spacing: 16) {
+                LabeledContent("X1EAudio.driver", value: m.value("audio_driver"))
+                LabeledContent("coreaudiod", value: m.value("coreaudiod"))
+                LabeledContent("org.sfa14.audio", value: m.value("audio_daemon"))
             }
-
-            Toggle("Audio Auto-Start at Boot (org.sfa14.audio)", isOn: Binding(
-                get: { state.audioAutoStartEnabled },
-                set: { state.setAudioAutoStart($0) }
+            .font(.callout)
+            HStack(spacing: 16) {
+                Text(m.value("audio_status").contains("spk(ok=1") ? "扬声器：已就绪" : "扬声器：未就绪")
+                Text(m.value("audio_status").contains("mic(ok=1") ? "麦克风：已就绪" : "麦克风：未就绪")
+                Spacer()
+                Button("播放测试音") { NSSound(named: "Glass")?.play() }
+                Button("拉起音频") { m.startFullAudio() }
+                Button("重启 coreaudiod") { m.restartCoreAudio() }
+            }
+            Toggle("开机自启音频（org.sfa14.audio）", isOn: Binding(
+                get: { m.audioAutoStartOn },
+                set: { m.setAudioAutoStart($0) }
             ))
-
-            if !state.audioMessage.isEmpty {
-                Text(state.audioMessage).font(.callout).foregroundColor(.accentColor)
-            }
+            Text("ADSP PAS 状态").font(.subheadline).bold()
+            details("adsp_pas_status")
+            Text("音频引擎状态").font(.subheadline).bold()
+            details("audio_status")
 
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("ADSP PAS:\n\(state.adspStatus)")
-                    Text("Audio Engine:\n\(state.audioStatus)")
-                }
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-            }
-            Spacer()
+            Text("视频处理器（Iris VPU33）").font(.headline)
+            LabeledContent("com.x1e.vt-encoderd", value: m.value("vt_daemon"))
+                .font(.callout)
+            details("vpu_status")
+            details("vtpv_status")
         }
     }
 
-    private var diskTab: some View {
+    private var systemAndHardwareTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("APFS Container Resize").font(.headline)
-            Text("If you flashed a 54 GB image onto an 806 GB partition, click below to expand APFS container disk2 non-destructively.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-            Text(state.diskPhysical).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            Text(state.diskContainer).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            Text("AppleSMC 兼容层").font(.headline)
+            HStack(spacing: 16) {
+                LabeledContent("debug.x1e_smc", value: m.smcEnabled ? "已启用 (1)" : "未启用 (0)")
+                LabeledContent("com.x1e.smc-enable", value: m.value("smc_daemon"))
+                Spacer()
+                Button(m.smcEnabled ? "关闭 SMC" : "启用 SMC") { m.toggleSmc() }
+            }
+            .font(.callout)
+
+            Divider()
+            Text("图形缓存与系统保护").font(.headline)
+            LabeledContent("Metal 共享缓存", value: m.value("metal_cache"))
+                .font(.callout)
+            HStack(spacing: 16) {
+                LabeledContent("CA 帧缓冲压缩", value: m.value("ca_fbc"))
+                LabeledContent("自动下载系统更新", value: m.value("sw_auto_dl"))
+            }
+            .font(.callout)
+
+            Divider()
+            Text("USB 设备").font(.headline)
+            details("usb")
+
+            Divider()
             HStack {
-                Button("Expand APFS to Full Disk") { state.expandApfs() }
-                Button("Refresh") { state.refreshDisk() }
+                Text("USB-C 端口检测（PAN）").font(.headline)
+                Spacer()
+                Button(m.value("typec_pan") == "0" ? "开启检测" : "关闭检测") {
+                    m.write(
+                        ["debug.x1e_typec_pan=" + (m.value("typec_pan") == "0" ? "1" : "0")],
+                        admin: true,
+                        okText: "已更新 USB-C 检测状态"
+                    )
+                }
             }
-            if !state.diskMessage.isEmpty {
-                Text(state.diskMessage).font(.callout).foregroundColor(.accentColor).textSelection(.enabled)
-            }
-            Spacer()
+            details("typec_status")
+            Text("DisplayPort（DP0）").font(.subheadline).bold()
+            details("dp0_status")
         }
     }
 
-    private var statusTab: some View {
+    private var diskAndSystemTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Hardware Status").font(.headline)
-            Text("Battery: \(state.batteryInfo)").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            Text("Wi-Fi:\n\(state.wifiInfo)").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            Text("CoreAnimation: \(state.caPrefsInfo)").font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            Button("Refresh All") { state.refreshAll() }
-            Spacer()
+            Text("系统信息（只读）").font(.headline)
+            details("sw_vers")
+            HStack(spacing: 16) {
+                LabeledContent("时区", value: m.value("timezone"))
+                LabeledContent("当前用户", value: m.value("user"))
+                LabeledContent("自动登录", value: m.value("autologin"))
+            }
+            .font(.callout)
+
+            Divider()
+            Text("内置硬盘与容量（只读）").font(.headline)
+            details("df")
+            details("disk")
         }
     }
 }
@@ -741,8 +574,7 @@ struct ContentView: View {
 struct SFA14ControlApp: App {
     var body: some Scene {
         WindowGroup("SFA14 Control") {
-            ContentView()
+            Panel()
         }
-        .windowResizability(.contentSize)
     }
 }

@@ -1,35 +1,34 @@
-# Bring-Up Tasks — Acer `SFA14-11` (`BK-A14`)
+# Tasks — Acer `SFA14-11` (`BK-A14`)
 
-Based on [sqlsec/Snapdragon-Hackintosh](upstream/Snapdragon-Hackintosh/docs/en/install.md).
+Based on [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) (`c0d3d98`).
+Status as of **2026-12-29**; patch details and evidence: [docs/PATCHES.md](docs/PATCHES.md).
 
 ## Completed
-- [x] Verify live SSH access to `BK-A14` (Windows 11 Pro Build `26300`, ARM64)
-- [x] Collect read-only hardware, partition, and Qualcomm ACPI inventory
-- [x] Clone `sqlsec/Snapdragon-Hackintosh` into `upstream/Snapdragon-Hackintosh`
-- [x] Document exact porting deltas between Lenovo Yoga Slim 7x (`83ED`) and Acer `SFA14-11` (`QX326 gen4`)
 
-## Phase 0 — Non-Destructive Prep & Hardware Gate
-- [ ] Back up `BK-A14` Windows EFI System Partition (`SYSTEM`), GPT, and UEFI boot entries
-- [ ] Check whether BitLocker is enabled on `C:` before shrinking partitions
-- [ ] Check if `BK-A14` already has WSL2 / aarch64 Linux or plan dual-boot aarch64 Linux installation (Ubuntu/Arch/Fedora for `x1e80100`)
-- [ ] Confirm `x1e80100` Linux DTB support for Acer `SFA14-11` (`QX326 gen4`)
-- [ ] Check exact PCI ID of `KINGSTON OM8PGP41024Q-A0` and firmware blob names in `BK-A14`'s Windows DriverStore
+- [x] Hardware / ACPI inventory; GPT, ESP and boot-menu backups (Ubuntu `/root/sfa14-backup/`, `work/…` archives)
+- [x] Dual-boot: Ubuntu 26.04 (rescue + build) + macOS 27.3 (26C62) on internal NVMe; GRUB menu with 5 entries
+- [x] Build chain on Ubuntu (`llvm-21`, KDK 25F84, XNU 12377.121.6 + patches, `KC_ONLY=1` ~28 s)
+- [x] Native 2560×1600 sRGB display + PMIC LPG PWM backlight (`0001`, `0003`)
+- [x] Keyboard / clickpad (`0001`), NVMe APFS + iSC, Wi-Fi (`x1e-wpa_supplicant`), Bluetooth (`x1e-bluetool`)
+- [x] Speakers + DMIC auto-start (`org.sfa14.audio.plist`), coreaudiod workgroup fix (`xnu/0014`)
+- [x] USB-A multiport (bus map `0004`, U3 suspend `0005`, hub resume `0006`)
+- [x] HDMI output on Acer's DP2 path (`0007`, `0009`, `0010`; `sfa14-hdmi on`, 2560×1440@75 Hz mirror)
+- [x] USB-C DP0 to EDID/DPCD (`0007`, `0012`); link training still fails (needs upstream PR #60)
+- [x] Internal webcam `1bcf:28c4` in Photo Booth (`0008`–`0016`; verified 2026-12-29)
+- [x] Stats → Sensors via AppleSMC keys (`0015a`)
+- [x] Metal bundle PR #106 installed (Weather fixed, mip probes PASS); `MTLAssetUpgraderD` disabled
+- [x] SFA14Control v1.2.0 (zh-CN) installed; source synced to `apps/SFA14Control`
+- [x] `scripts/apply-patches.sh` applies the full series cleanly from `c0d3d98` (verified)
 
-## Phase 1 — Linux Gate (on `sfa14` / Fedora 46)
-- [ ] Run `upstream/Snapdragon-Hackintosh/tools/backup-boot.sh` and copy backup off-device
-- [x] Run `stage0-pac-check` logic (**PASS**: `paca`/`pacg` on 12/12 CPUs, `QARMA5`, EL0 round-trip ok, no `arm64.nopauth`)
-- [x] Run `upstream/Snapdragon-Hackintosh/tools/board-info.py` (`SFA14-11 2.0`, `acer,swift-sfa14-11`, 3×4 clusters, NVMe `2646:501b`, eDP `2560x1600`)
-- [x] Collect & install ADSP/CDSP/IRIS firmware into `/lib/firmware/qcom/x1e80100/ACER/SFA14-11/` (`adsp` & `cdsp` running, battery `98%`)
-- [ ] Stage `qcdxkmsuc8380.mbn` (from `probe/hackintosh/sfa14/SFA14-11_Drivers/qcdx8380/`), `gen70500_gmu.bin`, `gen70500_sqe.fw`, and `WCN7850` / `qca` firmware for macOS build
+## In progress / next
 
-## Phase 2 — Disk, System Image & Identity
-- [x] Shrink Fedora Btrfs `nvme0n1p3` to `200 GiB` and create adjacent `macOS` APFS (~`750.8 GiB`) + `iSC` (`501 MiB`) partitions
-- [ ] Set up `macOS-DroidVM` toolchain + kernelcache on Linux
-- [ ] Download macOS 27.3 (`26C60`) IPSW and build `mac.img` on this Apple Silicon Mac (`tart` + `xnulinux/scripts/mk-macvm-disk.sh`)
-- [ ] Write `mac.img` partitions to NVMe and run `tools/gen-identity.py` + `sudo tools/detect-disk-layout.py --write`
-
-## Phase 3 — Build, Adapt & First Boot
-- [ ] Audit `upstream/Snapdragon-Hackintosh` for hardcoded Yoga `83ED` assumptions (display `2944×1840` vs `2560×1600@120Hz`, firmware paths, NVMe, audio, ACPI/DTB)
-- [ ] Build `UniXNU` + `DarwinBoot` + kernel collection (`tools/build-unixnu-efi.sh`, `tools/stage1-kc/build-kc-x1e.sh`)
-- [ ] Deploy to ESP via `sudo tools/deploy-esp.sh` (verify ESP free space: ~196 MB currently free on `SYSTEM`)
-- [ ] Test one-time `BootNext` boot and capture kernel log ring via `tools/fetch-xnu-log.sh`
+- [ ] Promote the 0016 test KC to the default `macos` slot (user decision; needs Ubuntu/ESP write)
+- [ ] Restore Ubuntu temporary sleep masks (`unmask sleep.target suspend.target hibernate.target hybrid-sleep.target`, `idle-delay 300`)
+- [ ] Webcam frame rate: ~20 fps vs 30 fps nominal (`packetDropInvalidDataPayloadCount` ≈ 40%); diagnose
+- [ ] USB-C DP0 external display: merge upstream PR #60 / 2-lane docks + link-training fix
+- [ ] USB4 / Thunderbolt 3: port upstream USB4 commits (`f8f8f0b3`, etc.) + PRs #132/#133
+- [ ] Pick upstream commits after `c0d3d98` (76 commits to 2026-12-28): compact menu bar for 26C62, Wi-Fi/apsd/iCloud Photos, battery, USB throughput, Metal fixes (#136/#147/#123/#125/#103)
+- [ ] 3.5mm WCD9385 headphone jack (macOS driver) — [notes](docs/wcd9385-jack-notes.md)
+- [ ] macOS fingerprint reader (no driver), sleep/wake, 80% charge-limit LaunchDaemon (not installed)
+- [ ] Metal remaining gaps: `mtlFmt=543` YCbCr video surfaces (PR #75), ASTC unmapped, `MTLBinaryArchive` (`targetDeviceArchitecture`, PR #56)
+- [ ] Ubuntu side tests still open: speaker listening, internal mic recording, 3.5mm plug, `fprintd-verify`

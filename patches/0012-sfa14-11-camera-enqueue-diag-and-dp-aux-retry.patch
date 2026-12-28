@@ -1,0 +1,264 @@
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -626,6 +626,8 @@
+         rc = (got & kDpIntrAny) ? -5 : -110;
+         dpAuxInit(io);
+         ++errAttempts;
++        if (addr == 0x202u && cmd == kAuxNativeRd && errAttempts < 7)
++            io.delayUs(io.ctx, 400u);
+     }
+     return rc;
+ }
+@@ -878,6 +880,7 @@
+     uint8_t  status[6] = {};   /* DPCD 0x202..0x207 at the end */
+     uint32_t readyFail = 0;    /* MAINLINK_READY value when a pattern never became ready */
+     uint8_t  tps = 0;
++    uint32_t failAddr = 0;
+     int      auxRc = 0;
+     uint32_t auxIntr = 0;
+ };
+@@ -1012,11 +1015,11 @@
+     res.stage = 1;
+     if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; return res; }
+     uint8_t v = 0, p = 0, sameV = 0, lastV = 0xFF;
+-    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, true, &res.auxRc, &res.auxIntr)) { res.rc = -5; return res; }
++    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, true, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
+     bool crOk = false;
+     for (res.crLoops = 1; res.crLoops <= 10u; ++res.crLoops) {
+         dp.delayUs(dp.ctx, crDelay);
+-        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr)) { res.rc = -5; break; }
++        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x202u; res.rc = -5; break; }
+         if (dpLaneCrOk(res.status, lanes)) { crOk = true; break; }
+         uint8_t nv, np;
+         dpMaxAdjust(res.status, lanes, nv, np);
+@@ -1025,7 +1028,7 @@
+         lastV = nv;
+         if (sameV >= 5u) break;
+         v = nv; p = np;
+-        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, false, &res.auxRc, &res.auxIntr)) { res.rc = -5; break; }
++        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, false, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x103u; res.rc = -5; break; }
+     }
+     res.v = v; res.p = p;
+     if (!crOk) { if (res.rc == -1) res.rc = -71; return res; }
+@@ -1036,15 +1039,15 @@
+     const uint32_t stBit = tps3 ? 0x4u : 0x2u;
+     const uint8_t pat = static_cast<uint8_t>((tps3 ? 0x03u : 0x02u) | 0x20u);
+     if (!dpSetPatternState(dp, stBit, &res.readyFail)) { res.rc = -110; return res; }
+-    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, true, &res.auxRc, &res.auxIntr)) { res.rc = -5; return res; }
++    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, true, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
+     bool eqOk = false;
+     for (res.eqLoops = 1; res.eqLoops <= 6u; ++res.eqLoops) {
+         dp.delayUs(dp.ctx, eqDelay);
+-        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr)) { res.rc = -5; break; }
++        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x202u; res.rc = -5; break; }
+         if (!dpLaneCrOk(res.status, lanes)) { res.rc = -72; break; }
+         if (dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
+         dpMaxAdjust(res.status, lanes, v, p);
+-        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, false, &res.auxRc, &res.auxIntr)) { res.rc = -5; break; }
++        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, false, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x103u; res.rc = -5; break; }
+     }
+     res.v = v; res.p = p;
+     if (!eqOk) { if (res.rc == -1) res.rc = -73; return res; }
+@@ -2910,11 +2913,11 @@
+     st->pixN = n;
+ 
+     snprintf(st->status, sizeof(st->status),
+-             "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x aux=(%d,0x%x) "
++             "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x aux=(%d,0x%x) failAddr=0x%x "
+              "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
+              r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.stage, lt.crLoops, lt.eqLoops,
+              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
+-             lt.readyFail, lt.auxRc, lt.auxIntr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv,
++             lt.readyFail, lt.auxRc, lt.auxIntr, lt.failAddr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv,
+              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14]);
+     return st->linkTrained ? 0 : EIO;
+ }
+--- a/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
++++ b/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
+@@ -546,6 +546,19 @@
+     assert(st.isoTxn == 1 && st.isoShort == 1 && st.isoUnder == 1);
+     assert(st.isoOver == 1 && st.isoMiss == 1 && st.isoOther == 1);
+     assert(st.isoOk == 1u + hwBurst && st.dropped == 0);
++    f.virt.setOverrunLimit(true);
++    const auto start = f.virt.getStats().swEvts[2];
++    auto emit = [&](uint32_t cc) {
++        f.emitHwEvent(newRingPa, cc << 24, (1u << 24) | (3u << 16) | (32u << 10));
++        f.virt.pollHwAndDemux(f.mmio, f.phys);
++    };
++    emit(15); emit(15); emit(13); emit(15); emit(15);
++    f.virt.recordPreSanitize(true, 0);
++    emit(15);
++    f.virt.setOverrunLimit(false);
++    emit(15); emit(15);
++    assert(f.virt.getStats().coalesced == 2);
++    assert(f.virt.getStats().swEvts[2] == start + 6);
+ }
+ 
+ } // namespace
+--- a/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
++++ b/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
+@@ -69,6 +69,19 @@
+ };
+ 
+ struct Stats {
++    bool limitOverrun = false;
++    uint32_t lastOverrunEp = 0;
++    uint64_t coalesced = 0;
++    bool skipOverrun(uint32_t slot, uint32_t dci, uint32_t cc) {
++        const uint32_t key = (slot << 8) | dci;
++        if (!limitOverrun || cc != 15u || !(dci & 1u)) {
++            lastOverrunEp = 0;
++            return false;
++        }
++        if (key != lastOverrunEp) return false;
++        ++coalesced;
++        return true;
++    }
+     uint64_t isoOk=0, isoShort=0, isoMiss=0, isoUnder=0, isoOver=0;
+     uint64_t isoTxn=0, isoOther=0, isoEd=0;
+     uint32_t isoLast=0, isoResidual=0;
+@@ -335,10 +348,17 @@
+         return false;
+     }
+ 
++    void setOverrunLimit(bool enable) {
++        stats.limitOverrun = enable;
++        stats.lastOverrunEp = 0;
++    }
++
+     void recordPreSanitize(bool isIsoch, uint32_t patchedCount)
+     {
+-        if (isIsoch)
++        if (isIsoch) {
++            stats.lastOverrunEp = 0;
+             stats.preReqsIsoch++;
++        }
+         else
+             stats.preReqsOther++;
+         stats.prePatched += patchedCount;
+@@ -390,13 +410,20 @@
+                     }
+                     isIsoch = tr.isIsoch;
+                 }
+-                if (isIsoch) stats.observeIso(status, ctrl);
++                if (isIsoch) {
++                    stats.observeIso(status, ctrl);
++                    if (stats.skipOverrun(slot, dci, status >> 24)) continue;
++                }
+                 targetIr = isIsoch ? 2u : 1u;
+             } else {
+                 targetIr = 0u;
+             }
+ 
++            const auto before = stats.swEvts[targetIr];
+             pushSwEvent(targetIr, param, status, ctrl, phys);
++            if (stats.limitOverrun && targetIr == 2u && (status >> 24) == 15u &&
++                (ctrl & (1u << 16)) && stats.swEvts[targetIr] != before)
++                stats.lastOverrunEp = ctrl >> 16;
+         }
+ 
+         if (outDrained)
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -1352,6 +1352,7 @@
+ static_assert(sizeof(X1EUsbTransferRing) == 0x78, "X1EUsbTransferRing size");
+ OSDefineMetaClassAndStructors(X1EUsbTransferRing, AppleUSBXHCITransferRing)
+ 
++static uint64_t camCallbacks, camErrors, camScans, camEnqueueErrors;
+ class X1EUsbIsochTransferRing : public AppleUSBXHCIIsochronousTransferRing {
+     OSDeclareDefaultStructors(X1EUsbIsochTransferRing)
+ 
+@@ -1369,7 +1370,19 @@
+     IOReturn enqueueRequest(AppleUSBXHCIRequest *request) override
+     {
+         sanitizeRequestTds(request, true);
+-        return AppleUSBXHCIIsochronousTransferRing::enqueueRequest(request);
++        auto rc = AppleUSBXHCIIsochronousTransferRing::enqueueRequest(request);
++        if (rc) __atomic_fetch_add(&camEnqueueErrors, 1, __ATOMIC_RELAXED);
++        return rc;
++    }
++    IOReturn transferEvent(StandardUSBXHCI::StandardUSBXHCITRB *event, unsigned long long time) override {
++        __atomic_fetch_add(&camCallbacks, 1, __ATOMIC_RELAXED);
++        auto rc = AppleUSBXHCIIsochronousTransferRing::transferEvent(event, time);
++        if (rc) __atomic_fetch_add(&camErrors, 1, __ATOMIC_RELAXED);
++        return rc;
++    }
++    void scavengeRequests() override {
++        __atomic_fetch_add(&camScans, 1, __ATOMIC_RELAXED);
++        AppleUSBXHCIIsochronousTransferRing::scavengeRequests();
+     }
+ 
+     uint32_t getState() const override
+@@ -1379,6 +1392,23 @@
+ };
+ static_assert(sizeof(X1EUsbIsochTransferRing) == 0x88, "X1EUsbIsochTransferRing size");
+ OSDefineMetaClassAndStructors(X1EUsbIsochTransferRing, AppleUSBXHCIIsochronousTransferRing)
++
++static int camLimitCtl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    if (!__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) || !gCamVirtLock || !gCamVirt) return ENXIO;
++    boolean_t prev = camVirtLock();
++    int value = gCamVirt->getStats().limitOverrun;
++    camVirtUnlock(prev);
++    int rc = sysctl_handle_int(oidp, &value, 0, req);
++    if (rc || !req->newptr) return rc;
++    if (value != 0 && value != 1) return EINVAL;
++    prev = camVirtLock();
++    gCamVirt->setOverrunLimit(value != 0);
++    camVirtUnlock(prev);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_cam_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, camLimitCtl, "I", "Coalesce repeated isoch IN overruns until next submission");
+ 
+ static int x1eUsbCamVirtSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ {
+@@ -1390,7 +1420,7 @@
+         x1e_usb_virt::Stats st = gCamVirt->getStats();
+         camVirtUnlock(prev);
+         snprintf(buf, sizeof(buf),
+-                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u) isoOk=%llu isoShort=%llu isoMiss=%llu isoUnder=%llu isoOver=%llu isoTxn=%llu isoOther=%llu isoEd=%llu lastCC=%u lastLenField=%u",
++                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u) isoOk=%llu isoShort=%llu isoMiss=%llu isoUnder=%llu isoOver=%llu isoTxn=%llu isoOther=%llu isoEd=%llu lastCC=%u lastLenField=%u limit=%d merged=%llu callbacks=%llu cbErr=%llu scans=%llu enqErr=%llu",
+                  (unsigned long long)st.hwEvts,
+                  (unsigned long long)st.swEvts[0],
+                  (unsigned long long)st.swEvts[1],
+@@ -1415,7 +1445,11 @@
+                  (unsigned long long)st.isoTxn,
+                  (unsigned long long)st.isoOther,
+                  (unsigned long long)st.isoEd,
+-                 st.isoLast, st.isoResidual);
++                 st.isoLast, st.isoResidual, int(st.limitOverrun), (unsigned long long)st.coalesced,
++                 (unsigned long long)__atomic_load_n(&camCallbacks, __ATOMIC_RELAXED),
++                 (unsigned long long)__atomic_load_n(&camErrors, __ATOMIC_RELAXED),
++                 (unsigned long long)__atomic_load_n(&camScans, __ATOMIC_RELAXED),
++                 (unsigned long long)__atomic_load_n(&camEnqueueErrors, __ATOMIC_RELAXED));
+     }
+     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+ }
+@@ -2164,6 +2198,7 @@
+     if (published > 0) {
+         if (!gCamVirtSysctlRegistered) {
+             sysctl_register_oid(&sysctl__debug_x1e_usb_cam_virt);
++            sysctl_register_oid(&sysctl__debug_x1e_usb_cam_limit);
+             gCamVirtSysctlRegistered = true;
+         }
+         retain();
+@@ -2186,6 +2221,8 @@
+ 
+ kern_return_t x1e_usb_xhci_stop(kmod_info_t *, void *)
+ {
++    if (gCamVirtSysctlRegistered)
++        sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_limit);
+     if (gCamVirtSysctlRegistered)
+         sysctl_unregister_oid(&sysctl__debug_x1e_usb_cam_virt);
+ #if X1E_USB_TOUCH_TEST
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -1187,6 +1187,7 @@
+     assert(dpRateFor(2700u, r));
+     const uint8_t caps[16] = {0x12u, 0x14u, 0xC4u, 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04u, 0};
+     LinkTrainResult lt = dpLinkTrain(dio, pio, r, 4u, caps);
++    assert(lt.failAddr == 0x202u);
+     assert(lt.rc == -5 && lt.stage == 1 && lt.auxRc == -5 && (lt.auxIntr & kDpIntrTimeout) != 0u);
+ }
+ 

@@ -1,0 +1,91 @@
+--- a/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
++++ b/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
+@@ -69,6 +69,23 @@
+ };
+ 
+ struct Stats {
++    uint64_t isoOk=0, isoShort=0, isoMiss=0, isoUnder=0, isoOver=0;
++    uint64_t isoTxn=0, isoOther=0, isoEd=0;
++    uint32_t isoLast=0, isoResidual=0;
++    void observeIso(uint32_t status, uint32_t ctrl) {
++        isoLast = status >> 24;
++        isoResidual = status & 0xffffffu;
++        if (ctrl & 4u) ++isoEd;
++        switch (isoLast) {
++            case 1: ++isoOk; break;
++            case 4: ++isoTxn; break;
++            case 13: ++isoShort; break;
++            case 14: ++isoUnder; break;
++            case 15: ++isoOver; break;
++            case 23: ++isoMiss; break;
++            default: ++isoOther; break;
++        }
++    }
+     uint64_t hwEvts = 0;
+     uint64_t swEvts[kVirtIrCount] = { 0, 0, 0 };
+     uint64_t dbRings = 0;
+@@ -373,6 +390,7 @@
+                     }
+                     isIsoch = tr.isIsoch;
+                 }
++                if (isIsoch) stats.observeIso(status, ctrl);
+                 targetIr = isIsoch ? 2u : 1u;
+             } else {
+                 targetIr = 0u;
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -1382,7 +1382,7 @@
+ 
+ static int x1eUsbCamVirtSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ {
+-    char buf[256];
++    char buf[768];
+     if (!__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) || !gCamVirtLock || !gCamVirt) {
+         snprintf(buf, sizeof(buf), "inactive");
+     } else {
+@@ -1390,7 +1390,7 @@
+         x1e_usb_virt::Stats st = gCamVirt->getStats();
+         camVirtUnlock(prev);
+         snprintf(buf, sizeof(buf),
+-                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u)",
++                 "hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu preIso=%llu preOth=%llu prePat=%llu resync=%llu drop=%llu hw=%u/c%u cmd=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u) isoOk=%llu isoShort=%llu isoMiss=%llu isoUnder=%llu isoOver=%llu isoTxn=%llu isoOther=%llu isoEd=%llu lastCC=%u lastLenField=%u",
+                  (unsigned long long)st.hwEvts,
+                  (unsigned long long)st.swEvts[0],
+                  (unsigned long long)st.swEvts[1],
+@@ -1406,7 +1406,16 @@
+                  __atomic_load_n(&gCamVirtCmdRing, __ATOMIC_ACQUIRE) ? 1u : 0u,
+                  st.swIman[0], st.swReady[0], st.swEnq[0],
+                  st.swIman[1], st.swReady[1], st.swEnq[1],
+-                 st.swIman[2], st.swReady[2], st.swEnq[2]);
++                 st.swIman[2], st.swReady[2], st.swEnq[2],
++                 (unsigned long long)st.isoOk,
++                 (unsigned long long)st.isoShort,
++                 (unsigned long long)st.isoMiss,
++                 (unsigned long long)st.isoUnder,
++                 (unsigned long long)st.isoOver,
++                 (unsigned long long)st.isoTxn,
++                 (unsigned long long)st.isoOther,
++                 (unsigned long long)st.isoEd,
++                 st.isoLast, st.isoResidual);
+     }
+     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+ }
+--- a/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
++++ b/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
+@@ -536,6 +536,16 @@
+     assert(st.preReqsIsoch == 1u);
+     assert(st.preReqsOther == 1u);
+     assert(st.prePatched == 268u);
++    assert(st.isoOk == 1u + hwBurst);
++    const unsigned codes[] = {4, 13, 14, 15, 23, 26};
++    for (unsigned cc : codes)
++        f.emitHwEvent(newRingPa, (cc << 24) | 77u, (1u<<24)|(3u<<16)|(32u<<10)|4u);
++    f.virt.pollHwAndDemux(f.mmio, f.phys);
++    st = f.virt.getStats();
++    assert(st.isoLast == 26 && st.isoResidual == 77 && st.isoEd == 6);
++    assert(st.isoTxn == 1 && st.isoShort == 1 && st.isoUnder == 1);
++    assert(st.isoOver == 1 && st.isoMiss == 1 && st.isoOther == 1);
++    assert(st.isoOk == 1u + hwBurst && st.dropped == 0);
+ }
+ 
+ } // namespace

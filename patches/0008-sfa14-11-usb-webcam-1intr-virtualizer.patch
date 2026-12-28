@@ -1,0 +1,1528 @@
+diff --git a/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp b/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
+new file mode 100644
+index 0000000..ec013c6
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbVirtualIr.hpp
+@@ -0,0 +1,676 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EUsbVirtualIr.hpp: Pure C++17 1-interrupter -> 3-interrupter virtualizer and
++// Event Ring demuxer for Qualcomm X1E80100 DWC3 usb_2 (0x0A200000, MaxIntrs=1,
++// RUNTIMEOFF=0x440, DOORBELLOFF=0x480).
++//
++// Keeps zero IOKit/XNU dependencies so it can be exhaustively host-tested.
++
++#ifndef X1E_USB_VIRTUAL_IR_HPP
++#define X1E_USB_VIRTUAL_IR_HPP
++
++#include <stdint.h>
++#include <string.h>
++
++namespace x1e_usb_virt {
++
++static constexpr uint32_t kVirtRtsOff = 0x1000u;
++static constexpr uint32_t kVirtIrCount = 3u;
++static constexpr uint32_t kHwRingTrbs = 256u;
++static constexpr uint32_t kMaxSlots = 64u;
++static constexpr uint32_t kMaxDci = 31u;
++static constexpr uint32_t kMaxScanTrbs = 2048u;
++static constexpr uint32_t kMaxLinkHops = 8u;
++
++struct Trb {
++    uint64_t param;
++    uint32_t status;
++    uint32_t control;
++};
++static_assert(sizeof(Trb) == 16, "xHCI TRB must be 16 bytes");
++
++struct PhysOps {
++    void *ctx;
++    uint32_t (*read32)(void *ctx, uint64_t pa);
++    uint64_t (*read64)(void *ctx, uint64_t pa);
++    void (*write32)(void *ctx, uint64_t pa, uint32_t val);
++    void (*write64)(void *ctx, uint64_t pa, uint64_t val);
++    void (*barrier)(void *ctx);
++    bool (*validPhys)(void *ctx, uint64_t pa);
++};
++
++struct MmioOps {
++    void *ctx;
++    uint32_t (*read32)(void *ctx, uint32_t regOff);
++    void (*write32)(void *ctx, uint32_t regOff, uint32_t val);
++    void (*write64HiLo)(void *ctx, uint32_t regOff, uint64_t val);
++};
++
++struct SwIr {
++    uint32_t iman = 0;
++    uint32_t imod = 0;
++    uint32_t erstsz = 0;
++    uint64_t erstba = 0;
++    uint64_t erdp = 0;
++    uint64_t segBase = 0;
++    uint32_t segSize = 0;
++    uint32_t enqIdx = 0;
++    uint32_t cycle = 1;
++    bool ringReady = false;
++};
++
++struct EpTrack {
++    uint64_t curPa = 0;
++    uint32_t curCycle = 1;
++    bool initialized = false;
++    bool needResync = false;
++    bool isIsoch = false;
++};
++
++struct Stats {
++    uint64_t hwEvts = 0;
++    uint64_t swEvts[kVirtIrCount] = { 0, 0, 0 };
++    uint64_t dbRings = 0;
++    uint64_t trbsPatched = 0;
++    uint64_t resyncs = 0;
++    uint64_t dropped = 0;
++    uint32_t swIman[kVirtIrCount] = { 0, 0, 0 };
++    uint32_t swReady[kVirtIrCount] = { 0, 0, 0 };
++    uint32_t swEnq[kVirtIrCount] = { 0, 0, 0 };
++    uint32_t hwIdx = 0;
++    uint32_t hwCycle = 1;
++    bool hwIrProgrammed = false;
++};
++
++class VirtualIrController {
++public:
++    void init(uint32_t hwCapLenIn,
++              uint32_t hwHcs1In,
++              uint32_t hwRtsOffIn,
++              uint32_t hwDbOffIn,
++              uint32_t hwMaxPortsIn,
++              uint32_t hwMaxSlotsIn,
++              uint32_t hwCtxSizeIn,
++              uint64_t hwRingPaIn,
++              uint64_t hwErstPaIn,
++              Trb *hwRingVaIn,
++              uint64_t *hwErstVaIn)
++    {
++        hwCapLen = hwCapLenIn;
++        hwHcs1 = hwHcs1In;
++        hwRtsOff = hwRtsOffIn;
++        hwDbOff = hwDbOffIn;
++        hwMaxPorts = hwMaxPortsIn;
++        hwMaxSlots = (hwMaxSlotsIn > kMaxSlots) ? kMaxSlots : hwMaxSlotsIn;
++        hwCtxSize = (hwCtxSizeIn == 64u) ? 64u : 32u;
++        hwRingPa = hwRingPaIn;
++        hwErstPa = hwErstPaIn;
++        hwRingVa = hwRingVaIn;
++        hwErstVa = hwErstVaIn;
++
++        if (hwErstVa) {
++            memset(hwErstVa, 0, 64u);
++            hwErstVa[0] = hwRingPa;
++            hwErstVa[1] = kHwRingTrbs;
++        }
++        stats = Stats{};
++        resetState();
++    }
++
++    void resetState()
++    {
++        if (hwRingVa) {
++            memset(hwRingVa, 0, static_cast<size_t>(kHwRingTrbs) * sizeof(Trb));
++        }
++        hwIdx = 0u;
++        hwCycle = 1u;
++        hwIrProgrammed = false;
++        dcbaap = 0u;
++        for (uint32_t i = 0; i < kVirtIrCount; i++)
++            sw[i] = SwIr{};
++        for (uint32_t s = 0; s <= kMaxSlots; s++) {
++            for (uint32_t d = 0; d <= kMaxDci; d++)
++                ep[s][d] = EpTrack{};
++        }
++    }
++
++    void programHwIr0(const MmioOps &mmio)
++    {
++        if (!mmio.write32 || !mmio.write64HiLo)
++            return;
++        if (hwRingVa) {
++            memset(hwRingVa, 0, static_cast<size_t>(kHwRingTrbs) * sizeof(Trb));
++        }
++        if (hwErstVa) {
++            hwErstVa[0] = hwRingPa;
++            hwErstVa[1] = kHwRingTrbs;
++            hwErstVa[2] = 0u;
++            hwErstVa[3] = 0u;
++        }
++        hwIdx = 0u;
++        hwCycle = 1u;
++        const uint32_t ir0 = hwRtsOff + 0x20u;
++        mmio.write32(mmio.ctx, ir0 + 0x08u, 1u);           // ERSTSZ = 1
++        mmio.write64HiLo(mmio.ctx, ir0 + 0x18u, hwRingPa); // ERDP
++        mmio.write64HiLo(mmio.ctx, ir0 + 0x10u, hwErstPa); // ERSTBA
++        mmio.write32(mmio.ctx, ir0 + 0x04u, 0u);           // IMOD = 0
++        mmio.write32(mmio.ctx, ir0 + 0x00u, 3u);           // W1C stale IP + IE = 1
++        hwIrProgrammed = true;
++    }
++
++    bool handleRegRead32(uint32_t regOff, const MmioOps &mmio, uint32_t &outVal) const
++    {
++        if (regOff == 0x04u) {
++            outVal = (hwHcs1 & ~(0x7FFu << 8)) | (kVirtIrCount << 8);
++            return true;
++        }
++        if (regOff == 0x18u) {
++            outVal = kVirtRtsOff;
++            return true;
++        }
++        if (regOff == kVirtRtsOff) {
++            outVal = mmio.read32(mmio.ctx, hwRtsOff);
++            return true;
++        }
++        if (isVirtIrOffset(regOff)) {
++            const uint32_t rel = regOff - (kVirtRtsOff + 0x20u);
++            const uint32_t ir = rel / 0x20u;
++            const uint32_t off = rel % 0x20u;
++            switch (off) {
++            case 0x00u: outVal = sw[ir].iman; break;
++            case 0x04u: outVal = sw[ir].imod; break;
++            case 0x08u: outVal = sw[ir].erstsz; break;
++            case 0x0Cu: outVal = 0u; break;
++            case 0x10u: outVal = static_cast<uint32_t>(sw[ir].erstba & 0xFFFFFFFFULL); break;
++            case 0x14u: outVal = static_cast<uint32_t>(sw[ir].erstba >> 32); break;
++            case 0x18u: outVal = static_cast<uint32_t>(sw[ir].erdp & 0xFFFFFFFFULL); break;
++            case 0x1Cu: outVal = static_cast<uint32_t>(sw[ir].erdp >> 32); break;
++            default: outVal = 0u; break;
++            }
++            return true;
++        }
++        return false;
++    }
++
++    bool handleRegRead64(uint32_t regOff, uint64_t &outVal) const
++    {
++        if (isVirtIrOffset(regOff)) {
++            const uint32_t rel = regOff - (kVirtRtsOff + 0x20u);
++            const uint32_t ir = rel / 0x20u;
++            const uint32_t off = rel % 0x20u;
++            if (off == 0x10u)
++                outVal = sw[ir].erstba;
++            else if (off == 0x18u)
++                outVal = sw[ir].erdp;
++            else
++                outVal = 0u;
++            return true;
++        }
++        return false;
++    }
++
++    bool handleRegWrite32(uint32_t regOff, uint32_t value, const MmioOps &mmio, const PhysOps &phys)
++    {
++        if (regOff == hwCapLen + 0x00u) {
++            // USBCMD: clear EU3S (bit 10)
++            value &= ~(1u << 10);
++            if (value & 2u) {
++                resetState();
++            } else if ((value & 1u) && !hwIrProgrammed) {
++                programHwIr0(mmio);
++            }
++            mmio.write32(mmio.ctx, regOff, value);
++            return true;
++        }
++        if (isHwPortScOffset(regOff)) {
++            // PORTSC: block LWS=1 && PLS=3 (U3 Suspend)
++            if ((value & (1u << 16)) && (((value >> 5) & 0xFu) == 3u)) {
++                value &= ~((1u << 16) | (0xFu << 5));
++            }
++            mmio.write32(mmio.ctx, regOff, value);
++            return true;
++        }
++        if (isVirtRuntimeOffset(regOff)) {
++            if (!isVirtIrOffset(regOff))
++                return true; // MFINDEX (RO) / reserved runtime space
++            const uint32_t rel = regOff - (kVirtRtsOff + 0x20u);
++            const uint32_t ir = rel / 0x20u;
++            const uint32_t off = rel % 0x20u;
++            switch (off) {
++            case 0x00u: {
++                // IMAN: bit 0 (IP) RW1C, bit 1 (IE) RW
++                if (value & 1u)
++                    sw[ir].iman &= ~1u;
++                sw[ir].iman = (sw[ir].iman & 1u) | (value & 2u);
++                break;
++            }
++            case 0x04u:
++                sw[ir].imod = value;
++                break;
++            case 0x08u:
++                sw[ir].erstsz = value & 0xFFFFu;
++                break;
++            case 0x10u:
++                sw[ir].erstba = (sw[ir].erstba & 0xFFFFFFFF00000000ULL) |
++                                static_cast<uint64_t>(value & ~0x3Fu);
++                loadSwErst(ir, phys);
++                break;
++            case 0x14u:
++                sw[ir].erstba = (sw[ir].erstba & 0xFFFFFFFFULL) |
++                                (static_cast<uint64_t>(value) << 32);
++                break;
++            case 0x18u: {
++                const uint64_t newVal = (sw[ir].erdp & 0xFFFFFFFF00000000ULL) |
++                                        static_cast<uint64_t>(value);
++                applySwErdpWrite(ir, newVal);
++                if (!sw[ir].ringReady && sw[ir].erstba)
++                    loadSwErst(ir, phys);
++                break;
++            }
++            case 0x1Cu:
++                sw[ir].erdp = (sw[ir].erdp & 0xFFFFFFFFULL) |
++                              (static_cast<uint64_t>(value) << 32);
++                break;
++            default:
++                break;
++            }
++            return true;
++        }
++        if (isHwDoorbellOffset(regOff)) {
++            const uint32_t slot = (regOff - hwDbOff) / 4u;
++            const uint32_t dci = value & 0xFFu;
++            if (slot >= 1u && slot <= hwMaxSlots && dci >= 1u && dci <= kMaxDci) {
++                sanitizeTransferRing(slot, dci, phys);
++                stats.dbRings++;
++            }
++            mmio.write32(mmio.ctx, regOff, value);
++            return true;
++        }
++        return false;
++    }
++
++    bool handleRegWrite64(uint32_t regOff, uint64_t value, const PhysOps &phys)
++    {
++        if (regOff == hwCapLen + 0x30u) {
++            dcbaap = value & ~0x3FULL;
++            return false; // caller also writes hardware DCBAAP via Hi-Lo
++        }
++        if (isVirtRuntimeOffset(regOff)) {
++            if (!isVirtIrOffset(regOff))
++                return true;
++            const uint32_t rel = regOff - (kVirtRtsOff + 0x20u);
++            const uint32_t ir = rel / 0x20u;
++            const uint32_t off = rel % 0x20u;
++            if (off == 0x10u) {
++                sw[ir].erstba = value & ~0x3FULL;
++                loadSwErst(ir, phys);
++            } else if (off == 0x18u) {
++                applySwErdpWrite(ir, value);
++                if (!sw[ir].ringReady && sw[ir].erstba)
++                    loadSwErst(ir, phys);
++            }
++            return true;
++        }
++        return false;
++    }
++
++    uint32_t pollHwAndDemux(const MmioOps &mmio, const PhysOps &phys)
++    {
++        if (!hwIrProgrammed || !hwRingVa)
++            return 0u;
++
++        uint32_t drained = 0u;
++        while (drained < kHwRingTrbs) {
++            volatile const Trb *e = &hwRingVa[hwIdx];
++            const uint32_t ctrl = e->control;
++            if ((ctrl & 1u) != hwCycle)
++                break;
++            if (phys.barrier)
++                phys.barrier(phys.ctx);
++            const uint64_t param = e->param;
++            const uint32_t status = e->status;
++
++            hwIdx++;
++            if (hwIdx >= kHwRingTrbs) {
++                hwIdx = 0u;
++                hwCycle ^= 1u;
++            }
++            drained++;
++            stats.hwEvts++;
++
++            const uint32_t evType = (ctrl >> 10) & 0x3Fu;
++            uint32_t targetIr = 0u;
++            if (evType == 33u) {
++                handleCompletedCommand(param & ~0xFULL, (status >> 24) & 0xFFu, phys);
++                targetIr = 0u;
++            } else if (evType == 32u) {
++                const uint32_t slot = (ctrl >> 24) & 0xFFu;
++                const uint32_t dci = (ctrl >> 16) & 0x1Fu;
++                bool isIsoch = false;
++                if (slot >= 1u && slot <= hwMaxSlots && dci >= 1u && dci <= kMaxDci) {
++                    EpTrack &tr = ep[slot][dci];
++                    if (!tr.initialized) {
++                        const uint32_t epType = readEpType(slot, dci, phys);
++                        if (epType == 1u || epType == 5u)
++                            tr.isIsoch = true;
++                    }
++                    isIsoch = tr.isIsoch;
++                }
++                targetIr = isIsoch ? 2u : 1u;
++            } else {
++                targetIr = 0u;
++            }
++
++            pushSwEvent(targetIr, param, status, ctrl, phys);
++        }
++
++        const uint32_t ir0 = hwRtsOff + 0x20u;
++        const uint32_t hwIman = mmio.read32(mmio.ctx, ir0 + 0x00u);
++        const uint32_t hwErdpLo = mmio.read32(mmio.ctx, ir0 + 0x18u);
++        if (drained > 0u || (hwIman & 1u) || (hwErdpLo & 8u)) {
++            const uint64_t newErdp = (hwRingPa + static_cast<uint64_t>(hwIdx) * sizeof(Trb)) | 8ULL;
++            mmio.write64HiLo(mmio.ctx, ir0 + 0x18u, newErdp);
++            if (hwIman & 1u)
++                mmio.write32(mmio.ctx, ir0 + 0x00u, hwIman | 1u);
++        }
++
++        uint32_t fireMask = 0u;
++        for (uint32_t s = 0; s < kVirtIrCount; s++) {
++            if ((sw[s].iman & 2u) != 0u && ((sw[s].iman & 1u) || (sw[s].erdp & 8ULL))) {
++                // Mirror edge-triggered MSI delivery: clear IP, preserve ERDP.EHB for filterInterrupt.
++                sw[s].iman &= ~1u;
++                fireMask |= (1u << s);
++            }
++        }
++        return fireMask;
++    }
++
++    Stats getStats() const
++    {
++        Stats s = stats;
++        for (uint32_t i = 0; i < kVirtIrCount; i++) {
++            s.swIman[i] = sw[i].iman;
++            s.swReady[i] = sw[i].ringReady ? 1u : 0u;
++            s.swEnq[i] = sw[i].enqIdx;
++        }
++        s.hwIdx = hwIdx;
++        s.hwCycle = hwCycle;
++        s.hwIrProgrammed = hwIrProgrammed;
++        return s;
++    }
++
++private:
++    bool isVirtRuntimeOffset(uint32_t regOff) const
++    {
++        return regOff >= kVirtRtsOff &&
++               regOff < kVirtRtsOff + 0x20u + kVirtIrCount * 0x20u;
++    }
++
++    bool isVirtIrOffset(uint32_t regOff) const
++    {
++        return regOff >= kVirtRtsOff + 0x20u &&
++               regOff < kVirtRtsOff + 0x20u + kVirtIrCount * 0x20u;
++    }
++
++    bool isHwPortScOffset(uint32_t regOff) const
++    {
++        const uint32_t base = hwCapLen + 0x400u;
++        return regOff >= base &&
++               regOff < base + hwMaxPorts * 0x10u &&
++               ((regOff - base) & 0xFu) == 0u;
++    }
++
++    bool isHwDoorbellOffset(uint32_t regOff) const
++    {
++        return regOff >= hwDbOff &&
++               regOff < hwDbOff + (hwMaxSlots + 1u) * 4u &&
++               ((regOff - hwDbOff) & 3u) == 0u;
++    }
++
++    void applySwErdpWrite(uint32_t ir, uint64_t value)
++    {
++        const uint64_t newPtr = value & ~0xFULL;
++        const uint64_t desi = value & 0x7ULL;
++        bool ehb = (sw[ir].erdp & 8ULL) != 0u;
++        if (value & 8ULL) {
++            ehb = false;
++            if (sw[ir].ringReady) {
++                const uint64_t enqPa = sw[ir].segBase +
++                                       static_cast<uint64_t>(sw[ir].enqIdx) * sizeof(Trb);
++                if (newPtr != enqPa) {
++                    ehb = true;
++                    sw[ir].iman |= 1u;
++                }
++            }
++        }
++        sw[ir].erdp = newPtr | desi | (ehb ? 8ULL : 0ULL);
++    }
++
++    void loadSwErst(uint32_t ir, const PhysOps &phys)
++    {
++        if (sw[ir].erstsz < 1u ||
++            !phys.validPhys ||
++            !phys.validPhys(phys.ctx, sw[ir].erstba) ||
++            (sw[ir].erstba & 0xFULL) != 0u) {
++            return;
++        }
++        const uint64_t segBase = phys.read64(phys.ctx, sw[ir].erstba) & ~0x3FULL;
++        const uint32_t segSize = phys.read32(phys.ctx, sw[ir].erstba + 8u) & 0xFFFFu;
++        if (!phys.validPhys(phys.ctx, segBase) || segSize < 16u || segSize > 4096u)
++            return;
++
++        const uint64_t erdpAddr = sw[ir].erdp & ~0xFULL;
++        const uint64_t ringBytes = static_cast<uint64_t>(segSize) * sizeof(Trb);
++        uint32_t enqIdx = 0u;
++        if (erdpAddr >= segBase && erdpAddr < segBase + ringBytes)
++            enqIdx = static_cast<uint32_t>((erdpAddr - segBase) / sizeof(Trb));
++
++        sw[ir].segBase = segBase;
++        sw[ir].segSize = segSize;
++        sw[ir].enqIdx = enqIdx;
++        sw[ir].cycle = 1u;
++        sw[ir].ringReady = true;
++    }
++
++    uint64_t readSlotCtxPa(uint32_t slot, const PhysOps &phys) const
++    {
++        if (slot < 1u || slot > hwMaxSlots || !phys.validPhys ||
++            !phys.validPhys(phys.ctx, dcbaap) || (dcbaap & 0xFULL) != 0u) {
++            return 0u;
++        }
++        const uint64_t slotCtxPa = phys.read64(phys.ctx, dcbaap + static_cast<uint64_t>(slot) * 8ULL) & ~0xFULL;
++        if (!phys.validPhys(phys.ctx, slotCtxPa))
++            return 0u;
++        return slotCtxPa;
++    }
++
++    uint32_t readEpType(uint32_t slot, uint32_t dci, const PhysOps &phys) const
++    {
++        const uint64_t slotCtxPa = readSlotCtxPa(slot, phys);
++        if (!slotCtxPa)
++            return 0u;
++        const uint64_t epCtxPa = slotCtxPa + static_cast<uint64_t>(dci) * hwCtxSize;
++        if (!phys.validPhys(phys.ctx, epCtxPa))
++            return 0u;
++        const uint32_t dw1 = phys.read32(phys.ctx, epCtxPa + 4u);
++        return (dw1 >> 3) & 7u;
++    }
++
++    void sanitizeTransferRing(uint32_t slot, uint32_t dci, const PhysOps &phys)
++    {
++        const uint64_t slotCtxPa = readSlotCtxPa(slot, phys);
++        if (!slotCtxPa)
++            return;
++        const uint64_t epCtxPa = slotCtxPa + static_cast<uint64_t>(dci) * hwCtxSize;
++        if (!phys.validPhys(phys.ctx, epCtxPa))
++            return;
++        const uint32_t dw1 = phys.read32(phys.ctx, epCtxPa + 4u);
++        const uint32_t epType = (dw1 >> 3) & 7u;
++        if (epType == 0u)
++            return;
++
++        EpTrack &e = ep[slot][dci];
++        if (!e.initialized || e.needResync) {
++            const uint32_t dw2 = phys.read32(phys.ctx, epCtxPa + 8u);
++            const uint32_t dw3 = phys.read32(phys.ctx, epCtxPa + 12u);
++            const uint64_t dqPa = ((static_cast<uint64_t>(dw3) << 32) | dw2) & ~0xFULL;
++            if (!phys.validPhys(phys.ctx, dqPa))
++                return;
++            e.curPa = dqPa;
++            e.curCycle = dw2 & 1u;
++            e.initialized = true;
++            e.needResync = false;
++            e.isIsoch = (epType == 1u || epType == 5u);
++            stats.resyncs++;
++        } else if (epType == 1u || epType == 5u) {
++            e.isIsoch = true;
++        }
++
++        uint32_t linkHops = 0u;
++        bool patchedAny = false;
++        for (uint32_t i = 0; i < kMaxScanTrbs; i++) {
++            if (!phys.validPhys(phys.ctx, e.curPa) || (e.curPa & 0xFULL) != 0u)
++                break;
++            const uint32_t ctrl = phys.read32(phys.ctx, e.curPa + 12u);
++            if ((ctrl & 1u) != e.curCycle)
++                break;
++            const uint32_t trbType = (ctrl >> 10) & 0x3Fu;
++            const uint32_t status = phys.read32(phys.ctx, e.curPa + 8u);
++            const uint32_t irTarget = (status >> 22) & 0x3FFu;
++            if (irTarget != 0u) {
++                if (irTarget == 2u && trbType != 6u)
++                    e.isIsoch = true;
++                phys.write32(phys.ctx, e.curPa + 8u, status & ~(0x3FFu << 22));
++                stats.trbsPatched++;
++                patchedAny = true;
++            }
++            if (trbType == 6u) {
++                if (++linkHops > kMaxLinkHops)
++                    break;
++                const uint64_t nextPa = phys.read64(phys.ctx, e.curPa) & ~0xFULL;
++                if (!phys.validPhys(phys.ctx, nextPa))
++                    break;
++                if (ctrl & 2u)
++                    e.curCycle ^= 1u;
++                e.curPa = nextPa;
++            } else {
++                e.curPa += sizeof(Trb);
++            }
++        }
++        if (patchedAny && phys.barrier)
++            phys.barrier(phys.ctx);
++    }
++
++    void handleCompletedCommand(uint64_t cmdTrbPa, uint32_t cc, const PhysOps &phys)
++    {
++        if (!phys.validPhys || !phys.validPhys(phys.ctx, cmdTrbPa) || (cmdTrbPa & 0xFULL) != 0u)
++            return;
++        const uint32_t cmdCtrl = phys.read32(phys.ctx, cmdTrbPa + 12u);
++        const uint32_t cmdType = (cmdCtrl >> 10) & 0x3Fu;
++        const uint32_t cmdSlot = (cmdCtrl >> 24) & 0xFFu;
++        const uint32_t cmdDci = (cmdCtrl >> 16) & 0x1Fu;
++        if (cmdSlot < 1u || cmdSlot > hwMaxSlots)
++            return;
++
++        if (cmdType == 10u) {
++            // Disable Slot
++            for (uint32_t d = 1u; d <= kMaxDci; d++)
++                ep[cmdSlot][d] = EpTrack{};
++        } else if (cmdType == 11u) {
++            // Address Device
++            ep[cmdSlot][1] = EpTrack{};
++            ep[cmdSlot][1].needResync = true;
++        } else if (cmdType == 12u) {
++            // Configure Endpoint
++            if (cmdCtrl & (1u << 9)) {
++                // Deconfigure (DC=1): keep EP0 (dci == 1) intact
++                for (uint32_t d = 2u; d <= kMaxDci; d++)
++                    ep[cmdSlot][d] = EpTrack{};
++            } else {
++                const uint64_t inCtxPa = phys.read64(phys.ctx, cmdTrbPa) & ~0xFULL;
++                if (phys.validPhys(phys.ctx, inCtxPa) && (inCtxPa & 0xFULL) == 0u) {
++                    const uint32_t dropFlags = phys.read32(phys.ctx, inCtxPa + 0u);
++                    const uint32_t addFlags = phys.read32(phys.ctx, inCtxPa + 4u);
++                    const uint32_t mask = dropFlags | addFlags;
++                    for (uint32_t d = 1u; d <= kMaxDci; d++) {
++                        if (mask & (1u << d))
++                            ep[cmdSlot][d] = EpTrack{};
++                    }
++                }
++            }
++        } else if (cmdType == 14u || cmdType == 15u) {
++            // Reset Endpoint / Stop Endpoint
++            if (cmdDci >= 1u && cmdDci <= kMaxDci)
++                ep[cmdSlot][cmdDci].needResync = true;
++        } else if (cmdType == 16u && cc == 1u) {
++            // Set TR Dequeue Pointer
++            if (cmdDci >= 1u && cmdDci <= kMaxDci) {
++                const uint64_t newDq = phys.read64(phys.ctx, cmdTrbPa);
++                const uint64_t dqPa = newDq & ~0xFULL;
++                if (phys.validPhys(phys.ctx, dqPa)) {
++                    EpTrack &e = ep[cmdSlot][cmdDci];
++                    e.curPa = dqPa;
++                    e.curCycle = static_cast<uint32_t>(newDq & 1u);
++                    e.initialized = true;
++                    e.needResync = false;
++                    stats.resyncs++;
++                }
++            }
++        }
++    }
++
++    void pushSwEvent(uint32_t ir, uint64_t param, uint32_t status, uint32_t control, const PhysOps &phys)
++    {
++        if (ir >= kVirtIrCount || !sw[ir].ringReady) {
++            stats.dropped++;
++            return;
++        }
++        const uint64_t dstPa = sw[ir].segBase + static_cast<uint64_t>(sw[ir].enqIdx) * sizeof(Trb);
++        if (!phys.validPhys || !phys.validPhys(phys.ctx, dstPa)) {
++            stats.dropped++;
++            return;
++        }
++        phys.write64(phys.ctx, dstPa + 0u, param);
++        phys.write32(phys.ctx, dstPa + 8u, status);
++        if (phys.barrier)
++            phys.barrier(phys.ctx);
++        phys.write32(phys.ctx, dstPa + 12u, (control & ~1u) | (sw[ir].cycle & 1u));
++        if (phys.barrier)
++            phys.barrier(phys.ctx);
++
++        sw[ir].enqIdx++;
++        if (sw[ir].enqIdx >= sw[ir].segSize) {
++            sw[ir].enqIdx = 0u;
++            sw[ir].cycle ^= 1u;
++        }
++        sw[ir].iman |= 1u;
++        sw[ir].erdp |= 8ULL;
++        stats.swEvts[ir]++;
++    }
++
++    uint32_t hwCapLen = 0x20u;
++    uint32_t hwHcs1 = 0u;
++    uint32_t hwRtsOff = 0x440u;
++    uint32_t hwDbOff = 0x480u;
++    uint32_t hwMaxPorts = 1u;
++    uint32_t hwMaxSlots = 64u;
++    uint32_t hwCtxSize = 64u;
++
++    uint64_t hwRingPa = 0u;
++    uint64_t hwErstPa = 0u;
++    Trb *hwRingVa = nullptr;
++    uint64_t *hwErstVa = nullptr;
++
++    uint32_t hwIdx = 0u;
++    uint32_t hwCycle = 1u;
++    bool hwIrProgrammed = false;
++    uint64_t dcbaap = 0u;
++
++    SwIr sw[kVirtIrCount]{};
++    EpTrack ep[kMaxSlots + 1u][kMaxDci + 1u]{};
++    Stats stats{};
++};
++
++} // namespace x1e_usb_virt
++
++#endif // X1E_USB_VIRTUAL_IR_HPP
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index 99d6c4d..c2c7979 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -36,6 +36,7 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
+ #include <libkern/c++/OSArray.h>
+@@ -43,10 +44,15 @@
+ #include <libkern/libkern.h>
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
++#include "X1EUsbVirtualIr.hpp"
+ 
+ extern "C" {
+ #include <kern/thread.h>
+ boolean_t ml_set_interrupts_enabled(boolean_t enable);
++uint32_t xnuPhysReadWord(uint64_t paddr) __asm("_ml_phys_read_word_64");
++uint64_t xnuPhysReadDouble(uint64_t paddr) __asm("_ml_phys_read_double_64");
++void xnuPhysWriteWord(uint64_t paddr, uint32_t data) __asm("_ml_phys_write_word_64");
++void xnuPhysWriteDouble(uint64_t paddr, uint64_t data) __asm("_ml_phys_write_double_64");
+ }
+ 
+ namespace {
+@@ -320,6 +326,78 @@ static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
+ static uint32_t gSmmuBank = ~0u;
+ static uint32_t gSmmuPages = 0;
+ 
++// 1-interrupter -> 3-interrupter virtualizer state for usb-host0 (0x0A200000, MaxIntrs=1).
++// Stored outside X1EUsbXhci so sizeof(X1EUsbXhci) == sizeof(AppleUSBXHCI) is strictly preserved.
++static IOSimpleLock *gCamVirtLock = nullptr;
++static IOBufferMemoryDescriptor *gCamVirtDma = nullptr;
++static x1e_usb_virt::VirtualIrController *gCamVirt = nullptr;
++static IOService *gCamVirtNub = nullptr;
++static void *gCamVirtController = nullptr;
++static uint64_t gCamVirtCapVa = 0;
++static bool gCamVirtActive = false;
++
++static inline boolean_t camVirtLock()
++{
++    boolean_t prev = ml_set_interrupts_enabled(FALSE);
++    IOSimpleLockLock(gCamVirtLock);
++    return prev;
++}
++
++static inline void camVirtUnlock(boolean_t prev)
++{
++    IOSimpleLockUnlock(gCamVirtLock);
++    ml_set_interrupts_enabled(prev);
++}
++
++static bool camVirtValidDramPhys(void *, uint64_t pa)
++{
++    return pa >= 0x80000000ULL && pa < 0x2000000000ULL;
++}
++
++static uint32_t camVirtPhysRead32(void *, uint64_t pa) { return xnuPhysReadWord(pa); }
++static uint64_t camVirtPhysRead64(void *, uint64_t pa) { return xnuPhysReadDouble(pa); }
++static void camVirtPhysWrite32(void *, uint64_t pa, uint32_t val) { xnuPhysWriteWord(pa, val); }
++static void camVirtPhysWrite64(void *, uint64_t pa, uint64_t val) { xnuPhysWriteDouble(pa, val); }
++static void camVirtPhysBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
++
++static x1e_usb_virt::PhysOps makeCamVirtPhys()
++{
++    return {
++        nullptr,
++        camVirtPhysRead32,
++        camVirtPhysRead64,
++        camVirtPhysWrite32,
++        camVirtPhysWrite64,
++        camVirtPhysBarrier,
++        camVirtValidDramPhys,
++    };
++}
++
++static uint32_t camVirtMmioRead32(void *ctx, uint32_t regOff)
++{
++    return mmioRead32(static_cast<volatile uint32_t *>(ctx), regOff);
++}
++
++static void camVirtMmioWrite32(void *ctx, uint32_t regOff, uint32_t val)
++{
++    mmioWrite32(static_cast<volatile uint32_t *>(ctx), regOff, val);
++}
++
++static void camVirtMmioWrite64HiLo(void *ctx, uint32_t regOff, uint64_t val)
++{
++    mmioWrite64HiLo(static_cast<volatile uint32_t *>(ctx), regOff, val);
++}
++
++static x1e_usb_virt::MmioOps makeCamVirtMmio(volatile uint32_t *base)
++{
++    return {
++        const_cast<uint32_t *>(base),
++        camVirtMmioRead32,
++        camVirtMmioWrite32,
++        camVirtMmioWrite64HiLo,
++    };
++}
++
+ // Permanent lightweight U3-resume guardian for all 3 X1E80100 DWC3 controllers:
+ // AppleUSBXHCIPort briefly suspends root ports to U3 (PLS=3) right after Address Device,
+ // and without Apple Type-C PM resources the port remains stuck in PLS=3.
+@@ -591,6 +669,7 @@ public:
+     IOReturn unregisterInterrupt(int source) override;
+     IOReturn enableInterrupt(int source) override;
+     IOReturn disableInterrupt(int source) override;
++    void setUseCamVirt(bool enable) { fUseCamVirt = enable; }
+ 
+ private:
+     static void pollThreadEntry(void *arg, wait_result_t);
+@@ -608,6 +687,7 @@ private:
+     volatile uint32_t fThreadRunning = 0;
+     uint32_t fBusNum = 0;
+     IOPhysicalAddress fPhys = 0;
++    bool fUseCamVirt = false;
+ };
+ OSDefineMetaClassAndStructors(X1EUsbXhciNub, IOService)
+ 
+@@ -743,6 +823,29 @@ void X1EUsbXhciNub::pollLoop()
+     }
+ 
+     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
++        if (fUseCamVirt && base && __atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
++            x1e_usb_virt::MmioOps mmio = makeCamVirtMmio(base);
++            x1e_usb_virt::PhysOps phys = makeCamVirtPhys();
++            boolean_t prev = camVirtLock();
++            uint32_t fireMask = gCamVirt->pollHwAndDemux(mmio, phys);
++            camVirtUnlock(prev);
++            for (int s = 0; s < 3; s++) {
++                if ((fireMask & (1u << s)) &&
++                    __atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) &&
++                    fIrq[s].handler) {
++                    IOInterruptAction fn = fIrq[s].handler;
++                    OSObject *tgt = fIrq[s].target;
++                    void *ref = fIrq[s].refCon;
++                    if (fn) {
++                        boolean_t irqPrev = ml_set_interrupts_enabled(FALSE);
++                        fn(tgt, ref, this, s);
++                        ml_set_interrupts_enabled(irqPrev);
++                    }
++                }
++            }
++            IOSleep(1);
++            continue;
++        }
+         for (int s = 0; s < 3; s++) {
+             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
+                 bool fire = true;
+@@ -1222,9 +1325,38 @@ public:
+     // Slot 292: desired power state = 3 (on)
+     uint32_t XHCI_DESIRED_POWER() override { return 3; }
+ 
+-    // Slot 418: pass-through 32-bit read
++    // Slot 418: pass-through 32-bit read (with 1-intr -> 3-intr virtualization for usb-host0)
+     uint32_t regRead32(uint64_t base, uint32_t offset) override
+     {
++        if (__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) &&
++            !__atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) &&
++            getProvider() == gCamVirtNub &&
++            offset <= 0x1Cu && (base & 0xFFFu) == 0u) {
++            boolean_t prev = camVirtLock();
++            if (!gCamVirtController) {
++                gCamVirtCapVa = base;
++                __atomic_store_n(&gCamVirtController, static_cast<void *>(this), __ATOMIC_RELEASE);
++                camVirtUnlock(prev);
++                IOLog("[x1e-usb] cam-virt-ir: bound controller=%p capVa=%#llx\n",
++                      this, (unsigned long long)base);
++            } else {
++                camVirtUnlock(prev);
++            }
++        }
++        if (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
++            uint64_t addr = base + static_cast<uint64_t>(offset);
++            if (addr >= gCamVirtCapVa && (addr - gCamVirtCapVa) < kXhciWindowBytes) {
++                uint32_t regOff = static_cast<uint32_t>(addr - gCamVirtCapVa);
++                volatile uint32_t *cap = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(gCamVirtCapVa));
++                x1e_usb_virt::MmioOps mmio = makeCamVirtMmio(cap);
++                uint32_t val = 0;
++                boolean_t prev = camVirtLock();
++                bool handled = gCamVirt->handleRegRead32(regOff, mmio, val);
++                camVirtUnlock(prev);
++                if (handled)
++                    return val;
++            }
++        }
+         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
+         return r[offset / 4u];
+     }
+@@ -1232,6 +1364,18 @@ public:
+     // Slot 419: split 64-bit read (low half first)
+     uint64_t XHCI_READ64(void *base, uint32_t offset) override
+     {
++        if (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
++            uint64_t addr = reinterpret_cast<uintptr_t>(base) + static_cast<uint64_t>(offset);
++            if (addr >= gCamVirtCapVa && (addr - gCamVirtCapVa) < kXhciWindowBytes) {
++                uint32_t regOff = static_cast<uint32_t>(addr - gCamVirtCapVa);
++                uint64_t val = 0;
++                boolean_t prev = camVirtLock();
++                bool handled = gCamVirt->handleRegRead64(regOff, val);
++                camVirtUnlock(prev);
++                if (handled)
++                    return val;
++            }
++        }
+         volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
+         uint32_t lo = r[offset / 4u];
+         uint32_t hi = r[(offset + 4u) / 4u];
+@@ -1246,6 +1390,20 @@ public:
+     // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
+     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
+     {
++        if (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
++            uint64_t addr = base + static_cast<uint64_t>(offset);
++            if (addr >= gCamVirtCapVa && (addr - gCamVirtCapVa) < kXhciWindowBytes) {
++                uint32_t regOff = static_cast<uint32_t>(addr - gCamVirtCapVa);
++                volatile uint32_t *cap = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(gCamVirtCapVa));
++                x1e_usb_virt::MmioOps mmio = makeCamVirtMmio(cap);
++                x1e_usb_virt::PhysOps phys = makeCamVirtPhys();
++                boolean_t prev = camVirtLock();
++                bool handled = gCamVirt->handleRegWrite32(regOff, value, mmio, phys);
++                camVirtUnlock(prev);
++                if (handled)
++                    return;
++            }
++        }
+         uint32_t orig = value;
+         uint32_t regOff = static_cast<uint32_t>((base + offset) & 0x7fffu);
+         bool isPortSc = (regOff >= 0x420u && regOff < 0x4A0u && ((regOff - 0x420u) & 0xFu) == 0u);
+@@ -1270,6 +1428,18 @@ public:
+     // Slot 421: split 64-bit write (high half first: DWC3 write-64-hi-lo-quirk)
+     void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
+     {
++        if (this == __atomic_load_n(&gCamVirtController, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
++            uint64_t addr = reinterpret_cast<uintptr_t>(base) + static_cast<uint64_t>(offset);
++            if (addr >= gCamVirtCapVa && (addr - gCamVirtCapVa) < kXhciWindowBytes) {
++                uint32_t regOff = static_cast<uint32_t>(addr - gCamVirtCapVa);
++                x1e_usb_virt::PhysOps phys = makeCamVirtPhys();
++                boolean_t prev = camVirtLock();
++                bool handled = gCamVirt->handleRegWrite64(regOff, value, phys);
++                camVirtUnlock(prev);
++                if (handled)
++                    return;
++            }
++        }
+         volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
+         r[(offset + 4u) / 4u] = static_cast<uint32_t>(value >> 32);
+         __asm__ volatile("dsb sy" ::: "memory");
+@@ -1527,6 +1697,24 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+         m->release();
+     }
+     IOLog("[x1e-usb]   summary %s: %u USB devices, %u Ethernet interfaces\n", tag, usbCount, netCount);
++    if (__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
++        boolean_t prev = camVirtLock();
++        x1e_usb_virt::Stats st = gCamVirt->getStats();
++        camVirtUnlock(prev);
++        IOLog("[x1e-usb]   cam-virt-ir: hwEvts=%llu sw0=%llu sw1=%llu sw2=%llu db=%llu patched=%llu resync=%llu drop=%llu hw=%u/c%u prog=%u ir0(%u,%u,%u) ir1(%u,%u,%u) ir2(%u,%u,%u)\n",
++              (unsigned long long)st.hwEvts,
++              (unsigned long long)st.swEvts[0],
++              (unsigned long long)st.swEvts[1],
++              (unsigned long long)st.swEvts[2],
++              (unsigned long long)st.dbRings,
++              (unsigned long long)st.trbsPatched,
++              (unsigned long long)st.resyncs,
++              (unsigned long long)st.dropped,
++              st.hwIdx, st.hwCycle, st.hwIrProgrammed ? 1u : 0u,
++              st.swIman[0], st.swReady[0], st.swEnq[0],
++              st.swIman[1], st.swReady[1], st.swEnq[1],
++              st.swIman[2], st.swReady[2], st.swEnq[2]);
++    }
+ }
+ 
+ bool X1EUsbManager::start(IOService *provider)
+@@ -1535,6 +1723,7 @@ bool X1EUsbManager::start(IOService *provider)
+         return false;
+ 
+     uint32_t enableHost = 1;
++    uint32_t enableCamVirt = 1;
+     uint32_t touchMode = 0;
+     PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
+     if (auto *shared = x1ePlatformSharedInit()) {
+@@ -1550,12 +1739,18 @@ bool X1EUsbManager::start(IOService *provider)
+     uint32_t enableSmmu = 1;
+     PE_parse_boot_argn("x1e-usb-host", &enableHost, sizeof(enableHost));
+     PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
+-    IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
++    PE_parse_boot_argn("x1e-usb-cam-virt", &enableCamVirt, sizeof(enableCamVirt));
++    IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u x1e-usb-cam-virt=%u)\n",
++          enableHost, enableSmmu, enableCamVirt);
+ 
+     bool validMask[3] = { false, false, false };
+     bool connectedMask[3] = { false, false, false };
+     uint16_t validSids[3] = { 0, 0, 0 };
+     uint32_t validCount = 0;
++    bool camVirtDescValid = false;
++    uint32_t camVirtIdx = ~0u;
++    uint32_t camVirtCapLen = 0, camVirtHcs1 = 0, camVirtRtsOff = 0, camVirtDbOff = 0;
++    uint32_t camVirtMaxPorts = 0, camVirtMaxSlots = 0, camVirtCtxSize = 64u;
+ #if X1E_USB4_HANDOFF
+     uint32_t portMask = 0;
+     PE_parse_boot_argn("x1e-usb4", &portMask, sizeof(portMask));
+@@ -1683,6 +1878,20 @@ bool X1EUsbManager::start(IOService *provider)
+                 }
+                 IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
+             }
++            uint32_t maxIntrs = (hcs1 >> 8) & 0x7FFu;
++            if (enableCamVirt && maxIntrs < 3u && !camVirtDescValid) {
++                camVirtDescValid = true;
++                camVirtIdx = idx;
++                camVirtCapLen = capLen;
++                camVirtHcs1 = hcs1;
++                camVirtRtsOff = mmioRead32(base, 0x18u) & ~0x1Fu;
++                camVirtDbOff = mmioRead32(base, 0x14u) & ~3u;
++                camVirtMaxPorts = maxPorts;
++                camVirtMaxSlots = maxSlots;
++                camVirtCtxSize = ((mmioRead32(base, 0x10u) >> 2) & 1u) ? 64u : 32u;
++                IOLog("[x1e-usb]   %s has MaxIntrs=%u (<3); queuing virtual IR demuxer (rts=%#x db=%#x ctx=%u)\n",
++                      desc.name, maxIntrs, camVirtRtsOff, camVirtDbOff, camVirtCtxSize);
++            }
+             validMask[idx] = true;
+             connectedMask[idx] = hasConnectedPort;
+             validSids[validCount++] = desc.smmuSid;
+@@ -1723,6 +1932,42 @@ bool X1EUsbManager::start(IOService *provider)
+         const auto &desc = kControllers[idx];
+         X1EUsbXhciNub *nub = OSTypeAlloc(X1EUsbXhciNub);
+         if (nub && nub->initWithController(desc)) {
++            if (camVirtDescValid && idx == camVirtIdx && !__atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE)) {
++                if (!gCamVirtLock)
++                    gCamVirtLock = IOSimpleLockAlloc();
++                if (!gCamVirtDma) {
++                    gCamVirtDma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++                        kernel_task,
++                        static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPhysicallyContiguous,
++                        8192u, 0x0000000FFFFFF000ULL);
++                }
++                if (!gCamVirt) {
++                    gCamVirt = static_cast<x1e_usb_virt::VirtualIrController *>(
++                        IOMallocData(sizeof(x1e_usb_virt::VirtualIrController)));
++                    if (gCamVirt)
++                        bzero(gCamVirt, sizeof(x1e_usb_virt::VirtualIrController));
++                }
++                if (gCamVirtLock && gCamVirtDma && gCamVirt) {
++                    uint8_t *v = reinterpret_cast<uint8_t *>(gCamVirtDma->getBytesNoCopy());
++                    IOPhysicalAddress pa = gCamVirtDma->getPhysicalAddress();
++                    gCamVirt->init(camVirtCapLen, camVirtHcs1, camVirtRtsOff, camVirtDbOff,
++                                   camVirtMaxPorts, camVirtMaxSlots, camVirtCtxSize,
++                                   pa, pa + 4096u,
++                                   reinterpret_cast<x1e_usb_virt::Trb *>(v),
++                                   reinterpret_cast<uint64_t *>(v + 4096u));
++                    gCamVirtNub = nub;
++                    nub->setUseCamVirt(true);
++                    __atomic_store_n(&gCamVirtActive, true, __ATOMIC_RELEASE);
++                    IOLog("[x1e-usb] cam-virt-ir: enabled for %s (phys=%#llx hcs1=%#x rts=%#x->%#x db=%#x ringPa=%#llx ctx=%u)\n",
++                          desc.name, (unsigned long long)desc.phys, camVirtHcs1,
++                          camVirtRtsOff, x1e_usb_virt::kVirtRtsOff, camVirtDbOff,
++                          (unsigned long long)pa, camVirtCtxSize);
++                } else {
++                    IOLog("[x1e-usb] cam-virt-ir: alloc failed for %s; skipping nub publish\n", desc.name);
++                    OSSafeReleaseNULL(nub);
++                    continue;
++                }
++            }
+             if (nub->attach(IOService::getPlatform())) {
+                 nub->registerService();
+                 published++;
+diff --git a/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp b/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
+new file mode 100644
+index 0000000..f543c02
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_usb_virtual_ir.cpp
+@@ -0,0 +1,471 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "X1EUsbVirtualIr.hpp"
++
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <vector>
++
++using namespace x1e_usb_virt;
++
++namespace {
++
++static constexpr uint64_t kSimDramBase = 0x80000000ULL;
++static constexpr size_t kSimDramSize = 1024u * 1024u; // 1 MiB
++static constexpr size_t kSimMmioSize = 0x2000u;
++
++struct SimEnv {
++    std::vector<uint8_t> dram;
++    std::vector<uint8_t> mmio;
++    bool hwIr0ProgrammedBeforeRs = false;
++    uint32_t hwUsbCmdWrites = 0;
++    uint32_t hwDbWrites = 0;
++    uint32_t lastDbSlot = 0;
++    uint32_t lastDbVal = 0;
++    uint32_t hwIr0Writes = 0;
++    uint32_t hwIr1or2Writes = 0;
++    uint32_t barrierCount = 0;
++
++    SimEnv() : dram(kSimDramSize, 0), mmio(kSimMmioSize, 0) {}
++
++    bool inDram(uint64_t pa) const
++    {
++        return pa >= kSimDramBase && pa + 16u <= kSimDramBase + dram.size();
++    }
++
++    uint8_t *ptr(uint64_t pa)
++    {
++        assert(pa >= kSimDramBase && pa < kSimDramBase + dram.size());
++        return dram.data() + (pa - kSimDramBase);
++    }
++
++    uint32_t mmioR32(uint32_t off) const
++    {
++        assert(off + 4u <= mmio.size());
++        uint32_t v = 0;
++        memcpy(&v, mmio.data() + off, 4u);
++        return v;
++    }
++
++    void mmioW32(uint32_t off, uint32_t v)
++    {
++        assert(off + 4u <= mmio.size());
++        if (off >= 0x460u && off < 0x480u)
++            hwIr0Writes++;
++        if (off >= 0x480u && off < 0x4C0u) {
++            hwDbWrites++;
++            lastDbSlot = (off - 0x480u) / 4u;
++            lastDbVal = v;
++        }
++        if (off == 0x20u) {
++            hwUsbCmdWrites++;
++            if (v & 1u) {
++                // Verify real hardware IR[0] was programmed BEFORE USBCMD.RS=1!
++                hwIr0ProgrammedBeforeRs =
++                    (mmioR32(0x468u) == 1u) &&
++                    (mmioR32(0x470u) != 0u) &&
++                    (mmioR32(0x478u) != 0u) &&
++                    ((mmioR32(0x460u) & 2u) != 0u);
++            }
++        }
++        memcpy(mmio.data() + off, &v, 4u);
++    }
++
++    void mmioW64HiLo(uint32_t off, uint64_t v)
++    {
++        mmioW32(off + 4u, static_cast<uint32_t>(v >> 32));
++        mmioW32(off, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
++    }
++};
++
++static uint32_t physR32(void *c, uint64_t pa)
++{
++    uint32_t v = 0;
++    memcpy(&v, static_cast<SimEnv *>(c)->ptr(pa), 4u);
++    return v;
++}
++static uint64_t physR64(void *c, uint64_t pa)
++{
++    uint64_t v = 0;
++    memcpy(&v, static_cast<SimEnv *>(c)->ptr(pa), 8u);
++    return v;
++}
++static void physW32(void *c, uint64_t pa, uint32_t v)
++{
++    memcpy(static_cast<SimEnv *>(c)->ptr(pa), &v, 4u);
++}
++static void physW64(void *c, uint64_t pa, uint64_t v)
++{
++    memcpy(static_cast<SimEnv *>(c)->ptr(pa), &v, 8u);
++}
++static void physBar(void *c)
++{
++    static_cast<SimEnv *>(c)->barrierCount++;
++}
++static bool physValid(void *c, uint64_t pa)
++{
++    return static_cast<SimEnv *>(c)->inDram(pa);
++}
++static uint32_t mR32(void *c, uint32_t off) { return static_cast<SimEnv *>(c)->mmioR32(off); }
++static void mW32(void *c, uint32_t off, uint32_t v) { static_cast<SimEnv *>(c)->mmioW32(off, v); }
++static void mW64(void *c, uint32_t off, uint64_t v) { static_cast<SimEnv *>(c)->mmioW64HiLo(off, v); }
++
++struct Fixture {
++    SimEnv env;
++    PhysOps phys;
++    MmioOps mmio;
++    VirtualIrController virt;
++
++    // Layout inside simulated DRAM (all >= kSimDramBase)
++    static constexpr uint64_t kHwRingPa   = kSimDramBase + 0x00000u;
++    static constexpr uint64_t kHwErstPa   = kSimDramBase + 0x01000u;
++    static constexpr uint64_t kDcbaaPa    = kSimDramBase + 0x02000u;
++    static constexpr uint64_t kSlot1CtxPa = kSimDramBase + 0x03000u;
++    static constexpr uint64_t kInCtxPa    = kSimDramBase + 0x04000u;
++    static constexpr uint64_t kCmdRingPa  = kSimDramBase + 0x05000u;
++    static constexpr uint64_t kEp0RingPa  = kSimDramBase + 0x06000u;
++    static constexpr uint64_t kIsoRingPa  = kSimDramBase + 0x08000u;
++    static constexpr uint64_t kSwErstPa   = kSimDramBase + 0x10000u; // 3 x 0x100
++    static constexpr uint64_t kSwRingBase = kSimDramBase + 0x20000u; // 3 x 0x4000 (1024 TRBs)
++
++    uint32_t hwEnqIdx = 0;
++    uint32_t hwEnqCycle = 1;
++
++    Fixture()
++    {
++        phys = { &env, physR32, physR64, physW32, physW64, physBar, physValid };
++        mmio = { &env, mR32, mW32, mW64 };
++        // Real 0x0A200000 capability values
++        env.mmioW32(0x00u, 0x01100020u);
++        env.mmioW32(0x04u, 0x01000140u);
++        env.mmioW32(0x14u, 0x00000480u);
++        env.mmioW32(0x18u, 0x00000440u);
++        env.mmioW32(0x440u, 0x00001234u); // live MFINDEX
++        env.hwDbWrites = 0;
++        env.hwIr0Writes = 0;
++        env.hwUsbCmdWrites = 0;
++
++        virt.init(0x20u, 0x01000140u, 0x440u, 0x480u, 1u, 64u, 64u,
++                  kHwRingPa, kHwErstPa,
++                  reinterpret_cast<Trb *>(env.ptr(kHwRingPa)),
++                  reinterpret_cast<uint64_t *>(env.ptr(kHwErstPa)));
++    }
++
++    void programSwIr(uint32_t ir, uint32_t ringSize = 1024u)
++    {
++        const uint64_t erstPa = kSwErstPa + ir * 0x100u;
++        const uint64_t ringPa = kSwRingBase + ir * 0x4000u;
++        physW64(&env, erstPa + 0u, ringPa);
++        physW32(&env, erstPa + 8u, ringSize);
++        physW32(&env, erstPa + 12u, 0u);
++
++        const uint32_t base = kVirtRtsOff + 0x20u + ir * 0x20u;
++        assert(virt.handleRegWrite32(base + 0x04u, 0x140u, mmio, phys));
++        assert(virt.handleRegWrite32(base + 0x08u, 1u, mmio, phys));
++        // Write ERDP before ERSTBA (like AppleUSBXHCIInterrupter::initRegisters)
++        assert(virt.handleRegWrite64(base + 0x18u, ringPa, phys));
++        assert(virt.handleRegWrite64(base + 0x10u, erstPa, phys));
++        // Enable IE=1
++        assert(virt.handleRegWrite32(base + 0x00u, 2u, mmio, phys));
++    }
++
++    void emitHwEvent(uint64_t param, uint32_t status, uint32_t controlNoCycle)
++    {
++        Trb *ring = reinterpret_cast<Trb *>(env.ptr(kHwRingPa));
++        ring[hwEnqIdx].param = param;
++        ring[hwEnqIdx].status = status;
++        ring[hwEnqIdx].control = (controlNoCycle & ~1u) | hwEnqCycle;
++        hwEnqIdx++;
++        if (hwEnqIdx >= kHwRingTrbs) {
++            hwEnqIdx = 0u;
++            hwEnqCycle ^= 1u;
++        }
++        // Hardware asserts IR[0].IMAN.IP
++        uint32_t iman = env.mmioR32(0x460u);
++        env.mmioW32(0x460u, iman | 1u);
++    }
++
++    Trb readSwEvent(uint32_t ir, uint32_t idx)
++    {
++        const uint64_t ringPa = kSwRingBase + ir * 0x4000u;
++        Trb t{};
++        memcpy(&t, env.ptr(ringPa + static_cast<uint64_t>(idx) * sizeof(Trb)), sizeof(Trb));
++        return t;
++    }
++};
++
++void testCapabilityAndNoDoorbellLeak()
++{
++    Fixture f;
++    uint32_t val = 0;
++    assert(f.virt.handleRegRead32(0x04u, f.mmio, val));
++    assert(val == 0x01000340u); // MaxIntrs=1 -> 3, MaxPorts=1, MaxSlots=64 preserved
++
++    assert(f.virt.handleRegRead32(0x18u, f.mmio, val));
++    assert(val == kVirtRtsOff); // RTSOFF relocated to 0x1000
++
++    assert(f.virt.handleRegRead32(0x14u, f.mmio, val) == false); // DBOFF passthrough
++
++    // MFINDEX redirect
++    assert(f.virt.handleRegRead32(kVirtRtsOff, f.mmio, val));
++    assert(val == 0x00001234u);
++    // Write to MFINDEX ignored
++    assert(f.virt.handleRegWrite32(kVirtRtsOff, 0xDEADBEEFu, f.mmio, f.phys));
++    assert(f.env.mmioR32(0x440u) == 0x00001234u);
++
++    // Put sentinel in hardware DOORBELL[0..15] (0x480..0x4BF)
++    for (uint32_t off = 0x480u; off < 0x4C0u; off += 4u)
++        memcpy(f.env.mmio.data() + off, "\xaa\xbb\xcc\xdd", 4u);
++    f.env.hwDbWrites = 0;
++
++    for (uint32_t ir = 0; ir < 3; ir++)
++        f.programSwIr(ir);
++
++    // Zero leakage to hardware Doorbell registers or IR[0]!
++    assert(f.env.hwDbWrites == 0);
++    assert(f.env.hwIr0Writes == 0);
++    for (uint32_t off = 0x480u; off < 0x4C0u; off += 4u)
++        assert(f.env.mmioR32(off) == 0xDDCCBBAAu);
++}
++
++void testImanAndErdpSemanticsAndRace()
++{
++    Fixture f;
++    f.programSwIr(1);
++    const uint32_t base = kVirtRtsOff + 0x20u + 1u * 0x20u;
++
++    // 32-bit readback of IMAN/ERSTSZ/ERSTBA/ERDP
++    uint32_t v = 0;
++    assert(f.virt.handleRegRead32(base + 0x00u, f.mmio, v));
++    assert(v == 2u); // IE=1, IP=0
++    assert(f.virt.handleRegRead32(base + 0x08u, f.mmio, v));
++    assert(v == 1u);
++    uint64_t v64 = 0;
++    assert(f.virt.handleRegRead64(base + 0x10u, v64));
++    assert(v64 == Fixture::kSwErstPa + 0x100u);
++
++    // Program USBCMD.RS=1 and push 2 events into SwIr[1]
++    assert(f.virt.handleRegWrite32(0x20u, 1u, f.mmio, f.phys));
++    assert(f.env.hwIr0ProgrammedBeforeRs);
++    f.emitHwEvent(0x1111ULL, (1u << 24), (1u << 24) | (1u << 16) | (32u << 10));
++    f.emitHwEvent(0x2222ULL, (1u << 24), (1u << 24) | (1u << 16) | (32u << 10));
++    uint32_t mask = f.virt.pollHwAndDemux(f.mmio, f.phys);
++    assert(mask == (1u << 1));
++
++    // After MSI delivery: IP cleared, EHB preserved!
++    assert(f.virt.handleRegRead32(base + 0x00u, f.mmio, v));
++    assert(v == 2u);
++    assert(f.virt.handleRegRead64(base + 0x18u, v64));
++    assert((v64 & 8ULL) != 0ULL);
++
++    // Race test: consumer only consumed 1st event (writes newPtr = ring + 16 | 8) while enq is ring + 32
++    const uint64_t ring1 = Fixture::kSwRingBase + 0x4000u;
++    assert(f.virt.handleRegWrite64(base + 0x18u, (ring1 + 16u) | 8ULL, f.phys));
++    assert(f.virt.handleRegRead64(base + 0x18u, v64));
++    assert((v64 & 8ULL) != 0ULL); // EHB MUST remain set!
++    assert(f.virt.handleRegRead32(base + 0x00u, f.mmio, v));
++    assert(v == 3u); // IP re-asserted!
++
++    // Consumer consumes 2nd event (writes newPtr = ring + 32 | 8): now EHB clears!
++    assert(f.virt.handleRegWrite64(base + 0x18u, (ring1 + 32u) | 8ULL, f.phys));
++    assert(f.virt.handleRegRead64(base + 0x18u, v64));
++    assert((v64 & 8ULL) == 0ULL);
++
++    // IMAN RW1C check: writing 1 clears IP and clears IE; writing 3 clears IP and sets IE
++    assert(f.virt.handleRegWrite32(base + 0x00u, 3u, f.mmio, f.phys));
++    assert(f.virt.handleRegRead32(base + 0x00u, f.mmio, v));
++    assert(v == 2u);
++
++    // 32-bit hi-before-lo ERSTBA/ERDP writes work on SwIr[2]
++    const uint32_t b2 = kVirtRtsOff + 0x20u + 2u * 0x20u;
++    const uint64_t r2 = Fixture::kSwRingBase + 2u * 0x4000u;
++    const uint64_t e2 = Fixture::kSwErstPa + 2u * 0x100u;
++    physW64(&f.env, e2, r2);
++    physW32(&f.env, e2 + 8u, 1024u);
++    assert(f.virt.handleRegWrite32(b2 + 0x08u, 1u, f.mmio, f.phys));
++    assert(f.virt.handleRegWrite32(b2 + 0x1Cu, static_cast<uint32_t>(r2 >> 32), f.mmio, f.phys));
++    assert(f.virt.handleRegWrite32(b2 + 0x18u, static_cast<uint32_t>(r2), f.mmio, f.phys));
++    assert(f.virt.handleRegWrite32(b2 + 0x14u, static_cast<uint32_t>(e2 >> 32), f.mmio, f.phys));
++    assert(f.virt.handleRegWrite32(b2 + 0x10u, static_cast<uint32_t>(e2), f.mmio, f.phys));
++    assert(f.virt.getStats().swReady[2] == 1u);
++}
++
++void testUsbCmdAndPortScVsDoorbell()
++{
++    Fixture f;
++    // EU3S (bit 10) stripped on USBCMD; RS=1 programs IR[0] before writing USBCMD
++    assert(f.virt.handleRegWrite32(0x20u, (1u << 10) | 1u, f.mmio, f.phys));
++    assert(f.env.hwIr0ProgrammedBeforeRs);
++    assert(f.env.mmioR32(0x20u) == 1u);
++
++    // HCRST resets virtualizer state
++    f.programSwIr(0);
++    assert(f.virt.getStats().swReady[0] == 1u);
++    assert(f.virt.handleRegWrite32(0x20u, 2u, f.mmio, f.phys));
++    assert(!f.virt.getStats().hwIrProgrammed);
++    assert(f.virt.getStats().swReady[0] == 0u);
++
++    // PORTSC[1] (0x420) blocks LWS=1 && PLS=3
++    assert(f.virt.handleRegWrite32(0x420u, (1u << 16) | (3u << 5) | (1u << 9), f.mmio, f.phys));
++    assert(f.env.mmioR32(0x420u) == (1u << 9));
++
++    // DOORBELL[0] (0x480) and DOORBELL[4] (0x490) MUST NOT be treated as PORTSC!
++    const uint32_t dbVal = (1u << 16) | (3u << 5) | 0u;
++    assert(f.virt.handleRegWrite32(0x480u, dbVal, f.mmio, f.phys));
++    assert(f.env.mmioR32(0x480u) == dbVal);
++    assert(f.virt.handleRegWrite32(0x490u, dbVal, f.mmio, f.phys));
++    assert(f.env.mmioR32(0x490u) == dbVal);
++}
++
++void testTransferRingSanitizerAndCommands()
++{
++    Fixture f;
++    for (uint32_t ir = 0; ir < 3; ir++)
++        f.programSwIr(ir);
++    assert(f.virt.handleRegWrite64(0x50u, Fixture::kDcbaaPa, f.phys) == false); // DCBAAP recorded
++    physW64(&f.env, Fixture::kDcbaaPa + 8u, Fixture::kSlot1CtxPa); // Slot 1 Output Ctx
++
++    // Set up Slot 1 EP0 (dci=1, epType=4 Control)
++    const uint64_t ep0Ctx = Fixture::kSlot1CtxPa + 1u * 64u;
++    physW32(&f.env, ep0Ctx + 4u, (4u << 3) | (64u << 16));
++    physW32(&f.env, ep0Ctx + 8u, static_cast<uint32_t>(Fixture::kEp0RingPa | 1u));
++    physW32(&f.env, ep0Ctx + 12u, static_cast<uint32_t>(Fixture::kEp0RingPa >> 32));
++
++    // Build EP0 ring: 3 TRBs (Setup/Data/Status with InterrupterTarget=1 -> 0x400000),
++    // then Link TRB (Toggle Cycle=1) wrapping back to start!
++    Trb *ep0 = reinterpret_cast<Trb *>(f.env.ptr(Fixture::kEp0RingPa));
++    ep0[0] = { 0x100, 0x00400008u, (2u << 10) | 1u };
++    ep0[1] = { 0x200, 0x00400012u, (3u << 10) | 1u };
++    ep0[2] = { 0x300, 0x00400000u, (4u << 10) | (1u << 5) | 1u };
++    // Enqueue stops at ep0[3] (cycle=0)
++    assert(f.virt.handleRegWrite32(0x20u, 1u, f.mmio, f.phys));
++    assert(f.virt.handleRegWrite32(0x484u, 1u, f.mmio, f.phys)); // Doorbell Slot 1 DCI 1
++    assert((ep0[0].status >> 22) == 0u && (ep0[0].status & 0xFFFFu) == 8u);
++    assert((ep0[1].status >> 22) == 0u && (ep0[1].status & 0xFFFFu) == 0x12u);
++    assert((ep0[2].status >> 22) == 0u);
++    assert(f.virt.getStats().trbsPatched == 3u);
++
++    // Link TRB with Toggle Cycle=1, then wrapped TRB with cycle=0!
++    ep0[3] = { Fixture::kEp0RingPa, 0u, (6u << 10) | (1u << 1) | 1u };
++    ep0[0] = { 0x400, 0x00400008u, (2u << 10) | 0u }; // new cycle = 0
++    assert(f.virt.handleRegWrite32(0x484u, 1u, f.mmio, f.phys));
++    assert((ep0[0].status >> 22) == 0u);
++    assert(f.virt.getStats().trbsPatched == 4u);
++
++    // Set up Slot 1 Isoch IN endpoint (dci=3, epType=5 Isoch IN) with InterrupterTarget=2 (0x800000)
++    const uint64_t isoCtx = Fixture::kSlot1CtxPa + 3u * 64u;
++    physW32(&f.env, isoCtx + 4u, (5u << 3) | (1024u << 16));
++    physW32(&f.env, isoCtx + 8u, static_cast<uint32_t>(Fixture::kIsoRingPa | 1u));
++    physW32(&f.env, isoCtx + 12u, static_cast<uint32_t>(Fixture::kIsoRingPa >> 32));
++
++    // Emit Configure Endpoint command completion adding ONLY dci=3 (addFlags = 1<<3 = 8, NOT bit 1!)
++    Trb *cmd = reinterpret_cast<Trb *>(f.env.ptr(Fixture::kCmdRingPa));
++    cmd[0] = { Fixture::kInCtxPa, 0u, (1u << 24) | (12u << 10) | 1u };
++    physW32(&f.env, Fixture::kInCtxPa + 0u, 0u);          // dropFlags = 0
++    physW32(&f.env, Fixture::kInCtxPa + 4u, (1u << 3));   // addFlags = DCI 3 only
++    // Poison ep0[0] with stale cycle=1 & target=1 to verify EP0 cursor was NOT reset!
++    // (Cursor is currently at ep0[1] waiting for cycle=0.)
++    ep0[0].status = 0x00400008u;
++    ep0[0].control = (2u << 10) | 1u;
++    const uint64_t resyncBefore = f.virt.getStats().resyncs;
++
++    f.emitHwEvent(Fixture::kCmdRingPa, (1u << 24), (1u << 24) | (33u << 10));
++    uint32_t mask = f.virt.pollHwAndDemux(f.mmio, f.phys);
++    assert(mask == (1u << 0)); // Command Completion -> SwIr[0]
++
++    // Ring EP0 again: must NOT resync EP0 or touch stale ep0[0]
++    assert(f.virt.handleRegWrite32(0x484u, 1u, f.mmio, f.phys));
++    assert(f.virt.getStats().resyncs == resyncBefore);
++    assert((ep0[0].status >> 22) == 1u); // untouched because cursor stayed at ep0[1]!
++
++    // Put Isoch TRB with target=2 (0x800000) and ring DCI 3
++    Trb *iso = reinterpret_cast<Trb *>(f.env.ptr(Fixture::kIsoRingPa));
++    iso[0] = { 0x500, 0x00800400u, (5u << 10) | 1u };
++    assert(f.virt.handleRegWrite32(0x484u, 3u, f.mmio, f.phys));
++    assert((iso[0].status >> 22) == 0u && (iso[0].status & 0xFFFFu) == 0x400u);
++    assert(f.virt.getStats().resyncs == resyncBefore + 1u);
++
++    // Bounded loop check: cyclic Link TRBs all matching current cycle
++    iso[1] = { Fixture::kIsoRingPa + 32u, 0u, (6u << 10) | 1u }; // Toggle Cycle=0
++    iso[2] = { Fixture::kIsoRingPa + 16u, 0u, (6u << 10) | 1u }; // self-loop!
++    assert(f.virt.handleRegWrite32(0x484u, 3u, f.mmio, f.phys)); // must terminate cleanly!
++
++    // Stop Endpoint + Set TR Dequeue Pointer resync on DCI 3
++    cmd[1] = { 0u, 0u, (1u << 24) | (3u << 16) | (15u << 10) | 1u };
++    f.emitHwEvent(Fixture::kCmdRingPa + 16u, (1u << 24), (1u << 24) | (33u << 10));
++    cmd[2] = { (Fixture::kIsoRingPa + 0x200u) | 0u, 0u, (1u << 24) | (3u << 16) | (16u << 10) | 1u };
++    f.emitHwEvent(Fixture::kCmdRingPa + 32u, (1u << 24), (1u << 24) | (33u << 10));
++    f.virt.pollHwAndDemux(f.mmio, f.phys);
++    Trb *isoNew = reinterpret_cast<Trb *>(f.env.ptr(Fixture::kIsoRingPa + 0x200u));
++    isoNew[0] = { 0x600, 0x00800100u, (5u << 10) | 0u }; // cycle=0 from Set TR Dequeue!
++    assert(f.virt.handleRegWrite32(0x484u, 3u, f.mmio, f.phys));
++    assert((isoNew[0].status >> 22) == 0u);
++
++    // Transfer Event demux: EP0 (dci=1) -> SwIr[1], Isoch (dci=3) -> SwIr[2], PSC (34) -> SwIr[0]
++    f.emitHwEvent(0xAAA1ULL, (1u << 24), (1u << 24) | (1u << 16) | (32u << 10));
++    f.emitHwEvent(0xAAA3ULL, (1u << 24), (1u << 24) | (3u << 16) | (32u << 10));
++    f.emitHwEvent(0xAAA0ULL, (1u << 24), (34u << 10));
++    mask = f.virt.pollHwAndDemux(f.mmio, f.phys);
++    assert(mask == 0x7u);
++    assert(f.readSwEvent(1, 0).param == 0xAAA1ULL);
++    assert(f.readSwEvent(2, 0).param == 0xAAA3ULL);
++    assert(f.readSwEvent(0, 3).param == 0xAAA0ULL);
++
++    // Disable Slot resets tracking
++    cmd[3] = { 0u, 0u, (1u << 24) | (10u << 10) | 1u };
++    f.emitHwEvent(Fixture::kCmdRingPa + 48u, (1u << 24), (1u << 24) | (33u << 10));
++    f.virt.pollHwAndDemux(f.mmio, f.phys);
++    // Re-add EP0 fresh at ep0[0] (cycle=1, target=1) -> should resync and patch!
++    assert(f.virt.handleRegWrite32(0x484u, 1u, f.mmio, f.phys));
++    assert((ep0[0].status >> 22) == 0u);
++}
++
++void testRingWrapAround()
++{
++    Fixture f;
++    for (uint32_t ir = 0; ir < 3; ir++)
++        f.programSwIr(ir);
++    assert(f.virt.handleRegWrite32(0x20u, 1u, f.mmio, f.phys));
++
++    // Push 1200 Transfer Events (>1024 SwIr wrap AND >256*4 hwRing wraps) in batches of 100
++    uint32_t total = 0;
++    for (uint32_t batch = 0; batch < 12; batch++) {
++        for (uint32_t i = 0; i < 100; i++) {
++            f.emitHwEvent(0x10000ULL + total, (1u << 24), (1u << 24) | (1u << 16) | (32u << 10));
++            total++;
++        }
++        uint32_t mask = f.virt.pollHwAndDemux(f.mmio, f.phys);
++        assert(mask == (1u << 1));
++    }
++
++    Stats st = f.virt.getStats();
++    assert(st.hwEvts == 1200u);
++    assert(st.swEvts[1] == 1200u);
++    assert(st.swEnq[1] == 1200u % 1024u); // 176
++    assert(st.hwIdx == 1200u % kHwRingTrbs);
++    // Event at slot 0 was overwritten on wrap with cycle toggled from 1 -> 0!
++    Trb wrapped0 = f.readSwEvent(1, 0);
++    assert(wrapped0.param == 0x10000ULL + 1024u);
++    assert((wrapped0.control & 1u) == 0u);
++    // Event at slot 175 is the 1200th event (index 1199) with cycle == 0
++    Trb last = f.readSwEvent(1, 175);
++    assert(last.param == 0x10000ULL + 1199u);
++    assert((last.control & 1u) == 0u);
++    // Event at slot 176 is still from first lap (index 176) with cycle == 1
++    Trb older = f.readSwEvent(1, 176);
++    assert(older.param == 0x10000ULL + 176u);
++    assert((older.control & 1u) == 1u);
++}
++
++} // namespace
++
++int main()
++{
++    testCapabilityAndNoDoorbellLeak();
++    testImanAndErdpSemanticsAndRace();
++    testUsbCmdAndPortScVsDoorbell();
++    testTransferRingSanitizerAndCommands();
++    testRingWrapAround();
++    printf("test_usb_virtual_ir: ALL_PASSED\n");
++    return 0;
++}
