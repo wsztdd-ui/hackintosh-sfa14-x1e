@@ -1,0 +1,334 @@
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index 3b302e0..f1bc89a 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -824,6 +824,52 @@ static inline void dp0ParkForPhyReset(const MmioOps &disp, const MmioOps *dp,
+     }
+ }
+ 
++/* 0023c Fix B' (DP0 live-clock controller reset window, REPORT-dp0-warmreboot-v2-postmortem.md):
++ * the warm-reboot MAINLINK_READY=0x8001 video residue lives in the DP0 controller's
++ * link-domain FSM and survives every register-only teardown -- the v2 park included,
++ * because its writes need live clock edges and the DP PLL is already dead by the time
++ * ctrl=3 runs.  The only thing that clears the FSM is a DP_SW_RESET executed while the
++ * link clock is actually running, which Linux does on every bring-up (msm_dp_ctrl_reset
++ * after the link clocks are enabled) and our only pulse never did (it runs in ctrl=3's
++ * gated-domain window).  Call ONLY from the point where the link RCG has committed and
++ * the link branch reports running.  A clean controller pays zero writes -- the dirty
++ * predicate is false -- so cold/Ubuntu boots keep a 100% unchanged write sequence.
++ * The QMP PHY is NOT touched: qmpPhy0InitDpAux is forbidden here (it rewrites
++ * DP_PHY_PD_CTL=0x67 and kills the freshly powered-on 0x7d TX lanes, seq-421 audit);
++ * only dpAuxInit -- the msm_dp_aux_init shape our ctrl=3 already exercises -- is
++ * re-run after the controller reset, matching Linux's reset-then-aux-init order. */
++struct Dp0LiveClkReset {
++    uint32_t preRdy = 0u, preMl = 0u, preStc = 0u;    /* link-domain entry state */
++    uint32_t postRdy = 0u, postMl = 0u, postStc = 0u; /* readback after the window (valid when dirty) */
++    bool dirty = false;                               /* warm-reboot residue detected -> window runs */
++};
++
++static inline Dp0LiveClkReset dp0LiveClkReset(const MmioOps &dp)
++{
++    Dp0LiveClkReset r{};
++    r.preRdy = dp.rd32(dp.ctx, kDpMainlinkReady);
++    r.preMl  = dp.rd32(dp.ctx, kDpMainlinkCtrl);
++    r.preStc = dp.rd32(dp.ctx, kDpStateCtrl);
++    /* residue = the previous session's video state (MAINLINK_READY bit0 FOR_VIDEO
++     * ready + bit15) or a still-enabled mainlink or a non-idle STATE_CTRL; a bare
++     * TPS-ready latch (0x8) from an earlier in-boot pattern phase is NOT residue. */
++    r.dirty = ((r.preRdy & 0x8001u) != 0u) || ((r.preMl & 0x03800001u) != 0u) || (r.preStc != 0u);
++    if (!r.dirty) return r;
++    dp.wr32(dp.ctx, kDpStateCtrl, 0u);
++    dp.wr32(dp.ctx, kDpMainlinkCtrl, r.preMl & ~0x03800001u);
++    /* DP_SW_RESET 1ms pulse, bit-preserving, msm_dp_ctrl_reset shape (also clears
++     * pending HPD interrupts, like Linux) */
++    const uint32_t rst = dp.rd32(dp.ctx, kDpSwReset) & ~1u;
++    dp.wr32(dp.ctx, kDpSwReset, rst | 1u);
++    dp.delayUs(dp.ctx, 1000u);
++    dp.wr32(dp.ctx, kDpSwReset, rst);
++    dpAuxInit(dp);   /* the controller reset also resets the AUX block; PHY stays untouched */
++    r.postRdy = dp.rd32(dp.ctx, kDpMainlinkReady);
++    r.postMl  = dp.rd32(dp.ctx, kDpMainlinkCtrl);
++    r.postStc = dp.rd32(dp.ctx, kDpStateCtrl);
++    return r;
++}
++
+ static constexpr uint32_t kPhyErrNone = 0, kPhyErrCReady = 1, kPhyErrCmn = 2, kPhyErrStatus0 = 3,
+                           kPhyErrStatus1 = 4, kPhyErrFinal = 5, kPhyErrRate = 6;
+ 
+@@ -1024,6 +1070,8 @@ struct LinkTrainResult {
+     uint8_t  lttprCrLoops = 0, lttprEqLoops = 0;
+     uint8_t  lttprV = 0, lttprP = 0;
+     uint8_t  lttprStatus[6] = {};
++    uint8_t  lttprFailSt[6] = {}; /* 0023c: DP0 only, LTTPR PHY1 0xF0030..0xF0035 read once after a failed train */
++    int      lttprFailRc = 0;     /* 0023c: AUX rc of that read (0 = read ok) */
+ };
+ 
+ static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
+@@ -1442,6 +1490,18 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
+         if (!dpcdREx(dp, 0x202u, result.preCleanSt, 6u, &preRc, &preIntr, &result.auxFallback))
+             result.preCleanRc = preRc;
+     }
++    /* 0023c diagnostic: on a DP0 failure with a discovered repeater, read the LTTPR
++     * PHY1 link status once more so the kernel log shows whether the PS8830's RX side
++     * saw the pattern (source->retimer segment health) even though training died at
++     * the source's own TPS1-ready poll. Bounded, best-effort: an AUX failure only
++     * sets lttprFailRc, never the training failure rc/auxRc. */
++    if (isDp0 && result.rc != 0 && result.lttprCount >= 1u) {
++        int lttprFailRc = 0;
++        uint32_t lttprFailIntr = 0u;
++        if (!dpcdREx(dp, kDpLttprPhyStatus, result.lttprFailSt, 6u, &lttprFailRc, &lttprFailIntr,
++                     &result.auxFallback))
++            result.lttprFailRc = lttprFailRc != 0 ? lttprFailRc : -1;
++    }
+     uint8_t disable = 0u;
+     int endRc = 0;
+     uint32_t endIntr = 0u;
+@@ -2982,17 +3042,37 @@ static inline int releasePortLocked(Dp0State *st, DpConnectors &connectors, cons
+                 KernMmioCtx dcc{dispD};
+                 MmioOps dco{&dcc, kernRd32, kernWr32, kernDelayUs};
+                 const Dp0ParkProbe pr = dp0ParkProbeClocks(dco, st->hardware());
++                Dp0ParkLog parkLog{};
++                uint32_t entryMl = 0u, entryStc = 0u, entryRdy = 0u;
++                bool entryRead = false;
+                 if (pr.teardownNeeded) {
+                     volatile uint8_t *dp0D = nullptr;
+                     mDp0D = mapPhys(st->hardware().dpBase, kDpPhysSize, &dp0D);
++                    if (mDp0D && pr.dpSafe) {
++                        /* entry residue readback -- dpSafe clock contract only (0023c) */
++                        entryMl = mmioRd32(dp0D, kDpMainlinkCtrl);
++                        entryStc = mmioRd32(dp0D, kDpStateCtrl);
++                        entryRdy = mmioRd32(dp0D, kDpMainlinkReady);
++                        entryRead = true;
++                    }
+                     if (mDp0D) {
+                         KernMmioCtx dpc{dp0D};
+                         MmioOps dpo{&dpc, kernRd32, kernWr32, kernDelayUs};
+-                        dp0ParkForPhyReset(dco, &dpo, st->hardware(), pr, nullptr);
++                        dp0ParkForPhyReset(dco, &dpo, st->hardware(), pr, &parkLog);
+                     } else {
+-                        dp0ParkForPhyReset(dco, nullptr, st->hardware(), pr, nullptr);
++                        dp0ParkForPhyReset(dco, nullptr, st->hardware(), pr, &parkLog);
+                     }
+                 }
++                /* 0023c: same fingerprint as ctrl=3 but tagged parkD, so a
++                 * ctrl=19 release (incl. the script failure trap) shows whether it
++                 * left the Linux-clean state the next warm reboot will inherit. */
++                IOLog("X1EDp0: parkD cPix=0x%x cIntf=0x%x cLink=0x%x cAux=0x%x need=%d safe=%d acted=%d rcgCommitted=%d\n",
++                      pr.cPix, pr.cIntf, pr.cLink, pr.cAux,
++                      pr.teardownNeeded ? 1 : 0, pr.dpSafe ? 1 : 0,
++                      parkLog.dpTouched ? 1 : 0, parkLog.rcgCommitted ? 1 : 0);
++                if (entryRead)
++                    IOLog("X1EDp0: parkD entry(ml=0x%x stc=0x%x rdy=0x%x) post(ml=0x%x stc=0x%x)\n",
++                          entryMl, entryStc, entryRdy, parkLog.mainlinkCtrl, parkLog.stateCtrl);
+             }
+         }
+         if (mDp0D) mDp0D->release();
+@@ -3094,14 +3174,35 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+         KernMmioCtx dcc{dispcc};
+         MmioOps dco{&dcc, kernRd32, kernWr32, kernDelayUs};
+         const Dp0ParkProbe pr = dp0ParkProbeClocks(dco, hw);
++        Dp0ParkLog parkLog{};
++        uint32_t entryMl = 0u, entryStc = 0u, entryRdy = 0u;
++        bool entryRead = false;
+         if (pr.teardownNeeded) {
+             volatile uint8_t *dp0Pre = nullptr;
+             IOMemoryMap *mDp0Pre = mapPhys(hw.dpBase, kDpPhysSize, &dp0Pre);
++            if (mDp0Pre && pr.dpSafe) {
++                /* entry residue readback -- allowed only under the v2 dpSafe clock
++                 * contract (link+intf+aux all running -> the 0x400 block is clocked) */
++                entryMl = mmioRd32(dp0Pre, kDpMainlinkCtrl);
++                entryStc = mmioRd32(dp0Pre, kDpStateCtrl);
++                entryRdy = mmioRd32(dp0Pre, kDpMainlinkReady);
++                entryRead = true;
++            }
+             KernMmioCtx dpc{mDp0Pre ? dp0Pre : nullptr};
+             MmioOps dpo{&dpc, kernRd32, kernWr32, kernDelayUs};
+-            dp0ParkForPhyReset(dco, mDp0Pre ? &dpo : nullptr, hw, pr, nullptr);
++            dp0ParkForPhyReset(dco, mDp0Pre ? &dpo : nullptr, hw, pr, &parkLog);
+             if (mDp0Pre) mDp0Pre->release();
+         }
++        /* 0023c: unconditional park fingerprint. Proves the v2 code is present in
++         * this build and shows the DISP_CC dptx0 branch state at ctrl=3 (the D2
++         * question) on every run -- warm, clean or partial. */
++        IOLog("X1EDp0: park cPix=0x%x cIntf=0x%x cLink=0x%x cAux=0x%x need=%d safe=%d acted=%d rcgCommitted=%d\n",
++              pr.cPix, pr.cIntf, pr.cLink, pr.cAux,
++              pr.teardownNeeded ? 1 : 0, pr.dpSafe ? 1 : 0,
++              parkLog.dpTouched ? 1 : 0, parkLog.rcgCommitted ? 1 : 0);
++        if (entryRead)
++            IOLog("X1EDp0: park entry(ml=0x%x stc=0x%x rdy=0x%x) post(ml=0x%x stc=0x%x)\n",
++                  entryMl, entryStc, entryRdy, parkLog.mainlinkCtrl, parkLog.stateCtrl);
+     }
+     uint32_t pRst0 = mmioRd32(gcc, hw.phyReset);
+     uint32_t pRst1 = mmioRd32(gcc, hw.phyReset + 0x10u);
+@@ -3439,6 +3540,20 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+     const uint32_t cIntf = mmioRd32(dispcc, hw.intfCbcr);
+     const uint32_t cPix = pixRcgOk ? branchOn(dispcc, hw.pixelCbcr) : mmioRd32(dispcc, hw.pixelCbcr);
+ 
++    /* 0023c Fix B' (DP0 only): live-clock controller reset window. Here the link RCG
++     * has committed to the freshly locked DP PLL and the link branch reports running
++     * -- the one unambiguously live-clock condition of the whole path, identical to
++     * where Linux runs msm_dp_ctrl_reset on every bring-up. The entry state is read
++     * and logged unconditionally; only a dirty controller (warm-reboot 0x8001 video
++     * residue) pays the reset window, so clean boots see zero new writes. DP2/HDMI
++     * (portIndex != 0) never enters this block. */
++    Dp0LiveClkReset lc{};
++    if (st->portIndex == 0u && linkRcgOk && (cLink & kClkOffBit) == 0u) {
++        lc = dp0LiveClkReset(dio);
++        IOLog("X1EDp0: liveclk pre(rdy=0x%x ml=0x%x stc=0x%x) dirty=%d post(rdy=0x%x ml=0x%x stc=0x%x)\n",
++              lc.preRdy, lc.preMl, lc.preStc, lc.dirty ? 1 : 0, lc.postRdy, lc.postMl, lc.postStc);
++    }
++
+     LinkTrainResult lt{};
+     if (linkRcgOk && (cLink & kClkOffBit) == 0u) lt = dpLinkTrain(dio, pio, r, lanes, caps, st->portIndex == 0u);
+     else lt.rc = -19;
+@@ -3472,6 +3587,11 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+               d0ComBefore, d0ComPd, d0ComReset, d0ComAfter, d0PhyPdAfter,
+               d0PhyPdBefore, d0PhyPdAfter, d0GccAux, d0GccCom, d0GccPipe,
+               d0GccUsbGdsc, d0GccPhyGdsc, d0DispAux, linkCfg, linkDiv);
++        if (lt.rc != 0 && lt.lttprCount >= 1u)
++            IOLog("X1EDp0: ltFail lttprSt=%02x.%02x.%02x.%02x.%02x.%02x lttprRc=%d auxRc=%d\n",
++                  lt.lttprFailSt[0], lt.lttprFailSt[1], lt.lttprFailSt[2],
++                  lt.lttprFailSt[3], lt.lttprFailSt[4], lt.lttprFailSt[5],
++                  lt.lttprFailRc, lt.auxRc);
+     }
+     return st->linkTrained ? 0 : EIO;
+ }
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 64e1d47..e4aa4a7 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -730,6 +730,12 @@ void parkDpWr(void *c, uint32_t off, uint32_t v)
+     m->dpWrOff[m->dpWrCnt] = off;
+     m->dpWrVal[m->dpWrCnt] = v;
+     ++m->dpWrCnt;
++    /* 0023c Fix B' mock: releasing DP_SW_RESET resets the controller's link-domain
++     * FSM -- the warm-reboot video-ready residue bits and any pattern state clear. */
++    if (off == x1e_typec_dp::kDpSwReset && (v & 1u) == 0u) {
++        m->dpRegs[x1e_typec_dp::kDpMainlinkReady >> 2] &= ~0x8001u;
++        m->dpRegs[x1e_typec_dp::kDpStateCtrl >> 2] = 0u;
++    }
+ }
+ 
+ uint32_t parkCcRd(void *c, uint32_t off)
+@@ -936,6 +942,113 @@ void testDp0ParkForPhyReset()
+     }
+ }
+ 
++/* 0023c Fix B' (live-clock controller reset window): the warm-reboot 0x8001 video
++ * residue must cost exactly the Linux-shaped window -- STATE_CTRL clear, mainlink
++ * disable, DP_SW_RESET 1ms pulse (bit-preserving), dpAuxInit, readbacks -- and a
++ * clean controller must pay zero writes.  The QMP PHY is structurally unreachable:
++ * the helper takes only the DP MmioOps, so every write below is a DP0 controller
++ * or AUX register (no PHY/DISP_CC offset exists in the allowed set); the kernel
++ * call site additionally gates on portIndex==0, keeping DP2/HDMI out entirely. */
++void testDp0LiveClkReset()
++{
++    using namespace x1e_typec_dp;
++    const uint32_t kAllowed[] = { kDpStateCtrl, kDpMainlinkCtrl, kDpSwReset, kDpAuxCtrl,
++                                  kDpAuxTimeoutCount, kDpAuxLimits, kDpPhyAuxIntrClear };
++    auto onlyDpOrAux = [&](const MockParkState &s) {
++        for (uint32_t i = 0; i < s.dpWrCnt; ++i) {
++            bool ok = false;
++            for (uint32_t j = 0; j < sizeof(kAllowed) / sizeof(kAllowed[0]); ++j)
++                if (s.dpWrOff[i] == kAllowed[j]) { ok = true; break; }
++            assert(ok); /* never a PHY / DISP_CC / lane register: phy0 is untouched */
++        }
++    };
++
++    /* Case 1: clean controller (cold boot / Ubuntu-clean state) -- exactly the three
++     * entry reads, ZERO writes: the clean path keeps a 100% unchanged sequence. */
++    {
++        MockParkState s{};
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        const Dp0LiveClkReset r = dp0LiveClkReset(dp);
++        assert(!r.dirty);
++        assert(s.dpRdCnt == 3u && s.dpWrCnt == 0u);
++        assert(r.preRdy == 0u && r.preMl == 0u && r.preStc == 0u);
++        assert(r.postRdy == 0u && r.postMl == 0u && r.postStc == 0u);
++    }
++    /* Case 2: the measured warm-reboot residue (MAINLINK_READY 0x8001, mainlink
++     * ENABLE+flush, STATE_CTRL video) -- the full window in strict order: STATE_CTRL,
++     * mainlink disable, SW_RESET assert, ..., SW_RESET release, dpAuxInit only,
++     * post readbacks.  The mock's SW_RESET release clears the FSM residue, so the
++     * post readbacks come back clean -- the on-machine success criterion
++     * (pre 0x8001 -> post 0x0). */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkReady >> 2] = 0x8001u;
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800001u;
++        s.dpRegs[kDpStateCtrl >> 2] = 0x80u;
++        s.dpRegs[kDpSwReset >> 2] = 0xF0u; /* unrelated SW_RESET bits must survive */
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        const Dp0LiveClkReset r = dp0LiveClkReset(dp);
++        assert(r.dirty);
++        assert(r.preRdy == 0x8001u && r.preMl == 0x03800001u && r.preStc == 0x80u);
++        assert(s.dpWrCnt == 12u); /* 4 window writes + 8 dpAuxInit writes */
++        assert(s.dpWrOff[0] == kDpStateCtrl && s.dpWrVal[0] == 0u);
++        assert(s.dpWrOff[1] == kDpMainlinkCtrl && s.dpWrVal[1] == 0u);
++        assert(s.dpWrOff[2] == kDpSwReset && s.dpWrVal[2] == 0xF1u);
++        assert(s.dpWrOff[3] == kDpSwReset && s.dpWrVal[3] == 0xF0u);
++        onlyDpOrAux(s);
++        /* dpAuxInit really ran: timeout/limits maxed out, AUX block re-enabled */
++        assert(s.dpRegs[kDpAuxTimeoutCount >> 2] == 0xFFFFu);
++        assert(s.dpRegs[kDpAuxLimits >> 2] == 0xFFFFu);
++        assert((s.dpRegs[kDpAuxCtrl >> 2] & 1u) != 0u);
++        /* the mock FSM reset: residue gone, unrelated SW_RESET bits kept */
++        assert(r.postRdy == 0u && r.postStc == 0u && r.postMl == 0u);
++        assert(s.dpRegs[kDpSwReset >> 2] == 0xF0u);
++    }
++    /* Case 3: residue through the mainlink alone (flush bits without ENABLE) --
++     * window runs, mask cleared, everything else kept. */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800000u;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        const Dp0LiveClkReset r = dp0LiveClkReset(dp);
++        assert(r.dirty);
++        assert(r.postMl == 0u);
++        onlyDpOrAux(s);
++    }
++    /* Case 4: residue through STATE_CTRL alone (a stale pattern request). */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpStateCtrl >> 2] = 0x4u;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        const Dp0LiveClkReset r = dp0LiveClkReset(dp);
++        assert(r.dirty && r.postStc == 0u);
++        onlyDpOrAux(s);
++    }
++    /* Case 5: a bare TPS-ready latch (0x8) from an earlier in-boot pattern phase is
++     * NOT residue -- an in-session ctrl=5 retry pays zero writes. */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkReady >> 2] = 0x8u;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        const Dp0LiveClkReset r = dp0LiveClkReset(dp);
++        assert(!r.dirty);
++        assert(s.dpWrCnt == 0u);
++    }
++    /* Case 6: mainlink bit-preservation -- only the 0x03800001 mask (ENABLE +
++     * flush bits 23-25) is cleared; unrelated ECF bit26 survives. */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkReady >> 2] = 0x8001u;
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x04000001u; /* ENABLE + unrelated ECF bit26 */
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        const Dp0LiveClkReset r = dp0LiveClkReset(dp);
++        assert(r.dirty);
++        assert(s.dpWrOff[1] == kDpMainlinkCtrl && s.dpWrVal[1] == 0x04000000u);
++        assert(r.postMl == 0x04000000u);
++        onlyDpOrAux(s);
++    }
++}
++
+ void testVideoStreamMath()
+ {
+     using namespace x1e_typec_dp;
+@@ -1840,6 +1953,7 @@ int main()
+     testClockAndGdscOffsets();
+     testQmpComInitDp();
+     testDp0ParkForPhyReset();
++    testDp0LiveClkReset();
+     printf("test_typec_dp: ALL_PASSED\n");
+     return 0;
+ }

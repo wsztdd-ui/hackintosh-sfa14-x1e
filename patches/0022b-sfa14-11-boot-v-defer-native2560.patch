@@ -1,0 +1,121 @@
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -701,6 +701,8 @@
+     void drawSwCursorLocked();
+     void blitSwCursorLocked();
+     void initDpuVsync();
++    void applySfaNative();
++    bool fSfaNativePending = false;
+     void initDpuVsyncIrq();
+     void probeDisplaySmmuReadOnly();
+     void dumpDpuEdpTimingReadOnly();
+@@ -5486,6 +5488,7 @@
+         fVideo.v_height = 1600u;
+         fVideo.v_rowBytes = 2560u * 4u;
+         fSfa14Native2560 = true;
++        fDpuBootStride = fVideo.v_rowBytes;
+         __atomic_store_n(&gX1ESfa14Detected, true, __ATOMIC_RELEASE);
+         IOLog("XnuDisplay: SFA14 native 2560x1600 framebuffer enabled (base %#lx row %lu)\n",
+               fVideo.v_baseAddr, fVideo.v_rowBytes);
+@@ -7746,6 +7749,11 @@
+         bool presented = scanOut(surface);
+         if (!presented) {
+             bool retry = false;
++            // Only this worker consumes the flag. Skip stale work and GPU timeouts above.
++            if (__atomic_load_n(&fSfaNativePending, __ATOMIC_ACQUIRE)) {
++                applySfaNative();
++                __atomic_store_n(&fSfaNativePending, false, __ATOMIC_RELEASE);
++            }
+             flipped = dpuDirectFlip(surface, refresh, &preUbwc, retry);
+             if (!flipped && retry && !refresh && (!seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq))
+                 flipped = dpuDirectFlip(surface, refresh, &preUbwc, retry);
+@@ -8311,6 +8319,37 @@
+                   c, cb, intfAct, fetchAct, top, rd(cb + 0x18u), rd(cb + 0x110u));
+         }
+     }
++    if (!fDpuVsyncActive) {
++        // No mapping survives this path. Preserve the old immediate setup here.
++        if (!fPanel && fSfa14Native2560) applySfaNative();
++        IOLog("XnuDisplay: DPU ver=%#x no live INTF line counter found, beam sync off\n", mdpVer);
++        OSSafeReleaseNULL(fDpuMap);
++        fDpuMdp = nullptr;
++        return;
++    }
++    // x1e-dpu-pll=0: keep the free-running timer VBL grid. Otherwise lock the grid's phase to the panel when its rate matches.
++    uint32_t pll = 1;
++    PE_parse_boot_argn("x1e-dpu-pll", &pll, sizeof(pll));
++    fDpuPll = pll && fDpuMilliHz + 1500 >= fRefreshHz * 1000u && fDpuMilliHz <= fRefreshHz * 1000u + 1500;
++    IOLog("XnuDisplay: DPU beam sync on (INTF off %#x, vtotal %u, v start %u), VBL phase lock %s\n", fDpuIntfOff, fDpuVTotal,
++          fDpuVStart, fDpuPll ? "on" : "off");
++    dumpDpuEdpTimingReadOnly();
++    probeDisplaySmmuReadOnly();
++    initDpuSmmuStage1();
++    initDpuVsyncIrq();
++    if (fDpu90HzMode >= 2u) {
++        const uint32_t highHz = panelHighHz();
++        IOLog("[x1e-g5-5] boot-time default %u Hz switch (x1e-dpu-90hz=%u)\n", highHz, fDpu90HzMode);
++        runDpu90HzSwitchAsync(highHz);
++    }
++    if (!fPanel && fSfa14Native2560)
++        __atomic_store_n(&fSfaNativePending, true, __ATOMIC_RELEASE);
++}
++
++void XnuDisplay::applySfaNative()
++{
++    if (!fDpuMdp) return;
++    auto rd = [&](uint32_t off) -> uint32_t { return fDpuMdp[off / 4u]; };
+     // Acer SFA14-11 native 2560x1600 1:1 unscaled scanout:
+     // Reprogram VIG_0/VIG_1 from GOP 1360x779 QSEED3 letterbox to native 2560x1600 (stride 0x2800),
+     // bypass QSEED3 (scaler[1] = 1 << 14), and flush CTL_0 so macOS renders pixel-exact 1:1.
+@@ -8324,6 +8363,7 @@
+         IOLog("XnuDisplay: SFA14 native2560 before: lm0=%#x lm1=%#x v0_sz=%#x v0_out=%#x v0_oxy=%#x v1_oxy=%#x\n",
+               lm0Out, lm1Out, v0Sz, v0Out, v0Oxy, v1Oxy);
+         if (lm0Out == ((1600u << 16) | 1280u) && lm1Out == ((1600u << 16) | 1280u)) {
++            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+             const uint32_t halfSize = (1600u << 16) | 1280u;
+             const uint32_t fullImg = (1600u << 16) | 2560u;
+             for (uint32_t part = 0; part < 2u; ++part) {
+@@ -8344,31 +8384,11 @@
+             __asm__ volatile("dsb sy" ::: "memory");
+             fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x3u | (1u << 6) | (1u << 7) | (1u << 17);
+             __asm__ volatile("dsb sy" ::: "memory");
++            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+             IOLog("XnuDisplay: SFA14 native2560 applied: v0_sz=%#x v0_img=%#x v0_out=%#x v0_stride=%#x v0_qseed=%#x v1_xy=%#x v1_oxy=%#x\n",
+                   rd(0x4000u + 0x00u), rd(0x4000u + 0x04u), rd(0x4000u + 0x0Cu),
+                   rd(0x4000u + 0x24u), rd(0x4000u + 0xA04u), rd(0x6000u + 0x08u), rd(0x6000u + 0x10u));
+         }
+-    }
+-    if (!fDpuVsyncActive) {
+-        IOLog("XnuDisplay: DPU ver=%#x no live INTF line counter found, beam sync off\n", mdpVer);
+-        OSSafeReleaseNULL(fDpuMap);
+-        fDpuMdp = nullptr;
+-        return;
+-    }
+-    // x1e-dpu-pll=0: keep the free-running timer VBL grid. Otherwise lock the grid's phase to the panel when its rate matches.
+-    uint32_t pll = 1;
+-    PE_parse_boot_argn("x1e-dpu-pll", &pll, sizeof(pll));
+-    fDpuPll = pll && fDpuMilliHz + 1500 >= fRefreshHz * 1000u && fDpuMilliHz <= fRefreshHz * 1000u + 1500;
+-    IOLog("XnuDisplay: DPU beam sync on (INTF off %#x, vtotal %u, v start %u), VBL phase lock %s\n", fDpuIntfOff, fDpuVTotal,
+-          fDpuVStart, fDpuPll ? "on" : "off");
+-    dumpDpuEdpTimingReadOnly();
+-    probeDisplaySmmuReadOnly();
+-    initDpuSmmuStage1();
+-    initDpuVsyncIrq();
+-    if (fDpu90HzMode >= 2u) {
+-        const uint32_t highHz = panelHighHz();
+-        IOLog("[x1e-g5-5] boot-time default %u Hz switch (x1e-dpu-90hz=%u)\n", highHz, fDpu90HzMode);
+-        runDpu90HzSwitchAsync(highHz);
+     }
+ }
+ 
+@@ -8892,7 +8912,9 @@
+     const uint32_t bootAddr = fDpuMdp[(0x4000u + 0x14u) / 4u];
+     const uint32_t bootStride = fDpuMdp[(0x4000u + 0x24u) / 4u] & 0xFFFFu;
+     if (bootAddr) fDpuBootAddr = bootAddr;
+-    if (bootStride) fDpuBootStride = bootStride;
++    // VIG still describes the small console until the first main surface.
++    if (fSfa14Native2560) fDpuBootStride = fVideo.v_rowBytes;
++    else if (bootStride) fDpuBootStride = bootStride;
+     fDpuVigOrigFmt    = fDpuMdp[(0x4000u + 0x30u) / 4u];
+     fDpuVigOrigUnpack = fDpuMdp[(0x4000u + 0x34u) / 4u];
+     fDpuVigOrigOp     = fDpuMdp[(0x4000u + 0x38u) / 4u];

@@ -1,0 +1,344 @@
+diff --git a/tools/stage1-kc/native-display/X1EExternalDisplay.h b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+index 791cfb2..1df3f0b 100644
+--- a/tools/stage1-kc/native-display/X1EExternalDisplay.h
++++ b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+@@ -112,8 +112,16 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
+     }
+     const auto &mode = link->mode;
+     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
++    /* 0025b: the SKY 28U1 single-VIG_3 desktop (preferSingleVig) is accepted without DualFetch; the two-pipe
++     * VIG_2/VIG_3 split (CYS 2560x1600) still requires it. Both paths need CTL_1 and no BorderOnly/Dma1. */
++    const uint32_t linkOptions = link->activeOptions;
++    const bool dualFetch = (linkOptions & x1e_typec_dp::kMirOptDualFetch) != 0u;
++    const bool singleVig = !dualFetch && x1e_extmode::preferSingleVig(link->edidSum.mfg, link->edidSum.product,
++                                                                      mode.hdisplay, mode.vdisplay);
+     if (!total || !x1e_extmode::modeSupported(mode.hdisplay, mode.vdisplay) ||
+-        !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
++        !(linkOptions & x1e_typec_dp::kMirOptCtl1) ||
++        (linkOptions & (x1e_typec_dp::kMirOptBorderOnly | x1e_typec_dp::kMirOptDma1)) ||
++        (!dualFetch && !singleVig)) return kIOReturnBadArgument;
+     // Adopt the active mode's geometry before publishing attributes: createDisplayAttributes, the VBL beam
+     // lock, the cursor scaling and the slot/aspect checks all read these fields.
+     display->fVideo.v_width = mode.hdisplay;
+@@ -148,18 +156,19 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
+     display->setProperty("IODisplayEDID", link->edid, link->edidLen);
+     display->setProperty("X1EExternalOnline", true);
+     char summary[64];
+-    snprintf(summary, sizeof(summary), "%ux%u@%u link=%u.%ux%u", unsigned(mode.hdisplay), unsigned(mode.vdisplay),
++    snprintf(summary, sizeof(summary), "%ux%u@%u link=%u.%ux%u vig=%u", unsigned(mode.hdisplay), unsigned(mode.vdisplay),
+              display->fRefreshHz, unsigned(link->linkMbps / 1000u), unsigned((link->linkMbps % 1000u) / 100u),
+-             unsigned(link->linkLanes));
++             unsigned(link->linkLanes), singleVig ? 1u : 2u);
+     display->setProperty("X1EExternalMode", summary);
+     __atomic_store_n(&display->fExternalOnline, 1u, __ATOMIC_RELEASE);
+     __atomic_store_n(&display->fExternalIrqBit, link->hardware().underrun << 1u, __ATOMIC_RELEASE);
+     display->setExternalVsync(true);
+     display->scheduleNextVBL();
+     display->hotPlug_notify(1);
+-    IOLog("X1EExternal: hotplug port=%u mode=%ux%u rate=%u link=%u.%ux%u timings=%u\n", link->portIndex,
++    IOLog("X1EExternal: hotplug port=%u mode=%ux%u rate=%u link=%u.%ux%u vig=%u timings=%u\n", link->portIndex,
+           unsigned(mode.hdisplay), unsigned(mode.vdisplay), display->fRefreshHz, unsigned(link->linkMbps / 1000u),
+-          unsigned((link->linkMbps % 1000u) / 100u), unsigned(link->linkLanes), display->fTimingCount);
++          unsigned((link->linkMbps % 1000u) / 100u), unsigned(link->linkLanes), singleVig ? 1u : 2u,
++          display->fTimingCount);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -299,7 +308,10 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
+         return false;
+     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
+         x1e_extmode::GeometryPlan plan{};
+-        if (!x1e_extmode::geometryPlan(width, height, fPanelWidth, fPanelHeight, plan) ||
++        /* 0025b: without DualFetch (the SKY 28U1 desktop) the plan is a single full-width VIG_3 fetch
++         * staged on both split mixers; the two-pipe split keeps the half-width plan. */
++        const bool singleVig = !(options & kMirOptDualFetch);
++        if (!x1e_extmode::geometryPlan(width, height, fPanelWidth, fPanelHeight, plan, singleVig) ||
+             !x1e_extmode::programGeometry(fDpuMdp, options, plan)) return false;
+         fExternalWidth = width;
+         fExternalHeight = height;
+diff --git a/tools/stage1-kc/native-display/X1EExternalMode.h b/tools/stage1-kc/native-display/X1EExternalMode.h
+index 775cf2e..89df0fc 100644
+--- a/tools/stage1-kc/native-display/X1EExternalMode.h
++++ b/tools/stage1-kc/native-display/X1EExternalMode.h
+@@ -18,6 +18,16 @@ static inline bool sinkSupported(const char *mfg, uint16_t product)
+     return (cys && product == 0xbc5au) || (sky && product == 0x2800u);
+ }
+ 
++// 0025b: the SKY 28U1 (2560x1440) extended desktop runs on a single VIG_3 pipe -- machine-verified by Test A2
++// (0x2ed300 single VIG_3 + Split + Cursor, 1:1 2560x1440) and Test B1 (single VIG_3 + QSEED3), and the same
++// single-VIG_3 split-mixer arrangement as upstream PR #61. DualFetch's VIG_2 pair is the one configuration
++// x1e-ext=1 never brought up underrun-free. Every other sink, CYS 2560x1600 included, keeps the two-pipe split.
++static inline bool preferSingleVig(const char *mfg, uint16_t product, uint32_t hdisplay, uint32_t vdisplay)
++{
++    return mfg && mfg[0] == 'S' && mfg[1] == 'K' && mfg[2] == 'Y' && mfg[3] == '\0' &&
++           product == 0x2800u && hdisplay == 2560u && vdisplay == 1440u;
++}
++
+ // Active mode of the second head: 2560 wide, 16:9 (SKY 28U1) or 16:10 (CYS 28U1), split into two 1280 halves.
+ static inline bool modeSupported(uint32_t hdisplay, uint32_t vdisplay)
+ {
+@@ -35,7 +45,10 @@ static inline bool surfaceSizeValid(uint64_t width, uint64_t height, uint32_t mo
+ 
+ // VIG_2/VIG_3 split for the external head's own surface: the image is cut into two equal horizontal halves,
+ // each scaled to half the active mode width x the full mode height (1:1 at the native 2560x1440 / 2560x1600).
++// 0025b: pipeCount 1 = the single-VIG_3 SKY 28U1 plan -- one full-width fetch (staged on both split mixers,
++// Test A2's arrangement) instead of the VIG_2/VIG_3 half pair.
+ struct GeometryPlan {
++    uint32_t pipeCount = 2;
+     uint32_t imgW = 0, imgH = 0;
+     uint32_t srcW = 0, srcH = 0;
+     uint32_t dstW = 0, dstH = 0;
+@@ -43,12 +56,24 @@ struct GeometryPlan {
+     uint32_t outX[2] = {0, 0};
+ };
+ 
+-static inline bool geometryPlan(uint32_t surfaceW, uint32_t surfaceH, uint32_t modeW, uint32_t modeH, GeometryPlan &plan)
++static inline bool geometryPlan(uint32_t surfaceW, uint32_t surfaceH, uint32_t modeW, uint32_t modeH,
++                                GeometryPlan &plan, bool singleVig = false)
+ {
+     plan = GeometryPlan{};
+     if (!surfaceSizeValid(surfaceW, surfaceH, modeW, modeH)) return false;
+     plan.imgW = surfaceW;
+     plan.imgH = surfaceH;
++    if (singleVig) {
++        plan.pipeCount = 1u;
++        plan.srcW = surfaceW;
++        plan.srcH = surfaceH;
++        plan.dstW = modeW;
++        plan.dstH = modeH;
++        plan.srcX[0] = 0u;
++        plan.outX[0] = 0u;
++        return true;
++    }
++    plan.pipeCount = 2u;
+     plan.srcW = surfaceW / 2u;
+     plan.srcH = surfaceH;
+     plan.dstW = modeW / 2u;
+@@ -62,16 +87,17 @@ static inline bool geometryPlan(uint32_t surfaceW, uint32_t surfaceH, uint32_t m
+ 
+ // Programs VIG_2/VIG_3 for the external head's own surface (independent fetch). Same register writes as
+ // dpuExternalGeometry (which stays for reference), with the target taken from the plan (the active mode)
+-// instead of the hardcoded 2560x1600 halves.
++// instead of the hardcoded 2560x1600 halves. 0025b: a pipeCount 1 plan writes VIG_3 only and does not
++// require kMirOptDualFetch -- the single-pipe SKY 28U1 desktop never touches VIG_2 (0x8000).
+ static inline bool programGeometry(volatile uint32_t *mdp, uint32_t opts, const GeometryPlan &plan)
+ {
+     using namespace x1e_typec_dp;
+-    if (!mdp || !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) || (opts & (kMirOptBorderOnly | kMirOptDma1)))
+-        return false;
++    if (!mdp || !(opts & kMirOptCtl1) || (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
++    if (plan.pipeCount == 2u && !(opts & kMirOptDualFetch)) return false;
+     const uint32_t source = (plan.srcH << 16) | plan.srcW;
+     const uint32_t target = (plan.dstH << 16) | plan.dstW;
+-    for (uint32_t part = 0; part < 2u; ++part) {
+-        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
++    for (uint32_t part = 0; part < plan.pipeCount; ++part) {
++        const uint32_t pipe = (plan.pipeCount == 1u || part) ? kMdpVig3 : kMdpVig2;
+         mdp[(pipe + kSsppSrcSize) / 4u] = source;
+         mdp[(pipe + kSsppImgSize) / 4u] = (plan.imgH << 16) | plan.imgW;
+         mdp[(pipe + kSsppSrcXy) / 4u] = plan.srcX[part];
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 89c426c..3fdce27 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -9544,7 +9544,10 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
+             ready = true;
+         } else {
+             const uint32_t control = fPanel ? x1e_typec_dp::kMdpCtl1 : x1e_typec_dp::kMdpCtl0;
+-            const uint32_t pipes = fPanel ? x1e_typec_dp::mirrorPipeFlush(x1e_typec_dp::kMirOptDualFetch) : 3u;
++            /* 0025b: read the live mirror options -- the single-VIG_3 external head latches on VIG_3's flush
++             * alone, the two-pipe split (CYS) keeps the VIG_2|VIG_3 mask. */
++            const uint32_t pipes = fPanel ?
++                x1e_typec_dp::mirrorPipeFlush(__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE)) : 3u;
+             ready = !fDpuMdp || !(fDpuMdp[(control + x1e_typec_dp::kCtlFlush) / 4u] & pipes);
+             if (ready)
+                 adrenoScanMark(0, 2u);   // F0-1: the previous buffer is off screen now
+@@ -9652,7 +9655,11 @@ void XnuDisplay::programVig01LinearLocked(uint32_t iova, uint32_t stride, uint32
+     const uint32_t fmt = srcFmt ? srcFmt : fDpuVigOrigFmt;
+     const uint32_t unp = unpack ? unpack : fDpuVigOrigUnpack;
+     static constexpr uint32_t kPipes[2] = {0x4000u, 0x6000u};
+-    for (uint32_t i = 0u; i < 2u; ++i) {
++    /* 0025b: on the external head without DualFetch the fetch pair is VIG_3 (0xA000) alone -- VIG_2 (0x8000)
++     * is never written on the single-pipe SKY path. The panel head keeps writing both VIG_0/VIG_1. */
++    const uint32_t firstPipe =
++        (fPanel && !(__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kMirOptDualFetch)) ? 1u : 0u;
++    for (uint32_t i = firstPipe; i < 2u; ++i) {
+         const uint32_t pipe = kPipes[i] + (fPanel ? 0x4000u : 0u);
+         fDpuMdp[(pipe + 0x14u) / 4u] = iova;
+         fDpuMdp[(pipe + 0x1Cu) / 4u] = 0u;
+@@ -10298,9 +10305,16 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+             fExternalHead->fDpuRefreshGate && x1e_extmode::sinkSupported(st->edidSum.mfg, st->edidSum.product) &&
+             x1e_extmode::modeSupported(st->mode.hdisplay, st->mode.vdisplay) && opts == kDesktopOptions;
+         const uint32_t optsCfg = opts;
++        /* 0025b: SKY 28U1 single-VIG_3 extend -- clear Scale so the ctrl=13 mirror window runs the
++         * machine-verified Test A2 configuration (0x2ed300) and kMirOptDualFetch is never added;
++         * flipExternalLocked then programs the 1:1 2560x1440 geometry on VIG_3 alone. */
++        const bool singleVigExt = extend && x1e_extmode::preferSingleVig(st->edidSum.mfg, st->edidSum.product,
++                                                                         st->mode.hdisplay, st->mode.vdisplay);
+         if ((opts & kMirOptScale) && !dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay))
+             opts &= ~kMirOptScale;
+-        if ((extend || st->mode.pclkKhz > 300000u || st->mode.hdisplay > 2048u) &&
++        if (singleVigExt) opts &= ~kMirOptScale;
++        if (!singleVigExt &&
++            (extend || st->mode.pclkKhz > 300000u || st->mode.hdisplay > 2048u) &&
+             (opts & kMirOptScale) && (opts & kMirOptSplit) &&
+             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
+         const uint32_t control = mirrorCtl(opts);
+diff --git a/tools/stage1-kc/native-display/test_external_mode_host.cpp b/tools/stage1-kc/native-display/test_external_mode_host.cpp
+index 831823b..7cb11e9 100644
+--- a/tools/stage1-kc/native-display/test_external_mode_host.cpp
++++ b/tools/stage1-kc/native-display/test_external_mode_host.cpp
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ // Host test for the x1e-ext=1 extended desktop path: SKY 28U1 (2560x1440) + HBR1 x4, its EDID
+-// resolution/identity/size, the VIG_2/VIG_3 split geometry and the CYS 28U1 (2560x1600) regression.
++// resolution/identity/size, the VIG_2/VIG_3 split geometry, the 0025b single-VIG_3 SKY path and
++// the CYS 28U1 (2560x1600) regression.
+ #include <assert.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -69,6 +70,20 @@ void testSinkAndModeGates()
+     assert(!x1e_extmode::surfaceSizeValid(2560, 1440, 2560, 1600));
+ }
+ 
++void testPreferSingleVig()
++{
++    // 0025b: only the SKY 28U1 at its native 2560x1440 runs the single-VIG_3 desktop.
++    assert(x1e_extmode::preferSingleVig("SKY", 0x2800, 2560, 1440));
++    assert(!x1e_extmode::preferSingleVig("SKY", 0x2800, 2560, 1600));   // 16:10 SKY mode not covered
++    assert(!x1e_extmode::preferSingleVig("SKY", 0x2800, 1920, 1080));   // non-native mode
++    assert(!x1e_extmode::preferSingleVig("CYS", 0xbc5a, 2560, 1600));   // CYS keeps the two-pipe split
++    assert(!x1e_extmode::preferSingleVig("CYS", 0x2800, 2560, 1440));   // wrong manufacturer
++    assert(!x1e_extmode::preferSingleVig("SKY", 0xbc5a, 2560, 1440));   // wrong product
++    assert(!x1e_extmode::preferSingleVig("SK", 0x2800, 2560, 1440));    // not NUL-terminated 3-char code
++    assert(!x1e_extmode::preferSingleVig("SKYY", 0x2800, 2560, 1440));
++    assert(!x1e_extmode::preferSingleVig(nullptr, 0x2800, 2560, 1440));
++}
++
+ void testGeometryPlan()
+ {
+     x1e_extmode::GeometryPlan p;
+@@ -103,6 +118,35 @@ void testGeometryPlan()
+     assert(!x1e_extmode::geometryPlan(0, 0, 2560, 1440, p));
+ }
+ 
++void testSingleVigGeometryPlan()
++{
++    x1e_extmode::GeometryPlan p;
++
++    // 0025b single-VIG_3 plan: one full-width fetch at the mode target (Test A2's 1:1 arrangement).
++    assert(x1e_extmode::geometryPlan(2560, 1440, 2560, 1440, p, true));
++    assert(p.pipeCount == 1u);
++    assert(p.imgW == 2560 && p.imgH == 1440);
++    assert(p.srcW == 2560 && p.srcH == 1440);
++    assert(p.dstW == 2560 && p.dstH == 1440);
++    assert(p.srcX[0] == 0u && p.outX[0] == 0u);
++
++    // Scaled 16:9 desktop surfaces keep the full mode target on the single pipe.
++    assert(x1e_extmode::geometryPlan(1920, 1080, 2560, 1440, p, true));
++    assert(p.pipeCount == 1u && p.srcW == 1920 && p.srcH == 1080 && p.dstW == 2560 && p.dstH == 1440);
++    assert(p.srcX[0] == 0u && p.outX[0] == 0u);
++    assert(x1e_extmode::geometryPlan(3840, 2160, 2560, 1440, p, true));
++    assert(p.pipeCount == 1u && p.srcW == 3840 && p.srcH == 2160 && p.dstW == 2560 && p.dstH == 1440);
++    assert(x1e_extmode::geometryPlan(1280, 720, 2560, 1440, p, true));
++    assert(p.pipeCount == 1u && p.srcW == 1280 && p.srcH == 720 && p.dstW == 2560 && p.dstH == 1440);
++
++    // Rejections are the same surfaceSizeValid rules; the dual default (singleVig=false) is unchanged.
++    assert(!x1e_extmode::geometryPlan(2560, 1600, 2560, 1440, p, true));
++    assert(!x1e_extmode::geometryPlan(2561, 1440, 2560, 1440, p, true));
++    assert(!x1e_extmode::geometryPlan(0, 0, 2560, 1440, p, true));
++    assert(x1e_extmode::geometryPlan(2560, 1440, 2560, 1440, p));
++    assert(p.pipeCount == 2u && p.srcW == 1280u && p.srcX[1] == 1280u && p.outX[1] == 1280u);
++}
++
+ void testProgramGeometry()
+ {
+     using namespace x1e_typec_dp;
+@@ -156,6 +200,74 @@ void testProgramGeometry()
+     assert(!x1e_extmode::programGeometry(nullptr, opts, p));
+ }
+ 
++void testSingleVigProgramGeometry()
++{
++    using namespace x1e_typec_dp;
++    static uint32_t mdp[0x4000];
++    x1e_extmode::GeometryPlan p;
++    const uint32_t single = kDesktopOptions & ~kMirOptScale;   // 0x2ed300: the machine-verified Test A2 options
++    assert((single & kMirOptDualFetch) == 0u && (single & kMirOptCtl1) != 0u);
++
++    // Native 1:1 on one VIG_3: full-width source, output and QSEED3 bypass; VIG_2 stays at its sentinel.
++    assert(x1e_extmode::geometryPlan(2560, 1440, 2560, 1440, p, true));
++    for (uint32_t i = 0; i < 0x4000u; ++i) mdp[i] = 0xdeadbeefu;
++    assert(x1e_extmode::programGeometry(mdp, single, p));
++    {
++        const uint32_t full = (1440u << 16) | 2560u;
++        assert(mdp[(kMdpVig3 + kSsppSrcSize) / 4u] == full);
++        assert(mdp[(kMdpVig3 + kSsppImgSize) / 4u] == full);
++        assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4u] == 0u);
++        assert(mdp[(kMdpVig3 + kSsppOutSize) / 4u] == full);
++        assert(mdp[(kMdpVig3 + kSsppOutXy) / 4u] == 0u);
++        assert(mdp[(kMdpVig3 + 0xa00u + 4u) / 4u] == (1u << 14));   // QSEED3 bypass when source == target
++        for (uint32_t c = 0; c < 3u; ++c)
++            assert(mdp[(kMdpVig3 + 0x108u + c * 0x10u) / 4u] == full);
++    }
++    for (uint32_t i = 0; i < kMdpVig3 / 4u; ++i)   // nothing at or below VIG_2 (0x8000) is ever written
++        assert(mdp[i] == 0xdeadbeefu);
++
++    // A scaled single-pipe surface: 1920x1080 upscaled to 2560x1440 through VIG_3's QSEED3.
++    assert(x1e_extmode::geometryPlan(1920, 1080, 2560, 1440, p, true));
++    for (uint32_t i = 0; i < 0x4000u; ++i) mdp[i] = 0xdeadbeefu;
++    assert(x1e_extmode::programGeometry(mdp, single, p));
++    assert(mdp[(kMdpVig3 + kSsppSrcSize) / 4u] == ((1080u << 16) | 1920u));
++    assert(mdp[(kMdpVig3 + kSsppImgSize) / 4u] == ((1080u << 16) | 1920u));
++    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4u] == 0u);
++    assert(mdp[(kMdpVig3 + kSsppOutSize) / 4u] == ((1440u << 16) | 2560u));
++    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4u] == 0u);
++    assert(mdp[(kMdpVig3 + 0xa00u + 4u) / 4u] == ((1u << 31) | (3u << 16) | (1u << 14) | 1u));   // scaler enabled
++    assert(mdp[(kMdpVig3 + 0xa00u + 0x10u) / 4u] == 0x180000u);   // (1920 << 21) / 2560
++    assert(mdp[(kMdpVig3 + 0xa00u + 0x14u) / 4u] == 0x180000u);   // (1080 << 21) / 1440
++    assert(mdp[(kMdpVig3 + 0xa00u + 0x20u) / 4u] == 0x02040204u);
++    assert(mdp[(kMdpVig3 + 0xa00u + 0x40u) / 4u] == ((1080u << 16) | 1920u));
++    assert(mdp[(kMdpVig3 + 0xa00u + 0x48u) / 4u] == ((1440u << 16) | 2560u));
++    for (uint32_t i = 0; i < kMdpVig3 / 4u; ++i)
++        assert(mdp[i] == 0xdeadbeefu);
++    // Even with DualFetch set in opts, a single-pipe plan writes VIG_3 only (VIG_2 never touched).
++    assert(x1e_extmode::programGeometry(mdp, single | kMirOptDualFetch, p));
++    for (uint32_t i = 0; i < kMdpVig3 / 4u; ++i)
++        assert(mdp[i] == 0xdeadbeefu);
++
++    // The single-pipe gate keeps the refusals of the two-pipe writer except DualFetch itself.
++    assert(!x1e_extmode::programGeometry(mdp, single & ~kMirOptCtl1, p));
++    assert(!x1e_extmode::programGeometry(mdp, single | kMirOptDma1, p));
++    assert(!x1e_extmode::programGeometry(mdp, single | kMirOptBorderOnly, p));
++    assert(!x1e_extmode::programGeometry(nullptr, single, p));
++    // A two-pipe plan (CYS geometry) without DualFetch is still refused.
++    assert(x1e_extmode::geometryPlan(2560, 1600, 2560, 1600, p));
++    assert(p.pipeCount == 2u);
++    assert(!x1e_extmode::programGeometry(mdp, single, p));
++}
++
++void testMirrorPipeFlushSingleVig()
++{
++    using namespace x1e_typec_dp;
++    // 0025b: the single-VIG_3 external head latches on VIG_3's flush alone; the pair keeps VIG_2's bit.
++    assert(mirrorPipeFlush(kDesktopOptions & ~kMirOptScale) == kCtlFlushVig3);
++    assert(mirrorPipeFlush((kDesktopOptions & ~kMirOptScale) | kMirOptDualFetch) == (kCtlFlushVig3 | (1u << 2u)));
++    assert(mirrorPipeFlush(kDesktopOptions | kMirOptDualFetch) == (kCtlFlushVig3 | (1u << 2u)));
++}
++
+ void testSkyEdidAndHbr1()
+ {
+     using namespace x1e_typec_dp;
+@@ -210,8 +322,12 @@ void testSkyEdidAndHbr1()
+ int main()
+ {
+     testSinkAndModeGates();
++    testPreferSingleVig();
+     testGeometryPlan();
++    testSingleVigGeometryPlan();
+     testProgramGeometry();
++    testSingleVigProgramGeometry();
++    testMirrorPipeFlushSingleVig();
+     testSkyEdidAndHbr1();
+     printf("external mode host test: PASS\n");
+     return 0;

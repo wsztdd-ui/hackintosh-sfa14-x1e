@@ -1,0 +1,24 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 001b02f..d5e1848 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -867,7 +867,9 @@ common_start:
+ 
+ #if defined(BCM2837)
+ 	// Yellow bar (y=148..172): bootstrap pagetables ready, about to enable MMU
++	cbnz	x21, Lx1e_skip_148
+ 	X1E_EARLY_FB_BAR 148, 24, 0xDD00, 0xFFFF
++Lx1e_skip_148:
+ #endif
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+@@ -894,7 +896,9 @@ common_start:
+ 
+ #if defined(BCM2837)
+ 	// Orange bar (y=176..196): MMU + caches + PAC keys active, about to enter _arm_init
++	cbnz	x21, Lx1e_skip_176
+ 	X1E_EARLY_FB_BAR 176, 20, 0x8800, 0xFFFF
++Lx1e_skip_176:
+ #endif
+ 
+ 	// Clear thread pointer

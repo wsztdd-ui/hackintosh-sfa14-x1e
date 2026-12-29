@@ -1,0 +1,595 @@
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index b34dfe8..a9c81eb 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -892,6 +892,18 @@ static inline bool dpPixelMn(uint32_t parentKhz, uint32_t pclkKhz, uint32_t &m,
+     return rcgComputeMn(parentKhz, dpSpreadKhz(pclkKhz), m, n);
+ }
+ 
++/* DP 1.4a LTTPR (Link-Tunable PHY Repeater) registers.  On SFA14-11 DP0 is
++ * behind the Parade PS8830 retimer, which advertises one LTTPR at 0xF0000.
++ * Non-transparent training talks to LTTPR PHY1 via 0xF0010/0xF0011/0xF0030. */
++static constexpr uint32_t kDpLttprFieldRev       = 0xF0000u;
++static constexpr uint32_t kDpLttprModeReg        = 0xF0003u;
++static constexpr uint32_t kDpLttprPhyPattern     = 0xF0010u;
++static constexpr uint32_t kDpLttprPhyLaneSet     = 0xF0011u;
++static constexpr uint32_t kDpLttprPhyStatus      = 0xF0030u;
++static constexpr uint8_t  kDpLttprTransparent    = 0x55u;
++static constexpr uint8_t  kDpLttprNonTransparent = 0xAAu;
++static constexpr uint8_t  kDpLttprRevMin         = 0x14u;
++
+ struct LinkTrainResult {
+     int      rc = -1;          /* 0 = trained */
+     int      stage = 0;        /* 1 = CR, 2 = EQ, 3 = done */
+@@ -909,6 +921,15 @@ struct LinkTrainResult {
+     int      auxRc = 0;
+     uint32_t auxIntr = 0;
+     bool     auxFallback = false; /* true if a multi-byte DPCD read fell back to 1-byte reads */
++    /* LTTPR discovery / training diagnostics (DP 1.4a, DP0/PS8830) */
++    uint8_t  lttprRev = 0;       /* DP_LT_TUNABLE_PHY_REPEATER_FIELD_DATA_STRUCTURE_REV */
++    uint8_t  lttprCount = 0;     /* parsed repeater count (0 none, 1 one, >1 fallback transparent) */
++    uint8_t  lttprMode = 0;      /* 0 no LTTPR, 1 transparent fallback, 2 non-transparent */
++    bool     lttprTrained = false;
++    uint8_t  lttprTps = 0;
++    uint8_t  lttprCrLoops = 0, lttprEqLoops = 0;
++    uint8_t  lttprV = 0, lttprP = 0;
++    uint8_t  lttprStatus[6] = {};
+ };
+ 
+ static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
+@@ -999,26 +1020,45 @@ static inline bool dpLaneEqOk(const uint8_t st[6], uint8_t lanes)
+     return (st[2] & 0x1u) != 0u; /* INTERLANE_ALIGN_DONE */
+ }
+ 
+-static inline void dpMaxAdjust(const uint8_t st[6], uint8_t lanes, uint8_t &v, uint8_t &p)
++/* Linux drm_dp_lttpr_count(): DP_PHY_REPEATER_CNT is one-hot; hweight 1 gives
++ * 8 - log2(reg) (0x80 -> 1 repeater), 0 -> none; malformed/multiple -> 9 (>1). */
++static inline uint8_t dpLttprCount(uint8_t reg)
++{
++    uint8_t bits = 0u;
++    for (uint8_t v = reg; v != 0u; v = static_cast<uint8_t>(v & (v - 1u))) ++bits;
++    if (bits == 0u) return 0u;
++    if (bits != 1u) return 9u;
++    uint8_t lg = 0u, v = reg;
++    while ((v >>= 1) != 0u) ++lg;
++    return static_cast<uint8_t>(8u - lg);
++}
++
++/* adjBase: 4 for DPRX DPCD 0x202..0x207 (0x206/0x207), 3 for LTTPR PHY1
++ * 0xF0030..0xF0035 (0xF0033/0xF0034). */
++static inline void dpMaxAdjust(const uint8_t st[6], uint8_t lanes, uint8_t &v, uint8_t &p,
++                               uint8_t adjBase = 4u)
+ {
+     v = 0; p = 0;
+     for (uint8_t l = 0; l < lanes; ++l) {
+-        const uint8_t a = static_cast<uint8_t>((st[4 + (l >> 1)] >> ((l & 1u) * 4u)) & 0x0Fu);
++        const uint8_t a = static_cast<uint8_t>((st[adjBase + (l >> 1)] >> ((l & 1u) * 4u)) & 0x0Fu);
+         if ((a & 3u) > v) v = a & 3u;
+         if (((a >> 2) & 3u) > p) p = (a >> 2) & 3u;
+     }
+     if (v + p > 3u) p = static_cast<uint8_t>(3u - v);
+ }
+ 
+-static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
+-                               uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
+-                               int *outRc = nullptr, uint32_t *outIntr = nullptr)
++static inline bool dpApplyVxPxAt(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
++                                 uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
++                                 uint32_t patternAddr, uint32_t laneAddr, bool setPhySwing,
++                                 int *outRc = nullptr, uint32_t *outIntr = nullptr)
+ {
+-    /* Linux msm_dp_ctrl_link_train_1: writeb(0x102, pattern) -> phy swing -> write(0x103.., lane_cnt) */
++    /* Linux msm_dp_ctrl_link_train_1: writeb(patternAddr, pattern) -> phy swing ->
++     * write(laneAddr..laneAddr+lane_cnt-1).  DPRX behind an LTTPR must not touch the
++     * SoC QMP TX swing again (PHY1 phase already locked it). */
+     if (withPattern) {
+-        if (!dpcdWEx(dp, 0x102u, &pattern, 1u, outRc, outIntr)) return false;
++        if (!dpcdWEx(dp, patternAddr, &pattern, 1u, outRc, outIntr)) return false;
+     }
+-    (void)qmpDpSetSwing(phy, mbps, v, p);
++    if (setPhySwing) (void)qmpDpSetSwing(phy, mbps, v, p);
+     uint8_t b[4] = {};
+     for (uint8_t l = 0; l < 4u; ++l) {
+         uint8_t lv = static_cast<uint8_t>(v | (p << 3));
+@@ -1027,7 +1067,14 @@ static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t m
+         b[l] = (l < lanes) ? lv : 0u;
+     }
+     const uint32_t n = lanes > 4u ? 4u : lanes;
+-    return dpcdWEx(dp, 0x103u, b, n, outRc, outIntr);
++    return dpcdWEx(dp, laneAddr, b, n, outRc, outIntr);
++}
++
++static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
++                               uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
++                               int *outRc = nullptr, uint32_t *outIntr = nullptr)
++{
++    return dpApplyVxPxAt(dp, phy, mbps, lanes, pattern, v, p, withPattern, 0x102u, 0x103u, true, outRc, outIntr);
+ }
+ 
+ static inline bool dpSetPatternState(const MmioOps &dp, uint32_t stateBit, uint32_t *readyOut,
+@@ -1055,6 +1102,142 @@ static inline bool dpSetPatternState(const MmioOps &dp, uint32_t stateBit, uint3
+     return false;
+ }
+ 
++/* DP 1.4a LTTPR discovery + mode init (DP0 only; DP2/HDMI skips it entirely).
++ * Reads 0xF0000..0xF0007, parses rev/count, writes mode 0x55 -> 0xAA and
++ * verifies 0xAA readback for a single repeater; otherwise falls back to 0x55. */
++static inline void dpLttprDiscoverInit(const MmioOps &dp, LinkTrainResult &res)
++{
++    uint8_t caps[8] = {};
++    int rc = 0;
++    uint32_t intr = 0u;
++    if (!dpcdREx(dp, kDpLttprFieldRev, caps, 8u, &rc, &intr, &res.auxFallback)) return;
++    res.lttprRev = caps[0];
++    res.lttprCount = dpLttprCount(caps[2]);
++    if (res.lttprRev < kDpLttprRevMin || res.lttprCount == 0u) return;
++
++    if (res.lttprCount == 1u) {
++        uint8_t mode = kDpLttprTransparent;
++        int wrc = 0;
++        uint32_t wintr = 0u;
++        bool ok = dpcdWEx(dp, kDpLttprModeReg, &mode, 1u, &wrc, &wintr);
++        if (ok) {
++            mode = kDpLttprNonTransparent;
++            ok = dpcdWEx(dp, kDpLttprModeReg, &mode, 1u, &wrc, &wintr);
++        }
++        if (ok) {
++            uint8_t rb = 0u;
++            if (dpcdREx(dp, kDpLttprModeReg, &rb, 1u, &wrc, &wintr) &&
++                rb == kDpLttprNonTransparent) {
++                res.lttprMode = 2u;
++                return;
++            }
++        }
++    }
++    /* 0xAA readback mismatch or count > 1: force transparent mode and train DPRX directly. */
++    uint8_t tr = kDpLttprTransparent;
++    int wrc = 0;
++    uint32_t wintr = 0u;
++    (void)dpcdWEx(dp, kDpLttprModeReg, &tr, 1u, &wrc, &wintr);
++    res.lttprMode = 1u;
++}
++
++/* Non-transparent LTTPR PHY1 training: TPS1 CR then TPS3/TPS2 EQ via
++ * 0xF0010 pattern, 0xF0011..14 lane set + QMP TX swing, 0xF0030..35 status.
++ * Ends with 0xF0010=0x00 so DPRX can be trained next. */
++static inline bool dpTrainLttprPhy1(const MmioOps &dp, const MmioOps &phy, const DpRate &r,
++                                    uint8_t lanes, const uint8_t caps[16], LinkTrainResult &res)
++{
++    const bool tps3 = (caps[2] & 0x40u) != 0u;
++    const uint32_t crDelay = 50000u;   /* live PS8830 PHY1: 50 ms -> 11 11 */
++    const uint32_t eqDelay = 100000u;  /* live PS8830 PHY1: 100 ms -> 77 77 81 */
++
++    res.stage = 1;
++    if (!dpSetPatternState(dp, 0x1u, &res.readyFail, &res.readyPre, &res.stateCtrl, &res.readyOr)) {
++        res.rc = -110;
++        return false;
++    }
++    uint8_t v = 0u, p = 0u, sameV = 0u, lastV = 0xFFu;
++    if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, 0x21u, v, p, true,
++                       kDpLttprPhyPattern, kDpLttprPhyLaneSet, true, &res.auxRc, &res.auxIntr)) {
++        res.failAddr = kDpLttprPhyPattern;
++        res.rc = -5;
++        return false;
++    }
++    bool crOk = false;
++    for (res.lttprCrLoops = 1; res.lttprCrLoops <= 10u; ++res.lttprCrLoops) {
++        dp.delayUs(dp.ctx, crDelay);
++        if (!dpcdREx(dp, kDpLttprPhyStatus, res.lttprStatus, 6u, &res.auxRc, &res.auxIntr, &res.auxFallback)) {
++            res.failAddr = kDpLttprPhyStatus;
++            res.rc = -5;
++            break;
++        }
++        if (dpLaneCrOk(res.lttprStatus, lanes)) { crOk = true; break; }
++        uint8_t nv = 0u, np = 0u;
++        dpMaxAdjust(res.lttprStatus, lanes, nv, np, 3u);
++        if (v == 3u && nv == 3u) break;
++        sameV = (nv == lastV) ? static_cast<uint8_t>(sameV + 1u) : 0u;
++        lastV = nv;
++        if (sameV >= 5u) break;
++        v = nv; p = np;
++        if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, 0x21u, v, p, false,
++                           kDpLttprPhyPattern, kDpLttprPhyLaneSet, true, &res.auxRc, &res.auxIntr)) {
++            res.failAddr = kDpLttprPhyLaneSet;
++            res.rc = -5;
++            break;
++        }
++    }
++    res.lttprV = v; res.lttprP = p;
++    if (!crOk) {
++        if (res.rc == -1) res.rc = -71;
++        return false;
++    }
++
++    res.stage = 2;
++    res.lttprTps = tps3 ? 3u : 2u;
++    res.tps = res.lttprTps;
++    const uint32_t stBit = tps3 ? 0x4u : 0x2u;
++    const uint8_t pat = static_cast<uint8_t>((tps3 ? 0x03u : 0x02u) | 0x20u);
++    if (!dpSetPatternState(dp, stBit, &res.readyFail, &res.readyPre, &res.stateCtrl, &res.readyOr)) {
++        res.rc = -110;
++        return false;
++    }
++    if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, pat, v, p, true,
++                       kDpLttprPhyPattern, kDpLttprPhyLaneSet, true, &res.auxRc, &res.auxIntr)) {
++        res.failAddr = kDpLttprPhyPattern;
++        res.rc = -5;
++        return false;
++    }
++    bool eqOk = false;
++    for (res.lttprEqLoops = 1; res.lttprEqLoops <= 6u; ++res.lttprEqLoops) {
++        dp.delayUs(dp.ctx, eqDelay);
++        if (!dpcdREx(dp, kDpLttprPhyStatus, res.lttprStatus, 6u, &res.auxRc, &res.auxIntr, &res.auxFallback)) {
++            res.failAddr = kDpLttprPhyStatus;
++            res.rc = -5;
++            break;
++        }
++        if (!dpLaneCrOk(res.lttprStatus, lanes)) { res.rc = -72; break; }
++        if (dpLaneEqOk(res.lttprStatus, lanes)) { eqOk = true; break; }
++        dpMaxAdjust(res.lttprStatus, lanes, v, p, 3u);
++        if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, pat, v, p, false,
++                           kDpLttprPhyPattern, kDpLttprPhyLaneSet, true, &res.auxRc, &res.auxIntr)) {
++            res.failAddr = kDpLttprPhyLaneSet;
++            res.rc = -5;
++            break;
++        }
++    }
++    res.lttprV = v; res.lttprP = p;
++    if (!eqOk) {
++        if (res.rc == -1) res.rc = -73;
++        return false;
++    }
++    uint8_t off = 0u;
++    int wrc = 0;
++    uint32_t wintr = 0u;
++    (void)dpcdWEx(dp, kDpLttprPhyPattern, &off, 1u, &wrc, &wintr);
++    res.lttprTrained = true;
++    return true;
++}
++
+ /* DPCD-side + controller-side link training (TPS1 CR, then TPS3/TPS2 EQ),
+  * the same order as msm_dp_ctrl_link_train_1_2. Assumes PHY and link clocks are up. */
+ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &phy, const DpRate &r,
+@@ -1068,6 +1251,12 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     const uint32_t crDelay = interval ? (interval > 4u ? 16000u : interval * 4000u) : 100u;
+     const uint32_t eqDelay = interval ? (interval > 4u ? 16000u : interval * 4000u) : 400u;
+ 
++    /* LTTPR discovery/init happens before any training writes. DP2 (HDMI) is not a
++     * DP Alt Mode link and skips this entirely, keeping its original path untouched. */
++    if (isDp0) dpLttprDiscoverInit(dp, res);
++    const bool lttprNonTransparent = (res.lttprMode == 2u);
++    const bool dprxSwing = !lttprNonTransparent;
++
+     /* Controller: mainlink reset/enable, config, identity lane map */
+     uint32_t ml = dp.rd32(dp.ctx, kDpMainlinkCtrl) & ~0x03800003u;
+     dp.wr32(dp.ctx, kDpMainlinkCtrl, ml);
+@@ -1090,11 +1279,15 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+         !dpcdWEx(dp, 0x100u, &bwCode, 1u, &res.auxRc, &res.auxIntr) ||
+         !dpcdWEx(dp, 0x107u, enc, 2u, &res.auxRc, &res.auxIntr)) { res.rc = -5; return res; }
+ 
++    /* Non-transparent LTTPR: train PHY1 first, then leave QMP TX swing alone while
++     * training DPRX (PS8830 adjusts the downstream swing via 0x103..106). */
++    if (lttprNonTransparent && !dpTrainLttprPhy1(dp, phy, r, lanes, caps, res)) return res;
++
+     /* ---- Clock recovery (TPS1, scrambling disabled) ---- */
+     res.stage = 1;
+     if (!dpSetPatternState(dp, 0x1u, &res.readyFail, &res.readyPre, &res.stateCtrl, &res.readyOr)) { res.rc = -110; return res; }
+     uint8_t v = 0, p = 0, sameV = 0, lastV = 0xFF;
+-    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, true, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
++    if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, 0x21u, v, p, true, 0x102u, 0x103u, dprxSwing, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
+     bool crOk = false;
+     for (res.crLoops = 1; res.crLoops <= 10u; ++res.crLoops) {
+         dp.delayUs(dp.ctx, crDelay);
+@@ -1107,7 +1300,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+         lastV = nv;
+         if (sameV >= 5u) break;
+         v = nv; p = np;
+-        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, false, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x103u; res.rc = -5; break; }
++        if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, 0x21u, v, p, false, 0x102u, 0x103u, dprxSwing, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x103u; res.rc = -5; break; }
+     }
+     res.v = v; res.p = p;
+     if (!crOk) { if (res.rc == -1) res.rc = -71; return res; }
+@@ -1118,7 +1311,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     const uint32_t stBit = tps3 ? 0x4u : 0x2u;
+     const uint8_t pat = static_cast<uint8_t>((tps3 ? 0x03u : 0x02u) | 0x20u);
+     if (!dpSetPatternState(dp, stBit, &res.readyFail, &res.readyPre, &res.stateCtrl, &res.readyOr)) { res.rc = -110; return res; }
+-    if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, true, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
++    if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, pat, v, p, true, 0x102u, 0x103u, dprxSwing, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
+     bool eqOk = false;
+     for (res.eqLoops = 1; res.eqLoops <= 6u; ++res.eqLoops) {
+         dp.delayUs(dp.ctx, eqDelay);
+@@ -1126,7 +1319,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+         if (!dpLaneCrOk(res.status, lanes)) { res.rc = -72; break; }
+         if (dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
+         dpMaxAdjust(res.status, lanes, v, p);
+-        if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, false, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x103u; res.rc = -5; break; }
++        if (!dpApplyVxPxAt(dp, phy, r.mbps, lanes, pat, v, p, false, 0x102u, 0x103u, dprxSwing, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x103u; res.rc = -5; break; }
+     }
+     res.v = v; res.p = p;
+     if (!eqOk) { if (res.rc == -1) res.rc = -73; return res; }
+@@ -1158,6 +1351,17 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
+     uint8_t disable = 0u;
+     int endRc = 0;
+     uint32_t endIntr = 0u;
++    if (result.lttprMode == 2u) {
++        uint8_t lttprOff = 0u;
++        int lttprRc = 0;
++        uint32_t lttprIntr = 0u;
++        if (!dpcdWEx(dp, kDpLttprPhyPattern, &lttprOff, 1u, &lttprRc, &lttprIntr) && !result.rc) {
++            result.rc = -5;
++            result.auxRc = lttprRc;
++            result.auxIntr = lttprIntr;
++            result.failAddr = kDpLttprPhyPattern;
++        }
++    }
+     if (!dpcdWEx(dp, 0x102u, &disable, 1u, &endRc, &endIntr) && !result.rc) {
+         result.rc = -5;
+         result.auxRc = endRc;
+@@ -2634,6 +2838,20 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
+ static inline int releasePortLocked(Dp0State *st, DpConnectors &connectors, const PanPortInfo &port)
+ {
+     if (st->pipeActive) return EBUSY;
++    const bool auxWasReady = st->auxReady;
++    if (auxWasReady && st->portIndex == 0u) {
++        /* Leave the DP0 retimer/LTTPR back in transparent mode for the next consumer. */
++        volatile uint8_t *dp0 = nullptr;
++        if (IOMemoryMap *m = mapPhys(st->hardware().dpBase, kDpPhysSize, &dp0)) {
++            KernMmioCtx dc{dp0};
++            MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
++            uint8_t mode = kDpLttprTransparent;
++            int wrc = 0;
++            uint32_t wintr = 0u;
++            (void)dpcdWEx(dio, kDpLttprModeReg, &mode, 1u, &wrc, &wintr);
++            m->release();
++        }
++    }
+     st->auxReady = st->linkTrained = st->desktopPrepared = st->streamReady = false;
+     st->edidLen = 0;
+     st->edidSum = {};
+@@ -3079,12 +3297,13 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+ 
+     snprintf(st->status, sizeof(st->status),
+              "lt %u.%ux%u%s rc=%d fb=%u stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x pre=0x%x or=0x%x stc=0x%x pre202=(%d)%02x.%02x.%02x aux=(%d,0x%x) failAddr=0x%x "
+-             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x lCfg=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
++             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x lCfg=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x lttpr=%02x/%u/%u/%u",
+              r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.auxFallback ? 1u : 0u, lt.stage, lt.crLoops, lt.eqLoops,
+              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
+              lt.readyFail, lt.readyPre, lt.readyOr, lt.stateCtrl, lt.preCleanRc, lt.preCleanSt[0], lt.preCleanSt[1], lt.preCleanSt[2],
+              lt.auxRc, lt.auxIntr, lt.failAddr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv, linkCfg,
+-             cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14]);
++             cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14],
++             lt.lttprRev, static_cast<unsigned>(lt.lttprCount), static_cast<unsigned>(lt.lttprMode), lt.lttprTrained ? 1u : 0u);
+     if (st->portIndex == 0u) {
+         const size_t used = strlen(st->status);
+         snprintf(st->status + used, sizeof(st->status) - used,
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 5a1692d..8146df9 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -312,6 +312,18 @@ struct MockSink {
+     bool     deferSingleByteReads = false;/* negative case: 1-byte fallback also NACKs */
+     uint32_t multiByteDeferCount = 0u;
+     uint32_t singleByteDeferCount = 0u;
++    /* LTTPR / PS8830 emulation for 0xF0000..0xF00FF */
++    uint8_t  lttpr[0x100] = {};
++    bool     lttprForceAAFail = false;  /* AA write reads back 55 -> transparent fallback */
++    uint32_t lttprMode55Writes = 0u;
++    uint32_t lttprModeAAWrites = 0u;
++    uint32_t lttprPatternWrites = 0u;
++    uint32_t lttprStatusReads = 0u;
++    uint32_t f0000Reads = 0u;
++    uint32_t f0010ZeroWrites = 0u;
++    MockPhy *phyWatch = nullptr;        /* capture phy writes when PHY1 training ends */
++    uint32_t phyWritesAtLttprDone = 0u;
++    bool     phyLttprDoneCaptured = false;
+ };
+ void sinkEval(MockSink &m)
+ {
+@@ -356,31 +368,64 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
+         assert(!(v & kDpAuxTransI2c));
+         const uint32_t addr = (uint32_t(m->fifo[0] & 0xFu) << 16) | (uint32_t(m->fifo[1]) << 8) | m->fifo[2];
+         const uint32_t len = uint32_t(m->fifo[3]) + 1u;
+-        assert(addr + len <= sizeof(m->dpcd));
++        const bool isLttpr = (addr >= 0xF0000u && addr < 0xF0100u);
++        uint8_t *region = isLttpr ? m->lttpr : m->dpcd;
++        const uint32_t offIn = isLttpr ? (addr - 0xF0000u) : addr;
++        const uint32_t cap = isLttpr ? static_cast<uint32_t>(sizeof(m->lttpr)) : static_cast<uint32_t>(sizeof(m->dpcd));
++        assert(offIn + len <= cap);
+         if (m->fifo[0] & 0x10u) {
+-            if (len > 1u && m->deferMultiByteReads) {
++            if (isLttpr && addr == 0xF0000u) ++m->f0000Reads;
++            if (isLttpr && addr == 0xF0030u) ++m->lttprStatusReads;
++            if (!isLttpr && len > 1u && m->deferMultiByteReads) {
+                 ++m->multiByteDeferCount;
+                 m->intr |= kDpIntrNackDefer;
+                 return;
+             }
+-            if (len == 1u && m->deferSingleByteReads) {
++            if (!isLttpr && len == 1u && m->deferSingleByteReads) {
+                 ++m->singleByteDeferCount;
+                 m->intr |= kDpIntrNackDefer;
+                 return;
+             }
+             m->reply[0] = 0u;
+-            for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->dpcd[addr + i];
++            for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = region[offIn + i];
+         } else {
+             assert(m->fifoLen == 4u + len);
+-            for (uint32_t i = 0; i < len; ++i) m->dpcd[addr + i] = m->fifo[4u + i];
+-            if (addr <= 0x102u && addr + len > 0x102u) {
+-                ++m->w102Count;
+-                if ((m->dpcd[0x102] & 0x0Fu) == 1u) m->sawPat0x21 = 1u;
++            for (uint32_t i = 0; i < len; ++i) region[offIn + i] = m->fifo[4u + i];
++            if (isLttpr) {
++                if (addr == 0xF0003u && len == 1u) {
++                    const uint8_t mode = m->lttpr[3];
++                    if (mode == 0x55u) ++m->lttprMode55Writes;
++                    if (mode == 0xAAu) ++m->lttprModeAAWrites;
++                    if (mode == 0xAAu && m->lttprForceAAFail) m->lttpr[3] = 0x55u;
++                } else if (addr == 0xF0010u && len == 1u) {
++                    const uint8_t pat = m->lttpr[0x10];
++                    if (pat == 0u) {
++                        ++m->f0010ZeroWrites;
++                        if (m->phyWatch && !m->phyLttprDoneCaptured) {
++                            m->phyWritesAtLttprDone = m->phyWatch->writes;
++                            m->phyLttprDoneCaptured = true;
++                        }
++                        for (uint32_t i = 0; i < 6u; ++i) m->lttpr[0x30u + i] = 0u;
++                    } else if ((pat & 0x0Fu) == 1u) {
++                        ++m->lttprPatternWrites;
++                        m->lttpr[0x30] = 0x11u; m->lttpr[0x31] = 0x11u; m->lttpr[0x32] = 0x80u;
++                        m->lttpr[0x33] = 0u; m->lttpr[0x34] = 0u; m->lttpr[0x35] = 0u;
++                    } else if ((pat & 0x0Fu) == 2u || (pat & 0x0Fu) == 3u) {
++                        ++m->lttprPatternWrites;
++                        m->lttpr[0x30] = 0x77u; m->lttpr[0x31] = 0x77u; m->lttpr[0x32] = 0x81u;
++                        m->lttpr[0x33] = 0u; m->lttpr[0x34] = 0u; m->lttpr[0x35] = 0u;
++                    }
++                }
++            } else {
++                if (addr <= 0x102u && addr + len > 0x102u) {
++                    ++m->w102Count;
++                    if ((m->dpcd[0x102] & 0x0Fu) == 1u) m->sawPat0x21 = 1u;
++                }
++                if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
++                    (m->dpcd[0x103] & 0x18u))
++                    --m->eqAdjustsNeeded; /* host applied the requested pre-emphasis */
++                sinkEval(*m);
+             }
+-            if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
+-                (m->dpcd[0x103] & 0x18u))
+-                --m->eqAdjustsNeeded; /* host applied the requested pre-emphasis */
+-            sinkEval(*m);
+         }
+         m->intr |= kDpIntrAuxDone;
+     }
+@@ -475,6 +520,7 @@ void testPhyAndLinkTrain()
+     /* diagnostics: EQ pattern state readback and pre-write MAINLINK_READY (TPS1 bit3) */
+     assert(lt.stateCtrl == 0x4u && lt.readyPre == (0x1u << 3));
+     assert(lt.preCleanRc == 0 && lt.preCleanSt[0] == 0x00u);   /* no pre-cleanup read for DP2 */
++    assert(lt.lttprRev == 0u && lt.lttprCount == 0u && lt.lttprMode == 0u && !lt.lttprTrained);
+ 
+     /* DP0 opt-in path: CONFIGURATION_CTRL 0x4277 (BPC 10bpc) */
+     MockSink sk0{};
+@@ -484,6 +530,7 @@ void testPhyAndLinkTrain()
+     assert(lt0.rc == 0 && lt0.stage == 3);
+     assert(sk0.regs[kDpConfigurationCtrl >> 2] == 0x4277u);
+     assert(sk0.sawPat0x21 == 1u);
++    assert(sk0.f0000Reads == 1u && lt0.lttprRev == 0u && lt0.lttprCount == 0u && lt0.lttprMode == 0u);
+ 
+     /* DP0 TPS1 ready stuck at 0x8001: timeout, no 0x21 pattern, 0x102=0 cleanup still runs,
+      * and the pre-cleanup DPCD 0x202..0x207 sample is captured without touching the failure rc */
+@@ -1304,6 +1351,106 @@ void testDp0AuxByteFallback()
+     assert(ff.dpcd[0x102] == 0x00u);         /* cleanup still disables the pattern */
+ }
+ 
++void initLttprCaps(MockSink &m)
++{
++    const uint8_t caps8[8] = {0x20u, 0x1eu, 0x80u, 0x55u, 0x04u, 0x00u, 0x01u, 0x07u};
++    memcpy(m.lttpr, caps8, sizeof(caps8));
++}
++
++void testLttpr()
++{
++    using namespace x1e_typec_dp;
++    /* Linux drm_dp_lttpr_count(): one-hot count byte -> 8 - log2; malformed -> >1 */
++    assert(dpLttprCount(0x00u) == 0u);
++    assert(dpLttprCount(0x80u) == 1u);
++    assert(dpLttprCount(0x40u) == 2u);
++    assert(dpLttprCount(0x20u) == 3u);
++    assert(dpLttprCount(0x01u) == 8u);
++    assert(dpLttprCount(0xC0u) == 9u);
++    assert(dpLttprCount(0xFFu) == 9u);
++
++    /* LTTPR PHY1 adjustment request lives at 0xF0033/0xF0034 (adjBase=3),
++     * unlike DPRX 0x206/0x207 (adjBase=4). */
++    const uint8_t adjLttpr[6] = {0u, 0u, 0u, 0x55u, 0x55u, 0u};
++    const uint8_t adjDprx[6]  = {0u, 0u, 0u, 0u, 0x55u, 0x55u};
++    uint8_t av = 0u, ap = 0u;
++    dpMaxAdjust(adjLttpr, 4u, av, ap, 3u);
++    assert(av == 1u && ap == 1u);
++    av = 0u; ap = 0u;
++    dpMaxAdjust(adjDprx, 4u, av, ap);
++    assert(av == 1u && ap == 1u);
++
++    DpRate r{};
++    assert(dpRateFor(5400u, r));
++    const uint8_t caps[16] = {0x12u, 0x14u, 0xC4u, 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04u, 0};
++
++    /* Non-transparent single LTTPR (PS8830): PHY1 TPS1/TPS3, then DPRX with frozen QMP swing */
++    MockPhy lph{};
++    MmioOps lphy{&lph, phyRd, phyWr, auxDelay};
++    MockSink lk{};
++    initLttprCaps(lk);
++    lk.phyWatch = &lph;
++    MmioOps ldp{&lk, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(ldp);
++    LinkTrainResult lr = dpLinkTrain(ldp, lphy, r, 4u, caps, true);
++    assert(lr.rc == 0 && lr.stage == 3 && lr.tps == 3u);
++    assert(lr.lttprRev == 0x20u && lr.lttprCount == 1u && lr.lttprMode == 2u && lr.lttprTrained);
++    assert(lr.lttprTps == 3u && lr.lttprCrLoops >= 1u && lr.lttprEqLoops >= 1u);
++    assert(lr.lttprStatus[0] == 0x77u && lr.lttprStatus[1] == 0x77u && (lr.lttprStatus[2] & 1u));
++    assert(lr.status[0] == 0x77u && lr.status[1] == 0x77u && (lr.status[2] & 1u));
++    assert(lk.f0000Reads == 1u && lk.lttprStatusReads >= 2u);
++    assert(lk.lttprMode55Writes == 1u && lk.lttprModeAAWrites == 1u && lk.lttpr[3] == 0xAAu);
++    assert(lk.lttprPatternWrites >= 2u);
++    assert(lk.f0010ZeroWrites >= 2u && lk.lttpr[0x10] == 0u);
++    assert(lk.dpcd[0x102] == 0x00u && lk.regs[kDpStateCtrl >> 2] == 0u);
++    assert(lk.phyLttprDoneCaptured && lph.writes > 0u);
++    assert(lph.writes == lk.phyWritesAtLttprDone); /* DPRX phase must not call qmpDpSetSwing */
++
++    /* 0xAA readback mismatch -> transparent fallback, original DPRX path with swing */
++    MockPhy tph{};
++    MmioOps tphy{&tph, phyRd, phyWr, auxDelay};
++    MockSink tf{};
++    initLttprCaps(tf);
++    tf.lttprForceAAFail = true;
++    tf.phyWatch = &tph;
++    MmioOps tdp{&tf, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(tdp);
++    LinkTrainResult tr = dpLinkTrain(tdp, tphy, r, 4u, caps, true);
++    assert(tr.rc == 0 && tr.stage == 3 && tr.tps == 3u);
++    assert(tr.lttprRev == 0x20u && tr.lttprCount == 1u && tr.lttprMode == 1u && !tr.lttprTrained);
++    assert(tf.lttpr[3] == 0x55u && tf.lttprMode55Writes >= 2u && tf.lttprModeAAWrites == 1u);
++    assert(tf.lttprPatternWrites == 0u && tf.lttprStatusReads == 0u);
++    assert(tph.writes > 0u); /* original DPRX swing path still used */
++    assert(tf.dpcd[0x102] == 0x00u && tf.regs[kDpStateCtrl >> 2] == 0u);
++    assert(tf.f0010ZeroWrites == 0u && tf.lttpr[0x10] == 0u); /* cleanup only zeros 0xF0010 in non-transparent mode */
++
++    /* count > 1 -> transparent fallback without trying 0xAA */
++    MockPhy mph{};
++    MmioOps mphy{&mph, phyRd, phyWr, auxDelay};
++    MockSink tm{};
++    initLttprCaps(tm);
++    tm.lttpr[2] = 0x40u; /* 2 LTTPRs -> fallback */
++    MmioOps mdp{&tm, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(mdp);
++    LinkTrainResult mr = dpLinkTrain(mdp, mphy, r, 4u, caps, true);
++    assert(mr.rc == 0 && mr.stage == 3 && mr.tps == 3u);
++    assert(mr.lttprCount == 2u && mr.lttprMode == 1u && !mr.lttprTrained);
++    assert(tm.lttprMode55Writes == 1u && tm.lttprModeAAWrites == 0u && tm.lttpr[3] == 0x55u);
++    assert(mph.writes > 0u);
++
++    /* DP2/HDMI path: no LTTPR discovery, original DPRX swing path unchanged */
++    MockPhy dph{};
++    MmioOps dphy{&dph, phyRd, phyWr, auxDelay};
++    MockSink dp2{};
++    MmioOps ddp{&dp2, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(ddp);
++    LinkTrainResult dr = dpLinkTrain(ddp, dphy, r, 4u, caps, false);
++    assert(dr.rc == 0 && dr.stage == 3 && dr.tps == 3u);
++    assert(dr.lttprRev == 0u && dr.lttprCount == 0u && dr.lttprMode == 0u && !dr.lttprTrained);
++    assert(dp2.f0000Reads == 0u && dp2.lttprModeAAWrites == 0u && dp2.lttprPatternWrites == 0u);
++    assert(dph.writes > 0u);
++}
++
+ void testSelectBestFitEdidMode()
+ {
+     using namespace x1e_typec_dp;
+@@ -1442,6 +1589,7 @@ int main()
+     testAuxEdidMock();
+     testAuxDeferRetries();
+     testDp0AuxByteFallback();
++    testLttpr();
+     testPortRouting();
+     testPhyAndLinkTrain();
+     testVideoStreamMath();

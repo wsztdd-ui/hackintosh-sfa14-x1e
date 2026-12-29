@@ -1,0 +1,647 @@
+diff --git a/tools/stage1-kc/native-nvme/X1ELinkPower.h b/tools/stage1-kc/native-nvme/X1ELinkPower.h
+index 7610010..85c339b 100644
+--- a/tools/stage1-kc/native-nvme/X1ELinkPower.h
++++ b/tools/stage1-kc/native-nvme/X1ELinkPower.h
+@@ -46,4 +46,253 @@ static inline int logRanges(uint32_t last, uint32_t cur, uint32_t hdr, uint32_t
+     return n;
+ }
+ 
++// ---------------------------------------------------------------------------
++// 0025 Stage 0: PCIe ASPM read-only diagnostics (zero MMIO writes).
++// Shared by native-nvme and native-wifi (Wi-Fi includes ../native-nvme/X1ELinkPower.h).
++// Capability walks are bounded by the real DBI window (SSD 0xf20, Wi-Fi 0xf1d) and
++// have hop/cycle/0xffffffff guards. No w32/w16/w8 is ever called here.
++// ---------------------------------------------------------------------------
++
++enum RoErr : uint8_t {
++    RO_OK = 0, RO_ELIMIT, RO_EVID, RO_ENOCAP, RO_EOOB, RO_ECYCLE, RO_EPCIEOOB,
++    RO_EL1SS, RO_ELTR
++};
++
++static inline const char *roErrName(RoErr e) {
++    switch (e) {
++    case RO_OK: return "ok";
++    case RO_ELIMIT: return "bad_limit";
++    case RO_EVID: return "bad_vid";
++    case RO_ENOCAP: return "no_pcie_cap";
++    case RO_EOOB: return "cap_oob";
++    case RO_ECYCLE: return "cap_cycle";
++    case RO_EPCIEOOB: return "pcie_cap_oob";
++    case RO_EL1SS: return "l1ss_oob";
++    case RO_ELTR: return "ltr_oob";
++    }
++    return "unknown";
++}
++
++struct PcieRoInfo {
++    RoErr err = RO_OK;
++    RoErr extErr = RO_OK;
++    uint32_t limit = 0;
++    uint32_t vidDid = 0;
++    uint32_t cmdSta = 0;
++    uint32_t pcieCap = 0;
++    uint32_t lnkCap = 0;
++    uint32_t lnkCtlSta = 0;  // low 16 = LnkCtl, high 16 = LnkSta
++    uint32_t devCap2 = 0;
++    uint32_t devCtl2Sta2 = 0; // low 16 = DevCtl2, high 16 = DevSta2
++    uint32_t l1ssOff = 0, l1ssCap = 0, l1ssCtl1 = 0, l1ssCtl2 = 0;
++    uint32_t ltrOff = 0, ltrMaxLat = 0;
++};
++
++template <class M>
++static inline uint32_t roFindPciCap(const M &m, uint32_t id, uint32_t limit, RoErr &err) {
++    if (limit < 0x40u) { err = RO_ELIMIT; return 0; }
++    if (((m.r32(4u) >> 16) & 0x10u) == 0u) { err = RO_ENOCAP; return 0; }
++    uint32_t p = m.r32(0x34u) & 0xfcu;
++    uint32_t seen[32] = {};
++    uint32_t steps = 0;
++    while (p) {
++        if (++steps > 48u) { err = RO_ECYCLE; return 0; }
++        if (p < 0x40u || (p & 3u) || p + 4u > limit) { err = RO_EOOB; return 0; }
++        const uint32_t idx = (p - 0x40u) >> 2;
++        if (idx >= 1024u) { err = RO_EOOB; return 0; }
++        const uint32_t word = idx >> 5, bit = 1u << (idx & 31u);
++        if (seen[word] & bit) { err = RO_ECYCLE; return 0; }
++        seen[word] |= bit;
++        const uint32_t h = m.r32(p);
++        if (h == 0xffffffffu) { err = RO_EOOB; return 0; }
++        if ((h & 0xffu) == id) return p;
++        p = (h >> 8) & 0xfcu;
++    }
++    err = RO_ENOCAP;
++    return 0;
++}
++
++template <class M>
++static inline uint32_t roFindExtCap(const M &m, uint32_t id, uint32_t limit, RoErr &err) {
++    if (limit <= 0x104u) return 0;
++    uint32_t p = 0x100u;
++    uint32_t seen[32] = {};
++    uint32_t steps = 0;
++    while (p) {
++        if (++steps > 48u) { err = RO_ECYCLE; return 0; }
++        if (p < 0x100u || (p & 3u) || p + 4u > limit) { err = RO_EOOB; return 0; }
++        const uint32_t idx = (p - 0x100u) >> 2;
++        if (idx >= 1024u) { err = RO_EOOB; return 0; }
++        const uint32_t word = idx >> 5, bit = 1u << (idx & 31u);
++        if (seen[word] & bit) { err = RO_ECYCLE; return 0; }
++        seen[word] |= bit;
++        const uint32_t h = m.r32(p);
++        if (h == 0u || h == 0xffffffffu) return 0;
++        if ((h & 0xffffu) == id) return p;
++        p = (h >> 20) & 0xffcu;
++    }
++    return 0;
++}
++
++template <class M>
++static inline PcieRoInfo readPcieRo(const M &m, uint32_t limit) {
++    PcieRoInfo r;
++    r.limit = limit;
++    if (limit < 0x40u) { r.err = RO_ELIMIT; return r; }
++    r.vidDid = m.r32(0u);
++    r.cmdSta = m.r32(4u);
++    if (r.vidDid == 0u || r.vidDid == 0xffffffffu) { r.err = RO_EVID; return r; }
++    RoErr err = RO_OK;
++    const uint32_t cap = roFindPciCap(m, 0x10u, limit, err);
++    if (!cap) { r.err = err; return r; }
++    if (cap + 0x2cu > limit) { r.err = RO_EPCIEOOB; return r; }
++    r.pcieCap = cap;
++    r.lnkCap = m.r32(cap + 0x0cu);
++    r.lnkCtlSta = m.r32(cap + 0x10u);
++    r.devCap2 = m.r32(cap + 0x24u);
++    r.devCtl2Sta2 = m.r32(cap + 0x28u);
++
++    RoErr e1 = RO_OK;
++    const uint32_t l1 = roFindExtCap(m, 0x1eu, limit, e1);
++    if (e1 != RO_OK) r.extErr = e1;
++    if (l1) {
++        if (l1 + 0x10u > limit) { r.err = RO_EL1SS; r.l1ssOff = l1; }
++        else {
++            r.l1ssOff = l1;
++            r.l1ssCap = m.r32(l1 + 4u);
++            r.l1ssCtl1 = m.r32(l1 + 8u);
++            r.l1ssCtl2 = m.r32(l1 + 12u);
++        }
++    }
++    RoErr e2 = RO_OK;
++    const uint32_t ltr = roFindExtCap(m, 0x18u, limit, e2);
++    if (e2 != RO_OK && r.extErr == RO_OK) r.extErr = e2;
++    if (ltr) {
++        if (ltr + 8u > limit) { if (r.err == RO_OK) r.err = RO_ELTR; r.ltrOff = ltr; }
++        else { r.ltrOff = ltr; r.ltrMaxLat = m.r32(ltr + 4u); }
++    }
++    return r;
++}
++
++struct RoText {
++    char *buf = nullptr;
++    uint32_t cap = 0, len = 0;
++    void begin(char *b, uint32_t c) { buf = b; cap = c; len = 0; if (buf && cap) buf[0] = '\0'; }
++    void put(char c) {
++        if (buf && len + 1u < cap) { buf[len] = c; buf[len + 1u] = '\0'; }
++        ++len;
++    }
++    void str(const char *s) { if (!s) s = "?"; while (*s) put(*s++); }
++    void u64(uint64_t v, uint32_t base = 10u) {
++        char t[32]; uint32_t n = 0;
++        do { const uint32_t d = (uint32_t)(v % base); t[n++] = (char)(d < 10u ? '0' + d : 'a' + d - 10u); v /= base; } while (v);
++        while (n) put(t[--n]);
++    }
++    void hex(uint32_t v, uint32_t digits) {
++        for (int i = (int)(digits - 1u) * 4; i >= 0; i -= 4) {
++            const uint32_t d = (v >> i) & 0xfu;
++            put((char)(d < 10u ? '0' + d : 'a' + d - 10u));
++        }
++    }
++    void key(const char *k, uint64_t v) { str(k); put('='); u64(v); }
++    void keyHex(const char *k, uint32_t v, uint32_t digits = 8u) { str(k); str("=0x"); hex(v, digits); }
++    uint32_t finish() {
++        if (!buf || !cap) return 0;
++        const uint32_t n = len < cap ? len : cap - 1u;
++        buf[n] = '\0';
++        return n;
++    }
++};
++
++static inline const char *roL1LatName(uint32_t v) {
++    switch (v) {
++    case 0: return "<=1us";
++    case 1: return "<=2us";
++    case 2: return "<=4us";
++    case 3: return "<=8us";
++    case 4: return "<=16us";
++    case 5: return "<=32us";
++    case 6: return "<=64us";
++    case 7: return "unlimited";
++    }
++    return "?";
++}
++
++static inline void formatRoDev(RoText &w, const char *name, const PcieRoInfo &d) {
++    w.str(name); w.put('{');
++    w.str("err="); w.str(roErrName(d.err)); w.put(' ');
++    w.keyHex("vidDid", d.vidDid); w.put(' ');
++    if (d.pcieCap) {
++        const uint32_t lnkCap = d.lnkCap;
++        const uint32_t lnkCtl = d.lnkCtlSta & 0xffffu;
++        const uint32_t lnkSta = (d.lnkCtlSta >> 16) & 0xffffu;
++        const uint32_t l1lat = (lnkCap >> 15) & 7u;
++        w.keyHex("lnkCap", lnkCap); w.put(' ');
++        w.key("clkpm", (lnkCap >> 18) & 1u); w.put(' ');
++        w.key("aspmL0s", (lnkCap >> 10) & 1u); w.put(' ');
++        w.key("aspmL1", (lnkCap >> 11) & 1u); w.put(' ');
++        w.str("l1ExitLat="); w.u64(l1lat); w.put('('); w.str(roL1LatName(l1lat)); w.str(") ");
++        w.keyHex("lnkCtl", lnkCtl, 4u); w.put(' ');
++        w.key("aspm", lnkCtl & 3u); w.put(' ');
++        w.keyHex("lnkSta", lnkSta, 4u); w.put(' ');
++        w.key("dl", (lnkSta >> 13) & 1u); w.put(' ');
++        w.key("speed", lnkSta & 0xfu); w.put(' ');
++        w.key("width", (lnkSta >> 4) & 0x3fu); w.put(' ');
++        w.keyHex("devCap2", d.devCap2); w.put(' ');
++        w.key("ltrCap", (d.devCap2 >> 11) & 1u); w.put(' ');
++        w.keyHex("devCtl2", d.devCtl2Sta2 & 0xffffu, 4u); w.put(' ');
++        w.key("ltrEn", (d.devCtl2Sta2 >> 10) & 1u); w.put(' ');
++        if (d.l1ssOff && d.err != RO_EL1SS) {
++            const uint32_t capC = d.l1ssCap, ctl1 = d.l1ssCtl1, ctl2 = d.l1ssCtl2;
++            const uint32_t cm = (capC >> 8) & 0xffu;
++            const uint32_t sc = (capC >> 16) & 3u, tv = (capC >> 19) & 0xffu;
++            uint32_t p10 = 1u; for (uint32_t i = 0; i < sc; ++i) p10 *= 10u;
++            const uint32_t tponCap = tv * p10;
++            const uint32_t tcm = (ctl1 >> 8) & 0xffu;
++            const uint32_t v12 = (ctl1 & 0x3ff00000u) >> 20;
++            const uint32_t s12 = (ctl1 >> 29) & 7u;
++            const uint64_t thr12 = uint64_t(v12) << (5u * s12);
++            const uint32_t tponCtl2 = ctl2 & 0xffu;
++            w.keyHex("l1ssOff", d.l1ssOff, 4u); w.put(' ');
++            w.keyHex("l1ssCap", capC); w.put(' ');
++            w.key("l1ssSup", capC & 0x1fu); w.put(' ');
++            w.key("cmCap", cm); w.put(' ');
++            w.key("tponCap", tponCap); w.put(' ');
++            w.keyHex("l1ssCtl1", ctl1); w.put(' ');
++            w.key("l1ssEn", ctl1 & 0xfu); w.put(' ');
++            w.key("tcm", tcm); w.put(' ');
++            w.key("ltr12Thr", thr12); w.put(' ');
++            w.keyHex("l1ssCtl2", ctl2); w.put(' ');
++            w.key("tponCtl2", tponCtl2); w.put(' ');
++        } else {
++            w.str(d.err == RO_EL1SS ? "l1ss=oob " : "l1ss=none ");
++        }
++        if (d.ltrOff && d.err != RO_ELTR) {
++            w.keyHex("ltrOff", d.ltrOff, 4u); w.put(' ');
++            w.keyHex("ltrMaxLat", d.ltrMaxLat); w.put(' ');
++            w.keyHex("ltrSnoop", d.ltrMaxLat & 0xffffu, 4u); w.put(' ');
++            w.keyHex("ltrNoSnoop", (d.ltrMaxLat >> 16) & 0xffffu, 4u); w.put(' ');
++        } else {
++            w.str(d.err == RO_ELTR ? "ltrExt=oob " : "ltrExt=none ");
++        }
++    }
++    w.str("extErr="); w.str(roErrName(d.extErr));
++    w.put('}');
++}
++
++static inline uint32_t formatPcieRo(char *buf, uint32_t cap, const char *tag,
++                                    const PcieRoInfo &rp, const PcieRoInfo &ep,
++                                    uint32_t parfPmCtrl, bool parfValid) {
++    RoText w;
++    w.begin(buf, cap);
++    w.str("x1e_pcie_aspm_ro tag="); w.str(tag ? tag : "?"); w.str(" wrCnt=0 ");
++    formatRoDev(w, "rp", rp); w.put(' ');
++    formatRoDev(w, "ep", ep); w.put(' ');
++    w.str("parf{pmCtrl=");
++    if (parfValid) { w.str("0x"); w.hex(parfPmCtrl, 8u); }
++    else w.str("unavail");
++    w.str("}\n");
++    return w.finish();
++}
++
+ } // namespace linkpower
+diff --git a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+index b07fe90..2067047 100644
+--- a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
++++ b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+@@ -247,12 +247,14 @@ private:
+     int apst_states_ = 0;
+     bool apst_on_ = false;
+     uint64_t log_bytes_ = 0;
++    char asmro_[1024] = {};              // 0025 Stage 0: read-only PCIe ASPM diagnostic snapshot
+     static IOReturn powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
+ public:
+     static X1ENVMeBlock *instance() { return s_instance_; }
+     int setApst(bool on);
+     bool apstOn() const { return apst_on_; }
+     int describe(char *buf, size_t n);
++    const char *asmroText() const { return asmro_; }
+ private:
+     friend void x1e_klog_flush_now(void);
+     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
+@@ -542,8 +544,18 @@ static int ssdPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
+     b->describe(text, sizeof(text));
+     return SYSCTL_OUT(req, text, strlen(text) + 1);
+ }
++static int ssdAsmroSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (req->newptr) return EPERM;
++    X1ENVMeBlock *b = X1ENVMeBlock::instance();
++    if (!b) return ENXIO;
++    const char *t = b->asmroText();
++    if (!t || !t[0]) t = "x1e_pcie_aspm_ro tag=nvme wrCnt=0 err=not_captured\n";
++    return SYSCTL_OUT(req, t, strlen(t) + 1u);
++}
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_apst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, ssdApstSysctl, "I", "SSD APST sleep states: 0 off, 1 on");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, ssdPowerSysctl, "A", "SSD power facts");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_ro, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, ssdAsmroSysctl, "A", "SSD PCIe ASPM Stage0 read-only diagnostics (zero writes)");
+ 
+ bool
+ X1ENVMeBlock::adopt_controller()
+@@ -611,6 +623,18 @@ X1ENVMeBlock::adopt_controller()
+         goto out;
+     }
+ 
++    // 0025 Stage 0: read-only PCIe ASPM diagnostic snapshot (zero MMIO writes).
++    {
++        Mapping parf;
++        const bool parfOk = parf.map_io(0x01BF8000ULL, 0x2000u);
++        const uint32_t parfPm = parfOk ? parf.r32(0x20u) : 0u;
++        const linkpower::PcieRoInfo rpRo = linkpower::readPcieRo(rp, 0xF20u);
++        const linkpower::PcieRoInfo epRo = linkpower::readPcieRo(ssd, 0x1000u);
++        (void)linkpower::formatPcieRo(asmro_, (uint32_t)sizeof(asmro_), "nvme", rpRo, epRo, parfPm, parfOk);
++        IOLog("[x1e-nvme] %s", asmro_);
++        parf.release();
++    }
++
+     // Identify Controller
+     {
+         SQE c = {};
+@@ -983,6 +1007,7 @@ X1ENVMeBlock::start(IOService *provider)
+     registerPrioritySleepWakeInterest(&X1ENVMeBlock::powerInterest, this, nullptr);
+     sysctl_register_oid(&sysctl__debug_x1e_nvme_apst);
+     sysctl_register_oid(&sysctl__debug_x1e_nvme_power);
++    sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_ro);
+ 
+     OSDictionary *protocol = OSDictionary::withCapacity(2);
+     OSDictionary *device = OSDictionary::withCapacity(2);
+diff --git a/tools/stage1-kc/native-nvme/test_linkpower_host.cpp b/tools/stage1-kc/native-nvme/test_linkpower_host.cpp
+index 5f149ec..cea1d8f 100644
+--- a/tools/stage1-kc/native-nvme/test_linkpower_host.cpp
++++ b/tools/stage1-kc/native-nvme/test_linkpower_host.cpp
+@@ -9,8 +9,250 @@ using namespace linkpower;
+ static int bad = 0;
+ #define CK(c) do { if (!(c)) { bad++; printf("WRONG line %d: %s\n", __LINE__, #c); } } while (0)
+ 
++// ---- 0025 Stage 0 read-only PCIe ASPM fixtures (values mirror ubuntu-lspci-vv.txt) ----
++struct MockCfg {
++    uint32_t regs[0x1000 / 4] = {};
++    uint32_t limit = 0x1000u;
++    mutable uint32_t rdCnt = 0, wrCnt = 0;
++    uint32_t r32(uint32_t off) const {
++        if ((off & 3u) || off + 4u > limit || off + 4u > sizeof(regs)) {
++            printf("MockCfg OOB read off=%#x limit=%#x\n", off, limit);
++            abort();
++        }
++        ++rdCnt;
++        return regs[off / 4u];
++    }
++    void w32(uint32_t off, uint32_t v) { ++wrCnt; regs[off / 4u] = v; }
++};
++static constexpr uint32_t vidDid(uint32_t v, uint32_t d) { return (d << 16) | v; }
++static uint32_t lnkCapW(uint32_t speed, uint32_t width, bool l0s, bool l1, uint32_t l1lat, bool clkpm) {
++    return (speed & 0xfu) | ((width & 0x3fu) << 4) | (l0s ? 1u << 10 : 0u) | (l1 ? 1u << 11 : 0u) |
++           ((l1lat & 7u) << 15) | (clkpm ? 1u << 18 : 0u);
++}
++static uint32_t lnkStaW(uint32_t speed, uint32_t width, bool dl) {
++    return (speed & 0xfu) | ((width & 0x3fu) << 4) | (dl ? 1u << 13 : 0u);
++}
++static void putPciCap(MockCfg &m, uint32_t cap, uint32_t next, uint32_t lnkCap, uint32_t lnkCtl,
++                      uint32_t lnkSta, uint32_t devCap2, uint32_t devCtl2) {
++    m.regs[cap / 4u] = 0x10u | ((next & 0xfcu) << 8);
++    m.regs[(cap + 0x0cu) / 4u] = lnkCap;
++    m.regs[(cap + 0x10u) / 4u] = (lnkCtl & 0xffffu) | (lnkSta << 16);
++    m.regs[(cap + 0x24u) / 4u] = devCap2;
++    m.regs[(cap + 0x28u) / 4u] = devCtl2 & 0xffffu;
++}
++static void putExtCap(MockCfg &m, uint32_t off, uint32_t id, uint32_t next) {
++    m.regs[off / 4u] = (id & 0xffffu) | (1u << 16) | (next << 20);
++}
++static uint32_t l1ssCapW(uint32_t cm, uint32_t tponScale, uint32_t tponVal) {
++    return 0x1fu | ((cm & 0xffu) << 8) | ((tponScale & 3u) << 16) | ((tponVal & 0xffu) << 19);
++}
++static uint32_t l1ssCtl1W(uint32_t tcm, uint32_t ltrVal, uint32_t ltrScale) {
++    return 0x0fu | ((tcm & 0xffu) << 8) | ((ltrVal & 0x3ffu) << 20) | ((ltrScale & 7u) << 29);
++}
++static uint32_t l1ssCtl2W(uint32_t tpon) { return tpon & 0xffu; }
++static void putL1ss(MockCfg &m, uint32_t off, uint32_t cap, uint32_t ctl1, uint32_t ctl2) {
++    m.regs[(off + 4u) / 4u] = cap;
++    m.regs[(off + 8u) / 4u] = ctl1;
++    m.regs[(off + 12u) / 4u] = ctl2;
++}
++static MockCfg makeWifiRp() {
++    MockCfg m; m.limit = 0xF1Du;
++    m.regs[0] = vidDid(0x17cb, 0x0100); m.regs[1] = 0x00100000u; m.regs[0x34u / 4u] = 0x70u;
++    putPciCap(m, 0x70u, 0, lnkCapW(3, 2, false, true, 3, false), 0x000a, lnkStaW(3, 2, true), 0x800, 0x400);
++    putExtCap(m, 0x100u, 0x0001, 0x148u); putExtCap(m, 0x148u, 0x0019, 0x168u);
++    putExtCap(m, 0x168u, 0x0017, 0x1fcu); putExtCap(m, 0x1fcu, 0x001e, 0u);
++    putL1ss(m, 0x1fcu, l1ssCapW(70, 0, 0), l1ssCtl1W(70, 75, 2), l1ssCtl2W(0));
++    return m;
++}
++static MockCfg makeWifiEp() {
++    MockCfg m; m.limit = 0x1000u;
++    m.regs[0] = vidDid(0x17cb, 0x1107); m.regs[1] = 0x00100000u; m.regs[0x34u / 4u] = 0x70u;
++    putPciCap(m, 0x70u, 0, lnkCapW(3, 2, true, true, 6, false), 0x000a, lnkStaW(3, 2, false), 0x800, 0x400);
++    putExtCap(m, 0x100u, 0x0001, 0x148u); putExtCap(m, 0x148u, 0x0019, 0x158u);
++    putExtCap(m, 0x158u, 0x0017, 0x1e4u); putExtCap(m, 0x1e4u, 0x0018, 0x1ecu);
++    m.regs[0x1e8u / 4u] = 0u; // LTR max snoop/no-snoop = 0ns
++    putExtCap(m, 0x1ecu, 0x001e, 0u);
++    putL1ss(m, 0x1ecu, l1ssCapW(70, 0, 0), l1ssCtl1W(0, 75, 2), l1ssCtl2W(0));
++    return m;
++}
++static MockCfg makeSsdRp() {
++    MockCfg m; m.limit = 0xF20u;
++    m.regs[0] = vidDid(0x17cb, 0x0106); m.regs[1] = 0x00100000u; m.regs[0x34u / 4u] = 0x70u;
++    putPciCap(m, 0x70u, 0, lnkCapW(4, 4, false, true, 6, false), 0x000a, lnkStaW(4, 4, true), 0x800, 0x400);
++    putExtCap(m, 0x100u, 0x0001, 0x148u); putExtCap(m, 0x148u, 0x0019, 0x168u);
++    putExtCap(m, 0x168u, 0x0026, 0x18cu); putExtCap(m, 0x18cu, 0x0027, 0x1a4u);
++    putExtCap(m, 0x1a4u, 0x0017, 0x238u); putExtCap(m, 0x238u, 0x001e, 0u);
++    putL1ss(m, 0x238u, l1ssCapW(70, 0, 0), l1ssCtl1W(70, 124, 2), l1ssCtl2W(50));
++    return m;
++}
++static MockCfg makeSsdEp() {
++    MockCfg m; m.limit = 0x1000u;
++    m.regs[0] = vidDid(0x2646, 0x5021); m.regs[1] = 0x00100000u; m.regs[0x34u / 4u] = 0x80u;
++    putPciCap(m, 0x80u, 0, lnkCapW(4, 4, false, true, 7, false), 0x000a, lnkStaW(4, 4, false), 0x800, 0x400);
++    putExtCap(m, 0x100u, 0x0018, 0x110u); m.regs[0x104u / 4u] = 0u;
++    putExtCap(m, 0x110u, 0x001e, 0x128u);
++    putL1ss(m, 0x110u, l1ssCapW(10, 0, 50), l1ssCtl1W(0, 124, 2), l1ssCtl2W(50));
++    putExtCap(m, 0x128u, 0x000e, 0x1e0u); putExtCap(m, 0x1e0u, 0x0025, 0x200u);
++    putExtCap(m, 0x200u, 0x0001, 0x300u); putExtCap(m, 0x300u, 0x0019, 0x340u);
++    putExtCap(m, 0x340u, 0x0026, 0x378u); putExtCap(m, 0x378u, 0x0027, 0u);
++    return m;
++}
++
++static void testPcieAsmroRo()
++{
++    MockCfg wr = makeWifiRp(), we = makeWifiEp(), sr = makeSsdRp(), se = makeSsdEp();
++    const PcieRoInfo wrp = readPcieRo(wr, 0xF1Du);
++    const PcieRoInfo wep = readPcieRo(we, 0x1000u);
++    const PcieRoInfo srp = readPcieRo(sr, 0xF20u);
++    const PcieRoInfo sep = readPcieRo(se, 0x1000u);
++
++    CK(wrp.err == RO_OK && wrp.pcieCap == 0x70u && wrp.l1ssOff == 0x1fcu && wrp.ltrOff == 0u);
++    CK(((wrp.lnkCap >> 18) & 1u) == 0u);
++    CK(((wrp.lnkCap >> 15) & 7u) == 3u);
++    CK((wrp.lnkCtlSta & 3u) == 2u && (((wrp.lnkCtlSta >> 16) >> 13) & 1u) == 1u);
++    CK(((wrp.devCap2 >> 11) & 1u) == 1u && ((wrp.devCtl2Sta2 >> 10) & 1u) == 1u);
++    CK(((wrp.l1ssCtl1 >> 8) & 0xffu) == 70u);
++    CK((wrp.l1ssCtl2 & 0xffu) == 0u);
++    CK(wep.err == RO_OK && wep.pcieCap == 0x70u && wep.ltrOff == 0x1e4u && wep.l1ssOff == 0x1ecu);
++    CK(((wep.lnkCap >> 15) & 7u) == 6u && ((wep.lnkCtlSta >> 16) & 0x2000u) == 0u);
++    CK(((wep.ltrMaxLat & 0xffffu) == 0u) && (((wep.ltrMaxLat >> 16) & 0xffffu) == 0u));
++    CK(srp.err == RO_OK && srp.pcieCap == 0x70u && srp.l1ssOff == 0x238u && srp.ltrOff == 0u);
++    CK(((srp.lnkCap >> 15) & 7u) == 6u && ((srp.lnkCtlSta >> 16) & 0x2000u) != 0u);
++    CK(((srp.l1ssCap >> 16) & 3u) == 0u && ((srp.l1ssCap >> 19) & 0xffu) == 0u); // RP cap PortTPowerOn=0us
++    CK((srp.l1ssCtl2 & 0xffu) == 50u); // RP Ctl2 T_PwrOn=50us (lspci mismatch)
++    CK(sep.err == RO_OK && sep.pcieCap == 0x80u && sep.ltrOff == 0x100u && sep.l1ssOff == 0x110u);
++    CK(((sep.lnkCap >> 15) & 7u) == 7u); // Kingston L1 Exit Latency unlimited
++    CK(((sep.lnkCap >> 18) & 1u) == 0u); // ClockPM-
++    CK(((sep.l1ssCap >> 19) & 0xffu) == 50u && (sep.l1ssCtl2 & 0xffu) == 50u);
++    CK(wr.wrCnt == 0u && we.wrCnt == 0u && sr.wrCnt == 0u && se.wrCnt == 0u);
++
++    char t[1024];
++    uint32_t n = formatPcieRo(t, sizeof(t), "wifi", wrp, wep, 0x20u, true);
++    CK(n == (uint32_t)strlen(t) && n > 0u && n < sizeof(t));
++    CK(strstr(t, "x1e_pcie_aspm_ro tag=wifi wrCnt=0 ") != nullptr);
++    CK(strstr(t, "rp{err=ok ") != nullptr);
++    CK(strstr(t, "l1ExitLat=3(<=8us)") != nullptr);
++    CK(strstr(t, "clkpm=0") != nullptr);
++    CK(strstr(t, "l1ssOff=0x01fc") != nullptr);
++    CK(strstr(t, "tcm=70") != nullptr);
++    CK(strstr(t, "tcm=0") != nullptr);
++    CK(strstr(t, "ltr12Thr=76800") != nullptr);
++    CK(strstr(t, "tponCtl2=0") != nullptr);
++    CK(strstr(t, "ltrOff=0x01e4") != nullptr);
++    CK(strstr(t, "ltrExt=none") != nullptr); // WiFi RP has no LTR ext cap
++    CK(strstr(t, "parf{pmCtrl=0x00000020}") != nullptr);
++
++    n = formatPcieRo(t, sizeof(t), "nvme", srp, sep, 0x0u, false);
++    CK(n == (uint32_t)strlen(t) && n > 0u && n < sizeof(t));
++    CK(strstr(t, "x1e_pcie_aspm_ro tag=nvme wrCnt=0 ") != nullptr);
++    CK(strstr(t, "l1ExitLat=7(unlimited)") != nullptr);
++    CK(strstr(t, "tponCap=50") != nullptr);
++    CK(strstr(t, "tponCtl2=50") != nullptr);
++    CK(strstr(t, "ltr12Thr=126976") != nullptr);
++    CK(strstr(t, "l1ssOff=0x0238") != nullptr);
++    CK(strstr(t, "l1ssOff=0x0110") != nullptr);
++    CK(strstr(t, "ltrOff=0x0100") != nullptr);
++    CK(strstr(t, "ltrMaxLat=0x00000000") != nullptr);
++    CK(strstr(t, "parf{pmCtrl=unavail}") != nullptr);
++    CK(wr.wrCnt == 0u && we.wrCnt == 0u && sr.wrCnt == 0u && se.wrCnt == 0u);
++
++    // Output buffer must truncate safely and never overrun the guard bytes.
++    struct { char b[24]; char guard[8]; } g = {};
++    memset(g.guard, 0x5a, sizeof(g.guard));
++    const uint32_t tn = formatPcieRo(g.b, sizeof(g.b), "wifi", wrp, wep, 0x20u, true);
++    CK(tn == sizeof(g.b) - 1u && strlen(g.b) == sizeof(g.b) - 1u);
++    for (unsigned i = 0; i < sizeof(g.guard); ++i) CK((unsigned char)g.guard[i] == 0x5au);
++
++    puts("pcie aspm ro lspci fixtures + write-count-zero PASS");
++}
++
++static void testPcieAsmroMalformed()
++{
++    {   // limit too small: no read at all
++        MockCfg m; m.limit = 0x20u; m.regs[0] = vidDid(1, 2);
++        const PcieRoInfo r = readPcieRo(m, 0x20u);
++        CK(r.err == RO_ELIMIT && m.rdCnt == 0u && m.wrCnt == 0u);
++    }
++    {   // invalid vendor/device ID
++        MockCfg m; m.limit = 0x40u; m.regs[0] = 0xffffffffu;
++        const PcieRoInfo r = readPcieRo(m, 0x40u);
++        CK(r.err == RO_EVID && m.rdCnt <= 2u && m.wrCnt == 0u);
++    }
++    {   // no capability-list bit
++        MockCfg m; m.limit = 0x1000u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0u;
++        const PcieRoInfo r = readPcieRo(m, 0x1000u);
++        CK(r.err == RO_ENOCAP && m.rdCnt <= 3u && m.wrCnt == 0u);
++    }
++    {   // standard capability cycle 0x40 -> 0x40
++        MockCfg m; m.limit = 0x1000u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x40u; m.regs[0x40u / 4u] = 0x01u | (0x40u << 8);
++        const PcieRoInfo r = readPcieRo(m, 0x1000u);
++        CK(r.err == RO_ECYCLE && m.rdCnt < 16u && m.wrCnt == 0u);
++    }
++    {   // standard capability pointer 0xfc would cross the current DBI/config limit 0xfe
++        MockCfg m; m.limit = 0xfeu; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0xfcu;
++        const PcieRoInfo r = readPcieRo(m, 0xfeu);
++        CK(r.err == RO_EOOB && m.rdCnt <= 6u && m.wrCnt == 0u);
++    }
++    {   // PCIe cap found but full PCIe v2 block does not fit the limit
++        MockCfg m; m.limit = 0x80u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x70u; m.regs[0x70u / 4u] = 0x10u;
++        const PcieRoInfo r = readPcieRo(m, 0x80u);
++        CK(r.err == RO_EPCIEOOB && m.wrCnt == 0u);
++    }
++    {   // extended capability cycle 0x100 -> 0x100
++        MockCfg m; m.limit = 0x1000u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x70u;
++        putPciCap(m, 0x70u, 0, lnkCapW(3, 2, false, true, 6, false), 0x2, lnkStaW(3, 2, true), 0x800, 0x400);
++        putExtCap(m, 0x100u, 0x0001, 0x100u);
++        const PcieRoInfo r = readPcieRo(m, 0x1000u);
++        CK(r.err == RO_OK && r.extErr == RO_ECYCLE && r.l1ssOff == 0u && r.ltrOff == 0u && m.wrCnt == 0u);
++    }
++    {   // extended capability pointer beyond limit
++        MockCfg m; m.limit = 0x200u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x70u;
++        putPciCap(m, 0x70u, 0, lnkCapW(3, 2, false, true, 6, false), 0x2, lnkStaW(3, 2, true), 0x800, 0x400);
++        putExtCap(m, 0x100u, 0x0001, 0x200u);
++        const PcieRoInfo r = readPcieRo(m, 0x200u);
++        CK(r.err == RO_OK && r.extErr == RO_EOOB && r.l1ssOff == 0u && r.ltrOff == 0u && m.wrCnt == 0u);
++    }
++    {   // L1SS capability header found at limit-6: fields would cross the DBI limit
++        MockCfg m; m.limit = 0x10cu; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x70u;
++        putPciCap(m, 0x70u, 0, lnkCapW(3, 2, false, true, 3, false), 0x2, lnkStaW(3, 2, true), 0x800, 0x400);
++        putExtCap(m, 0x100u, 0x001eu, 0u);
++        const PcieRoInfo r = readPcieRo(m, 0x10cu);
++        CK(r.err == RO_EL1SS && r.l1ssOff == 0x100u && m.wrCnt == 0u);
++        char t[1024]; formatPcieRo(t, sizeof(t), "wifi", r, r, 0, false);
++        CK(strstr(t, "l1ss=oob") != nullptr);
++    }
++    {   // LTR capability header found but its 8-byte block would cross the limit
++        MockCfg m; m.limit = 0x106u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x70u;
++        putPciCap(m, 0x70u, 0, lnkCapW(3, 2, false, true, 3, false), 0x2, lnkStaW(3, 2, true), 0x800, 0x400);
++        putExtCap(m, 0x100u, 0x0018u, 0u);
++        const PcieRoInfo r = readPcieRo(m, 0x106u);
++        CK(r.err == RO_ELTR && r.ltrOff == 0x100u && m.wrCnt == 0u);
++        char t[1024]; formatPcieRo(t, sizeof(t), "nvme", r, r, 0, false);
++        CK(strstr(t, "ltrExt=oob") != nullptr);
++    }
++    {   // no extended capabilities: valid basic PCIe data, l1ss/ltr absent, still zero writes
++        MockCfg m; m.limit = 0x1000u; m.regs[0] = vidDid(1, 2); m.regs[1] = 0x00100000u;
++        m.regs[0x34u / 4u] = 0x70u;
++        putPciCap(m, 0x70u, 0, lnkCapW(3, 2, false, true, 3, false), 0x2, lnkStaW(3, 2, true), 0x800, 0x400);
++        const PcieRoInfo r = readPcieRo(m, 0x1000u);
++        CK(r.err == RO_OK && r.extErr == RO_OK && r.l1ssOff == 0u && r.ltrOff == 0u && m.wrCnt == 0u);
++        char t[1024]; formatPcieRo(t, sizeof(t), "test", r, r, 0, false);
++        CK(strstr(t, "l1ss=none") != nullptr && strstr(t, "ltrExt=none") != nullptr);
++    }
++    puts("pcie aspm ro malformed/cycle/oob/truncation PASS");
++}
++
+ int main()
+ {
++    testPcieAsmroRo();
++    testPcieAsmroMalformed();
+     {   // Identify Controller with no APST support / bad NPSS
+         uint8_t id[4096] = {};
+         uint64_t t[32];
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index a2d3fe5..fbcad92 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -78,6 +78,7 @@ int nw_wifi_power_save_state(void);
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include "../native-display/X1EPlatformShared.h"  // 0024 Tier-B: battery-saver link for Wi-Fi PS
+ #include "../native-display/X1ESaver.h" // pure x1e_saver::transition() only; the KERNEL state/OID is compiled solely in X1EGopDisplay.cpp
++#include "../native-nvme/X1ELinkPower.h" // 0025 Stage 0: pure read-only PCIe ASPM snapshot helpers (zero writes)
+ 
+ #include <libkern/c++/OSData.h>
+ 
+@@ -544,6 +545,21 @@ void *bMapPhys(uint64_t pa, size_t n)
+ }
+ 
+ Map gParf;
++static char gPcieAsmroText[1024] = {};
++static volatile uint32_t gPcieAsmroLen = 0; // includes trailing NUL
++static void capturePcieAsmro()
++{
++    const linkpower::PcieRoInfo rp = linkpower::readPcieRo(gDbi, 0xF1Du);
++    const linkpower::PcieRoInfo ep = linkpower::readPcieRo(gCfg, 0x1000u);
++    const uint32_t pm = gParf.r32(0x20u);
++    char tmp[1024];
++    const uint32_t len = linkpower::formatPcieRo(tmp, (uint32_t)sizeof(tmp), "wifi", rp, ep, pm, true);
++    const uint32_t n = len < sizeof(gPcieAsmroText) - 1u ? len : (uint32_t)sizeof(gPcieAsmroText) - 1u;
++    memcpy(gPcieAsmroText, tmp, n);
++    gPcieAsmroText[n] = '\0';
++    __atomic_store_n(&gPcieAsmroLen, n + 1u, __ATOMIC_RELEASE);
++    xlog("[x1e-wifi] pcie_aspm_ro: %s", gPcieAsmroText);
++}
+ uint32_t gLastLnk = 0, gLastLtssm = 0;
+ uint64_t gLinkChecks = 0;
+ void linkWatch(const char *where)
+@@ -674,6 +690,7 @@ bool hwSetup()
+         xlog("link down or not WCN7850; giving up\n");
+         return false;
+     }
++    capturePcieAsmro(); // 0025 Stage 0: read-only snapshot, zero MMIO writes
+     // iATU ob0 = MEM identity window (W3 verified)
+     if (!(gAtu.r32(0x4) & 0x80000000u)) {
+         gAtu.w32(0x8, uint32_t(kMemWinBase));
+@@ -1299,6 +1316,18 @@ int wifiPowerText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+     snprintf(t, sizeof(t), "ps=%d/%d", gWantPs, nw_wifi_power_save_state());
+     return SYSCTL_OUT(req, t, strlen(t) + 1);
+ }
++int wifiAsmroSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (req->newptr) return EPERM;
++    const uint32_t len = __atomic_load_n(&gPcieAsmroLen, __ATOMIC_ACQUIRE);
++    if (len == 0u) {
++        const char *missing = "x1e_pcie_aspm_ro tag=wifi wrCnt=0 err=not_captured\n";
++        return SYSCTL_OUT(req, missing, strlen(missing) + 1u);
++    }
++    return SYSCTL_OUT(req, gPcieAsmroText, len);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm_ro, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiAsmroSysctl, "A", "Wi-Fi PCIe ASPM Stage0 read-only diagnostics (zero writes)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   const_cast<int *>(&gWantPs), 1, wifiPowerSysctl, "I", "Wi-Fi station power save: 0 off, 1 on");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+@@ -1416,6 +1445,7 @@ void bsdServicesStart()
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_power);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_ro);
+     x1e_wifi_awdl_register_sysctl();
+     const uint8_t *d;
+     size_t n;

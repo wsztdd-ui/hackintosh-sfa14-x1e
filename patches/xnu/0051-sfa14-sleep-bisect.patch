@@ -1,0 +1,256 @@
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index 658630b..6ecc740 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -613,12 +613,113 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 	}
+ }
+ 
++/* SFA14: one writer, system sleep thread. Volatile RAM only while parked. */
++static uint32_t x1e_diag_stage;
++static volatile struct {
++	uint64_t at;
++	uint32_t tag, parked, frozen, ctl, hppir, daif;
++} x1e_diag_trace[24];
++static uint32_t x1e_diag_count;
++
++static void
++x1e_diag_mark(uint32_t tag)
++{
++	if (!x1e_diag_stage || x1e_diag_count >= 24u) {
++		return;
++	}
++	const uint32_t i = x1e_diag_count;
++	x1e_diag_trace[i].at = x1e_cntvct();
++	x1e_diag_trace[i].parked = os_atomic_load(&x1e_parked, acquire);
++	x1e_diag_trace[i].frozen = os_atomic_load(&x1e_frozen_ack, acquire);
++	x1e_diag_trace[i].ctl = (uint32_t)__builtin_arm_rsr64("CNTV_CTL_EL0");
++	x1e_diag_trace[i].hppir = (uint32_t)__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu;
++	x1e_diag_trace[i].daif = (uint32_t)__builtin_arm_rsr64("DAIF");
++	x1e_diag_trace[i].tag = tag;
++	x1e_diag_count = i + 1u;
++}
++
++static void
++x1e_diag_dump(void)
++{
++	for (uint32_t i = 0; i < x1e_diag_count; ++i) {
++		printf("[x1e-bisect] stage=%u tag=%u t=%llu parked=%#x frozen=%#x ctl=%#x hppir=%u daif=%#x\n",
++		    x1e_diag_stage, x1e_diag_trace[i].tag, (unsigned long long)x1e_diag_trace[i].at,
++		    x1e_diag_trace[i].parked, x1e_diag_trace[i].frozen, x1e_diag_trace[i].ctl,
++		    x1e_diag_trace[i].hppir, x1e_diag_trace[i].daif);
++	}
++}
++
++/* Never acknowledge an interrupt here. The normal return path restores the timer. */
++static int
++x1e_diag_probe(uint64_t frq)
++{
++	if (x1e_diag_stage == 3u) {
++		const uint64_t t = x1e_cntvct();
++		for (uint32_t spins = 0; spins < 32000000u; ++spins) {
++			if (x1e_cntvct() - t >= frq / 10u) {
++				x1e_diag_mark(31);
++				return X1E_WAKE_TIMER;
++			}
++		}
++		x1e_diag_mark(32);
++		return X1E_WAKE_ABORTED;
++	}
++	if (x1e_diag_stage != 4u || (__builtin_arm_rsr64("DAIF") & 0x80u) == 0u) {
++		x1e_diag_mark(40);
++		return X1E_WAKE_ABORTED;
++	}
++	/* Verify delivery all the way to HPPIR1, not just IMASK=0. */
++	x1e_timer_in(frq / 1000u);
++	x1e_diag_mark(41);
++	const uint64_t start = x1e_cntvct();
++	for (uint32_t spins = 0; spins < 1000000u && x1e_cntvct() - start < frq / 100u; ++spins) {
++		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) != 5u ||
++		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) != X1E_INTID_VTIMER) {
++			continue;
++		}
++		x1e_diag_mark(42);
++		x1e_timer_in(frq / 100u);
++		x1e_diag_mark(43);
++		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) != 1u ||
++		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) != 1023u) {
++			x1e_diag_mark(44);
++			return X1E_WAKE_ABORTED;
++		}
++		__builtin_arm_dsb(DSB_SY);
++		__builtin_arm_wfi();
++		__builtin_arm_isb(ISB_SY);
++		x1e_diag_mark(45);
++		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) == 5u &&
++		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) == X1E_INTID_VTIMER) {
++			return X1E_WAKE_TIMER;
++		}
++		x1e_diag_mark(46);
++		return X1E_WAKE_ABORTED;
++	}
++	x1e_diag_mark(47);
++	return X1E_WAKE_ABORTED;
++}
++
++
+ int
+ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ {
+ 	if (!x1e_sleep_enabled()) {
+ 		return X1E_WAKE_ABORTED;
+ 	}
++	if (x1e_diag_stage) {
++		x1e_diag_count = 0;
++		printf("[x1e-bisect] stage=%u after PreSleep frq=%llu\n", x1e_diag_stage,
++		    (unsigned long long)__builtin_arm_rsr64("CNTFRQ_EL0"));
++		x1e_diag_mark(1);
++		if (x1e_diag_stage == 1u || x1e_diag_stage > 4u ||
++		    __builtin_arm_rsr64("CNTFRQ_EL0") < 1000u) {
++			x1e_sleep_aborts++;
++			x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
++			x1e_diag_dump();
++			return X1E_WAKE_ABORTED;
++		}
++	}
+ 	x1e_s2idle_hw_setup();
+ 	x1e_park_setup();
+ 
+@@ -627,14 +728,15 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	const int boot = cpu_number();
+ 	const uint32_t n = ++x1e_sleep_count;
+ 
+-	int lid_base = x1e_read_tlmm_io(x1e_gpio92);
+-	int kbd_base = x1e_read_tlmm_io(x1e_gpio67);
+-	int tpad_base = x1e_read_tlmm_io(x1e_gpio3);
++	int lid_base = x1e_diag_stage ? -1 : x1e_read_tlmm_io(x1e_gpio92);
++	int kbd_base = x1e_diag_stage ? -1 : x1e_read_tlmm_io(x1e_gpio67);
++	int tpad_base = x1e_diag_stage ? -1 : x1e_read_tlmm_io(x1e_gpio3);
+ 
+ 	printf("[x1e-sleep] suspend %u enter (lid=%d kbd=%d tpad=%d max_s=%u poll=%u ms)\n",
+ 	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
+ 	x1e_gwdt_arm_for_sleep();
+ 
++	x1e_diag_mark(2);
+ 	/* 1. Park secondary CPUs */
+ 	uint32_t want = 0u;
+ 	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+@@ -665,6 +767,7 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		delay(50);
+ 	}
+ 
++	x1e_diag_mark(3);
+ 	/* 2. Freeze interrupts on boot CPU and handshake secondary CPUs */
+ 	disable_preemption();
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+@@ -681,6 +784,10 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 			}
+ 		}
+ 	}
++	x1e_diag_mark(4);
++	if (abort_why == NULL && x1e_diag_stage == 2u) {
++		abort_why = "diag freeze complete";
++	}
+ 	if (abort_why != NULL) {
+ 		x1e_park_frozen = 0u;
+ 		x1e_park_release = 1u;
+@@ -696,6 +803,10 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		}
+ 		x1e_sleep_aborts++;
+ 		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
++		if (x1e_diag_stage) {
++			x1e_diag_mark(5);
++			x1e_diag_dump();
++		}
+ 		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
+ 		thread_bind(prev);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -703,19 +814,37 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		return X1E_WAKE_ABORTED;
+ 	}
+ 
++	x1e_diag_mark(6);
+ 	if (quiesce != NULL) {
+ 		quiesce();
+ 	}
+ 
++	x1e_diag_mark(7);
++	const uint64_t saved_cval = x1e_diag_stage == 4u ? __builtin_arm_rsr64("CNTV_CVAL_EL0") : 0;
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+ 	const uint64_t cnt0 = x1e_cntvct();
+ 
+ 	/* 3. Low-power poll loop on boot CPU */
+ 	bool ipi = false;
+-	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
++	int reason = x1e_diag_stage ? x1e_diag_probe(frq) :
++	    x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 
++	if (x1e_diag_stage) {
++		x1e_sleep_last_polls = 0;
++		x1e_sleep_last_irq = 1023u;
++		if (reason == X1E_WAKE_ABORTED) {
++			x1e_sleep_aborts++;
++		}
++		if (x1e_diag_stage == 4u) {
++			__builtin_arm_wsr64("CNTV_CTL_EL0", 0);
++			__builtin_arm_isb(ISB_SY);
++			__builtin_arm_wsr64("CNTV_CVAL_EL0", saved_cval);
++			__builtin_arm_isb(ISB_SY);
++		}
++		x1e_diag_mark(8);
++	}
+ 	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+@@ -730,10 +859,12 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	commpage_update_timebase();
+ 	x1e_slept_pending = true;
+ 
++	x1e_diag_mark(9);
+ 	if (active != NULL) {
+ 		active();
+ 	}
+ 
++	x1e_diag_mark(10);
+ 	/* 5. Release parked secondary CPUs */
+ 	x1e_park_frozen = 0u;
+ 	x1e_park_release = 1u;
+@@ -748,6 +879,7 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		}
+ 	}
+ 
++	x1e_diag_mark(11);
+ 	timer_resync_deadlines();
+ 	ClearIdlePop(FALSE);
+ 	x1e_masked_forget();
+@@ -756,6 +888,10 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ #endif
+ 	ml_set_interrupts_enabled(istate);
+ 	enable_preemption();
++	if (x1e_diag_stage) {
++		x1e_diag_mark(12);
++		x1e_diag_dump();
++	}
+ 	if (ipi) {
+ 		(void)cpu_signal(getCpuDatap(), SIGPnop, NULL, NULL);
+ 	}
+@@ -833,6 +969,7 @@ x1e_sleep_format(char *buf, size_t len)
+ static void
+ x1e_sleep_init(void)
+ {
++	PE_parse_boot_argn("x1e-sleep-stage", &x1e_diag_stage, sizeof(x1e_diag_stage));
+ 	uint32_t on = 0u;
+ 	if (PE_parse_boot_argn("x1e-sleep", &on, sizeof(on)) && on != 0u) {
+ 		os_atomic_store(&x1e_sleep_on, 1, release);
+@@ -853,6 +990,9 @@ x1e_sleep_init(void)
+ 	x1e_wdt_call = thread_call_allocate_with_options(
+ 	    x1e_gwdt_post_wake_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
+ 
++	if (x1e_diag_stage) {
++		printf("[x1e-bisect] boot stage=%u\n", x1e_diag_stage);
++	}
+ 	printf("[x1e-sleep] init: enable=%d poll=%u ms max_s=%u kbd=%u wdt=%u\n",
+ 	    x1e_sleep_enabled() ? 1 : 0, x1e_sleep_poll_ms,
+ 	    os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_kbd_wake, x1e_sleep_wdt_en);

@@ -1,0 +1,524 @@
+diff --git a/tools/stage1-kc/native-display/X1EExternalDisplay.h b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+index 194fdce..791cfb2 100644
+--- a/tools/stage1-kc/native-display/X1EExternalDisplay.h
++++ b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "X1EExternalMode.h"
+ 
+ bool XnuDisplay::createExternalHead(IOService *provider)
+ {
+@@ -32,6 +33,8 @@ bool XnuDisplay::startExternalHead(IOService *provider)
+ {
+     fVideo = fPanel->fVideo;
+     fVideo.v_baseAddr = 0;
++    // Offline placeholders until externalLinkGated() adopts the live mode (2560x1440 SKY 28U1 or 2560x1600
++    // CYS 28U1) and calls createDisplayAttributes() again before hotPlug_notify(1).
+     fVideo.v_width = fRenderWidth = fPanelWidth = 2560u;
+     fVideo.v_height = fRenderHeight = fPanelHeight = 1600u;
+     fVideo.v_rowBytes = fRenderWidth * 4u;
+@@ -96,6 +99,8 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
+     auto *link = static_cast<x1e_typec_dp::Dp0State *>(state);
+     if (!display->fPanel) return kIOReturnBadArgument;
+     if (!link) {
++        display->fExternalWidth = display->fExternalHeight = 0;
++        display->fDpuScaledW = display->fDpuScaledH = 0;
+         __atomic_store_n(&display->fExternalOnline, 0u, __ATOMIC_RELEASE);
+         display->setExternalVsync(false);
+         __atomic_store_n(&display->fExternalIrqBit, 0u, __ATOMIC_RELEASE);
+@@ -107,8 +112,33 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
+     }
+     const auto &mode = link->mode;
+     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
+-    if (!total || mode.hdisplay != 2560u || mode.vdisplay != 1600u ||
++    if (!total || !x1e_extmode::modeSupported(mode.hdisplay, mode.vdisplay) ||
+         !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
++    // Adopt the active mode's geometry before publishing attributes: createDisplayAttributes, the VBL beam
++    // lock, the cursor scaling and the slot/aspect checks all read these fields.
++    display->fVideo.v_width = mode.hdisplay;
++    display->fVideo.v_height = mode.vdisplay;
++    display->fRenderWidth = mode.hdisplay;
++    display->fRenderHeight = mode.vdisplay;
++    display->fPanelWidth = mode.hdisplay;
++    display->fPanelHeight = mode.vdisplay;
++    display->fVideo.v_rowBytes = mode.hdisplay * 4u;
++    display->fExternalWidth = display->fExternalHeight = 0;   // re-apply the VIG_2/VIG_3 geometry on the next flip
++    display->fDpuScaledW = display->fDpuScaledH = 0;
++    // Publish the sink's own identity and physical size from its EDID (CYS 0xbc5a stays the fallback).
++    const bool hasMfg = link->edidSum.mfg[0] && link->edidSum.mfg[1] && link->edidSum.mfg[2];
++    strlcpy(display->fExtMfg, hasMfg ? link->edidSum.mfg : "CYS", sizeof(display->fExtMfg));
++    display->fExtProduct = link->edidSum.product ? link->edidSum.product : 0xbc5au;
++    strlcpy(display->fExtName, link->edidSum.monitorName[0] ? link->edidSum.monitorName : "TYPEC",
++            sizeof(display->fExtName));
++    uint32_t widthCm = 0, heightCm = 0;
++    if (x1e_extmode::edidSizeCm(link->edid, link->edidLen, widthCm, heightCm)) {
++        display->fExtWidthMm = widthCm * 10u;
++        display->fExtHeightMm = heightCm * 10u;
++    } else {
++        display->fExtWidthMm = 344u;
++        display->fExtHeightMm = 220u;
++    }
+     display->fDpuIntfOff = link->hardware().intfBase();
+     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
+     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
+@@ -117,13 +147,19 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
+     if (!display->createDisplayAttributes()) return kIOReturnError;
+     display->setProperty("IODisplayEDID", link->edid, link->edidLen);
+     display->setProperty("X1EExternalOnline", true);
++    char summary[64];
++    snprintf(summary, sizeof(summary), "%ux%u@%u link=%u.%ux%u", unsigned(mode.hdisplay), unsigned(mode.vdisplay),
++             display->fRefreshHz, unsigned(link->linkMbps / 1000u), unsigned((link->linkMbps % 1000u) / 100u),
++             unsigned(link->linkLanes));
++    display->setProperty("X1EExternalMode", summary);
+     __atomic_store_n(&display->fExternalOnline, 1u, __ATOMIC_RELEASE);
+     __atomic_store_n(&display->fExternalIrqBit, link->hardware().underrun << 1u, __ATOMIC_RELEASE);
+     display->setExternalVsync(true);
+     display->scheduleNextVBL();
+     display->hotPlug_notify(1);
+-    IOLog("X1EExternal: hotplug port=%u rate=%u timings=%u\n", link->portIndex, display->fRefreshHz,
+-          display->fTimingCount);
++    IOLog("X1EExternal: hotplug port=%u mode=%ux%u rate=%u link=%u.%ux%u timings=%u\n", link->portIndex,
++          unsigned(mode.hdisplay), unsigned(mode.vdisplay), display->fRefreshHz, unsigned(link->linkMbps / 1000u),
++          unsigned((link->linkMbps % 1000u) / 100u), unsigned(link->linkLanes), display->fTimingCount);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -147,6 +183,9 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
+     if (!link || !fPanel || !__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) ||
+         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
+     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
++    // Rate switching stays restricted to HBR2 x4 (the validated CYS 120/144 Hz modes). An HBR1 x4 static desktop
++    // publishes the active 60 Hz mode only (ExternalTimings without fast modes), so set_digital_out_mode never
++    // asks for another rate and this check does not touch it.
+     auto connected = [&]() {
+         return link->pipeActive && link->linkTrained && link->linkMbps == 5400u && link->linkLanes == 4u &&
+                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
+@@ -259,7 +298,9 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
+     if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
+         return false;
+     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
+-        if (!dpuExternalGeometry(fDpuMdp, options, width, height)) return false;
++        x1e_extmode::GeometryPlan plan{};
++        if (!x1e_extmode::geometryPlan(width, height, fPanelWidth, fPanelHeight, plan) ||
++            !x1e_extmode::programGeometry(fDpuMdp, options, plan)) return false;
+         fExternalWidth = width;
+         fExternalHeight = height;
+         dpuExternalCursorLayer(fDpuMdp, options, false);
+diff --git a/tools/stage1-kc/native-display/X1EExternalMode.h b/tools/stage1-kc/native-display/X1EExternalMode.h
+new file mode 100644
+index 0000000..775cf2e
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EExternalMode.h
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Pure helpers for the separate DP0 display (x1e-ext=1): which EDID sinks and modes the extended-desktop
++// path accepts, the VIG_2/VIG_3 split geometry and the EDID physical size. Only code reached from
++// X1EExternalDisplay.h / fPanel != nullptr uses this; host-tested by test_external_mode_host.cpp.
++#pragma once
++#include <stdint.h>
++#include "X1ETypecDp.h"
++
++namespace x1e_extmode {
++
++// Extended desktops are validated on the CYS 28U1 (2560x1600) and the SKY 28U1 (2560x1440); any other sink
++// keeps the mirror / single-display path until it has been checked the same way.
++static inline bool sinkSupported(const char *mfg, uint16_t product)
++{
++    if (!mfg) return false;
++    const bool cys = mfg[0] == 'C' && mfg[1] == 'Y' && mfg[2] == 'S' && mfg[3] == '\0';
++    const bool sky = mfg[0] == 'S' && mfg[1] == 'K' && mfg[2] == 'Y' && mfg[3] == '\0';
++    return (cys && product == 0xbc5au) || (sky && product == 0x2800u);
++}
++
++// Active mode of the second head: 2560 wide, 16:9 (SKY 28U1) or 16:10 (CYS 28U1), split into two 1280 halves.
++static inline bool modeSupported(uint32_t hdisplay, uint32_t vdisplay)
++{
++    return hdisplay == 2560u && (vdisplay == 1440u || vdisplay == 1600u);
++}
++
++// Scanout surface for the second head: even, inside the SSPP / 48 MiB SMMU slot bounds and the same aspect as
++// the active mode (2560x1440, 1920x1080, 1280x720, 3840x2160 for 16:9; 2560x1600, 1920x1200, ... for 16:10).
++static inline bool surfaceSizeValid(uint64_t width, uint64_t height, uint32_t modeWidth, uint32_t modeHeight)
++{
++    if (!width || !height || (width & 1u) || width < 1280u || width > 4096u || height > 2560u) return false;
++    if (!modeSupported(modeWidth, modeHeight)) return false;
++    return width * modeHeight == height * modeWidth;
++}
++
++// VIG_2/VIG_3 split for the external head's own surface: the image is cut into two equal horizontal halves,
++// each scaled to half the active mode width x the full mode height (1:1 at the native 2560x1440 / 2560x1600).
++struct GeometryPlan {
++    uint32_t imgW = 0, imgH = 0;
++    uint32_t srcW = 0, srcH = 0;
++    uint32_t dstW = 0, dstH = 0;
++    uint32_t srcX[2] = {0, 0};
++    uint32_t outX[2] = {0, 0};
++};
++
++static inline bool geometryPlan(uint32_t surfaceW, uint32_t surfaceH, uint32_t modeW, uint32_t modeH, GeometryPlan &plan)
++{
++    plan = GeometryPlan{};
++    if (!surfaceSizeValid(surfaceW, surfaceH, modeW, modeH)) return false;
++    plan.imgW = surfaceW;
++    plan.imgH = surfaceH;
++    plan.srcW = surfaceW / 2u;
++    plan.srcH = surfaceH;
++    plan.dstW = modeW / 2u;
++    plan.dstH = modeH;
++    plan.srcX[0] = 0u;
++    plan.srcX[1] = plan.srcW;
++    plan.outX[0] = 0u;
++    plan.outX[1] = plan.dstW;
++    return true;
++}
++
++// Programs VIG_2/VIG_3 for the external head's own surface (independent fetch). Same register writes as
++// dpuExternalGeometry (which stays for reference), with the target taken from the plan (the active mode)
++// instead of the hardcoded 2560x1600 halves.
++static inline bool programGeometry(volatile uint32_t *mdp, uint32_t opts, const GeometryPlan &plan)
++{
++    using namespace x1e_typec_dp;
++    if (!mdp || !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) || (opts & (kMirOptBorderOnly | kMirOptDma1)))
++        return false;
++    const uint32_t source = (plan.srcH << 16) | plan.srcW;
++    const uint32_t target = (plan.dstH << 16) | plan.dstW;
++    for (uint32_t part = 0; part < 2u; ++part) {
++        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
++        mdp[(pipe + kSsppSrcSize) / 4u] = source;
++        mdp[(pipe + kSsppImgSize) / 4u] = (plan.imgH << 16) | plan.imgW;
++        mdp[(pipe + kSsppSrcXy) / 4u] = plan.srcX[part];
++        mdp[(pipe + kSsppOutSize) / 4u] = target;
++        mdp[(pipe + kSsppOutXy) / 4u] = plan.outX[part];
++        dpuMirrorScaler(mdp, pipe, source, target);
++        for (uint32_t channel = 0; channel < 3u; ++channel)
++            mdp[(pipe + 0x108u + channel * 0x10u) / 4u] = source;
++    }
++    return true;
++}
++
++// Physical display size in centimetres from EDID bytes 0x15/0x16 (0 means not specified in the EDID).
++static inline bool edidSizeCm(const uint8_t *edid, uint32_t length, uint32_t &widthCm, uint32_t &heightCm)
++{
++    if (!edid || length < 128u) return false;
++    const uint32_t w = edid[21], h = edid[22];
++    if (!w || !h) return false;
++    widthCm = w;
++    heightCm = h;
++    return true;
++}
++
++} // namespace x1e_extmode
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 626521f..a41c590 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -33,6 +33,7 @@
+ #include "X1EDpuTiming.h"
+ #include "X1EEdpAux.h"
+ #include "X1ETypecDp.h"
++#include "X1EExternalMode.h"
+ #if X1E_USB4_HANDOFF
+ #include "../native-usb4/X1EUsb4Reservation.h"
+ #if !X1E_USB4_PORT2
+@@ -423,6 +424,10 @@ private:
+     void setExternalVsync(bool enabled);
+     uint32_t fExternalWidth = 0, fExternalHeight = 0;
+     x1e_typec_dp::ExternalTimings fExternalTimings{};
++    char fExtMfg[4] = {'C', 'Y', 'S', 0};   // attributes identity/size from the sink EDID (fallbacks keep the CYS 28U1)
++    uint16_t fExtProduct = 0xbc5au;
++    char fExtName[14] = "TYPEC";
++    uint32_t fExtWidthMm = 344u, fExtHeightMm = 220u;
+     IOReturn switchExternalRate(uint32_t hz);
+     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
+     bool createExternalHead(IOService *provider);
+@@ -9951,7 +9956,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
+         const uint64_t w = ioSurfaceWidth(surface);
+         const uint64_t h = ioSurfaceHeight(surface);
+         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
+-        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
++        const bool sizeValid = fPanel ? x1e_extmode::surfaceSizeValid(w, h, fPanelWidth, fPanelHeight)
+                                       : (w == fVideo.v_width && h == fVideo.v_height);
+         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
+             fDpuLastFbW = static_cast<uint32_t>(w);
+@@ -10280,8 +10285,9 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+         char err[128] = {};
+         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
+         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
+-            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
+-            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
++            fExternalHead->fDpuRefreshGate && x1e_extmode::sinkSupported(st->edidSum.mfg, st->edidSum.product) &&
++            x1e_extmode::modeSupported(st->mode.hdisplay, st->mode.vdisplay) && opts == kDesktopOptions;
++        const uint32_t optsCfg = opts;
+         if ((opts & kMirOptScale) && !dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay))
+             opts &= ~kMirOptScale;
+         if ((extend || st->mode.pclkKhz > 300000u || st->mode.hdisplay > 2048u) &&
+@@ -10294,6 +10300,10 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+                               gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
+         const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
+             (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
++        if (!extend && fExternalHead && __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && !on)
++            IOLog("X1EExternal: not extending sink=%s/%#x mode=%ux%u opt=%#x (need a supported sink/mode and opt=0x%x)\n",
++                  st->edidSum.mfg, static_cast<unsigned>(st->edidSum.product), unsigned(st->mode.hdisplay),
++                  unsigned(st->mode.vdisplay), optsCfg, kDesktopOptions);
+         rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
+         if (rc != 0) {
+             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?
+@@ -11181,10 +11191,10 @@ bool XnuDisplay::createDisplayAttributes()
+         }
+         if (!timingsOk)
+             break;
+-        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "APP") &&
+-              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0xa068) &&
++        if (!(appendString(product, "ManufacturerID", fPanel ? fExtMfg : "APP") &&
++              appendNumber(product, "ProductID", fPanel ? static_cast<uint64_t>(fExtProduct) : 0xa068ULL) &&
+               appendNumber(product, "SerialNumber", displaySerial) &&
+-              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
++              appendString(product, "ProductName", fPanel ? fExtName : "Built-in PROLED XDR Display") &&
+               appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
+               appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
+             break;
+@@ -11200,8 +11210,8 @@ bool XnuDisplay::createDisplayAttributes()
+               attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanTrue) &&
+               attributes->setObject("DefaultWhitePoint", whitePoint) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
+               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
+-              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? 34u : (kWidthMM + 5) / 10) &&
+-              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? 22u : (kHeightMM + 5) / 10) &&
++              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? (fExtWidthMm + 5u) / 10u : (kWidthMM + 5) / 10) &&
++              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? (fExtHeightMm + 5u) / 10u : (kHeightMM + 5) / 10) &&
+               appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
+               appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
+             break;
+@@ -11386,7 +11396,8 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
+ IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
+ {
+     const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
+-    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? 344u : kWidthMM) + 0.5);
++    const uint32_t widthMm = fPanel ? (fExtWidthMm ? fExtWidthMm : 344u) : kWidthMM;
++    *pitch = static_cast<unsigned int>(dispW * 25.46 / widthMm + 0.5);
+     return kIOReturnSuccess;
+ }
+ 
+diff --git a/tools/stage1-kc/native-display/test_external_mode_host.cpp b/tools/stage1-kc/native-display/test_external_mode_host.cpp
+new file mode 100644
+index 0000000..831823b
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_external_mode_host.cpp
+@@ -0,0 +1,218 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++// Host test for the x1e-ext=1 extended desktop path: SKY 28U1 (2560x1440) + HBR1 x4, its EDID
++// resolution/identity/size, the VIG_2/VIG_3 split geometry and the CYS 28U1 (2560x1600) regression.
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "X1ETypecDp.h"
++#include "X1EExternalMode.h"
++
++namespace {
++
++// EDID captured from the live SKY 28U1 over DP0 (verify-dp0-tune2.txt): 62x33 cm, 2560x1440@60 in CTA.
++static const uint8_t kSky28u1[256] = {
++    0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x4d,0x79,0x00,0x28,0x00,0x00,0x00,0x00,
++    0x14,0x1e,0x01,0x04,0xb5,0x3e,0x21,0x78,0xeb,0x59,0x95,0xaf,0x4f,0x42,0xaf,0x26,
++    0x0f,0x50,0x54,0xaf,0xcf,0x00,0xa9,0xc0,0xb3,0x00,0x01,0x01,0x95,0x00,0x90,0x40,
++    0x81,0x80,0x81,0x40,0x81,0xc0,0xb7,0x66,0x00,0xa0,0xf0,0x70,0x1f,0x80,0x30,0x20,
++    0x35,0x00,0x74,0x4f,0x21,0x00,0x00,0x1e,0x02,0x3a,0x80,0x18,0x71,0x38,0x2d,0x40,
++    0x58,0x2c,0x45,0x00,0x00,0x00,0x00,0x00,0x00,0x1e,0x00,0x00,0x00,0xff,0x00,0x30,
++    0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x31,0x0a,0x20,0x20,0x00,0x00,0x00,0xfc,
++    0x00,0x32,0x38,0x55,0x31,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x01,0x7b,
++    0x02,0x03,0x19,0xf1,0x4c,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0e,0x0f,
++    0x10,0x23,0x09,0x07,0x07,0x83,0x01,0x00,0x00,0x56,0x5e,0x00,0xa0,0xa0,0xa0,0x29,
++    0x50,0x30,0x20,0x35,0x00,0x74,0x4f,0x21,0x00,0x00,0x1e,0x66,0x21,0x56,0xaa,0x51,
++    0x00,0x1e,0x30,0x46,0x8f,0x33,0x00,0x00,0x00,0x00,0x00,0x00,0x1e,0x00,0x00,0x00,
++    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xad,
++};
++
++void testSinkAndModeGates()
++{
++    assert(x1e_extmode::sinkSupported("SKY", 0x2800));
++    assert(x1e_extmode::sinkSupported("CYS", 0xbc5a));
++    assert(!x1e_extmode::sinkSupported("SKY", 0xbc5a));
++    assert(!x1e_extmode::sinkSupported("CYS", 0x2800));
++    assert(!x1e_extmode::sinkSupported("DEL", 0x1234));
++    assert(!x1e_extmode::sinkSupported("SK", 0x2800));   // not NUL-terminated 3-char code
++    assert(!x1e_extmode::sinkSupported("SKYY", 0x2800));
++    assert(!x1e_extmode::sinkSupported(nullptr, 0x2800));
++
++    assert(x1e_extmode::modeSupported(2560, 1440));
++    assert(x1e_extmode::modeSupported(2560, 1600));
++    assert(!x1e_extmode::modeSupported(2560, 1080));
++    assert(!x1e_extmode::modeSupported(3840, 2160));
++    assert(!x1e_extmode::modeSupported(1920, 1080));
++    assert(!x1e_extmode::modeSupported(0, 0));
++
++    // 16:9 surfaces for the SKY mode (native, scaled-desktop and larger surfaces in the slot/SSPP limits).
++    assert(x1e_extmode::surfaceSizeValid(2560, 1440, 2560, 1440));
++    assert(x1e_extmode::surfaceSizeValid(1920, 1080, 2560, 1440));
++    assert(x1e_extmode::surfaceSizeValid(1280, 720, 2560, 1440));
++    assert(x1e_extmode::surfaceSizeValid(3840, 2160, 2560, 1440));
++    assert(!x1e_extmode::surfaceSizeValid(2560, 1600, 2560, 1440));   // 16:10 surface on a 16:9 mode
++    assert(!x1e_extmode::surfaceSizeValid(2560, 1440, 2560, 1600));   // 16:9 surface on a 16:10 mode
++    assert(!x1e_extmode::surfaceSizeValid(2561, 1440, 2560, 1440));   // odd width
++    assert(!x1e_extmode::surfaceSizeValid(1024, 576, 2560, 1440));    // below the SSPP surface floor
++    assert(!x1e_extmode::surfaceSizeValid(5120, 2880, 2560, 1440));   // wider than SSPP accepts / 59 MiB > 48 MiB slot
++    assert(!x1e_extmode::surfaceSizeValid(2560, 1441, 2560, 1440));
++    assert(!x1e_extmode::surfaceSizeValid(0, 0, 2560, 1440));
++    // 16:10 surfaces for the CYS mode.
++    assert(x1e_extmode::surfaceSizeValid(2560, 1600, 2560, 1600));
++    assert(x1e_extmode::surfaceSizeValid(1920, 1200, 2560, 1600));
++    assert(x1e_extmode::surfaceSizeValid(1280, 800, 2560, 1600));
++    assert(x1e_extmode::surfaceSizeValid(3840, 2400, 2560, 1600));
++    assert(!x1e_extmode::surfaceSizeValid(2560, 1440, 2560, 1600));
++}
++
++void testGeometryPlan()
++{
++    x1e_extmode::GeometryPlan p;
++
++    // SKY 28U1 native 2560x1440: half the width per VIG, no scaling.
++    assert(x1e_extmode::geometryPlan(2560, 1440, 2560, 1440, p));
++    assert(p.imgW == 2560 && p.imgH == 1440);
++    assert(p.srcW == 1280 && p.srcH == 1440);
++    assert(p.dstW == 1280 && p.dstH == 1440);
++    assert(p.srcX[0] == 0 && p.srcX[1] == 1280);
++    assert(p.outX[0] == 0 && p.outX[1] == 1280);
++    assert(((p.dstH << 16) | p.dstW) == 0x05a00500u);   // 1440 << 16 | 1280
++
++    // Scaled desktop/large surface keeps the mode target; only the source half changes.
++    assert(x1e_extmode::geometryPlan(1920, 1080, 2560, 1440, p));
++    assert(p.imgW == 1920 && p.imgH == 1080 && p.srcW == 960 && p.srcH == 1080);
++    assert(p.dstW == 1280 && p.dstH == 1440 && p.srcX[1] == 960 && p.outX[1] == 1280);
++    assert(x1e_extmode::geometryPlan(3840, 2160, 2560, 1440, p));
++    assert(p.srcW == 1920 && p.srcH == 2160 && p.dstW == 1280 && p.dstH == 1440);
++
++    // CYS 28U1 2560x1600 keeps the geometry dpuExternalGeometry programmed before this change: target 0x06400500.
++    assert(x1e_extmode::geometryPlan(2560, 1600, 2560, 1600, p));
++    assert(p.imgW == 2560 && p.imgH == 1600 && p.srcW == 1280 && p.srcH == 1600);
++    assert(p.dstW == 1280 && p.dstH == 1600 && p.srcX[1] == 1280 && p.outX[1] == 1280);
++    assert(((p.dstH << 16) | p.dstW) == 0x06400500u);
++
++    // Rejections mirror surfaceSizeValid/modeSupported.
++    assert(!x1e_extmode::geometryPlan(2560, 1440, 2560, 1600, p));
++    assert(!x1e_extmode::geometryPlan(2560, 1600, 2560, 1440, p));
++    assert(!x1e_extmode::geometryPlan(2561, 1440, 2560, 1440, p));
++    assert(!x1e_extmode::geometryPlan(2560, 1440, 3840, 2160, p));
++    assert(!x1e_extmode::geometryPlan(0, 0, 2560, 1440, p));
++}
++
++void testProgramGeometry()
++{
++    using namespace x1e_typec_dp;
++    static uint32_t mdp[0x4000];
++    static uint32_t legacy[0x4000];
++    const uint32_t opts = kDesktopOptions | kMirOptDualFetch;
++    x1e_extmode::GeometryPlan p;
++
++    // SKY 28U1 2560x1440: two 1280x1440 halves, 1:1 (QSEED3 bypass), full image 2560x1440.
++    assert(x1e_extmode::geometryPlan(2560, 1440, 2560, 1440, p));
++    for (uint32_t i = 0; i < 0x4000u; ++i) mdp[i] = 0xdeadbeefu;
++    assert(x1e_extmode::programGeometry(mdp, opts, p));
++    for (uint32_t part = 0; part < 2u; ++part) {
++        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
++        const uint32_t half = (1440u << 16) | 1280u;
++        assert(mdp[(pipe + kSsppSrcSize) / 4u] == half);
++        assert(mdp[(pipe + kSsppImgSize) / 4u] == ((1440u << 16) | 2560u));
++        assert(mdp[(pipe + kSsppSrcXy) / 4u] == (part ? 1280u : 0u));
++        assert(mdp[(pipe + kSsppOutSize) / 4u] == half);
++        assert(mdp[(pipe + kSsppOutXy) / 4u] == (part ? 1280u : 0u));
++        assert(mdp[(pipe + 0xa00u + 4u) / 4u] == (1u << 14));   // dpuMirrorScaler bypass when source == target
++        for (uint32_t c = 0; c < 3u; ++c)
++            assert(mdp[(pipe + 0x108u + c * 0x10u) / 4u] == half);
++    }
++
++    // CYS 28U1 2560x1600: our writer must match the legacy dpuExternalGeometry word for word.
++    for (uint32_t i = 0; i < 0x4000u; ++i) { mdp[i] = 0xdeadbeefu; legacy[i] = 0xdeadbeefu; }
++    assert(x1e_extmode::geometryPlan(2560, 1600, 2560, 1600, p));
++    assert(x1e_extmode::programGeometry(mdp, opts, p));
++    assert(dpuExternalGeometry(legacy, opts, 2560, 1600));
++    for (uint32_t i = 0; i < 0x4000u; ++i) assert(mdp[i] == legacy[i]);
++
++    // Scaled source (e.g. a 1920x1080 desktop surface on the 2560x1440 mode): halves scale to 1280x1440.
++    for (uint32_t i = 0; i < 0x4000u; ++i) mdp[i] = 0xdeadbeefu;
++    assert(x1e_extmode::geometryPlan(1920, 1080, 2560, 1440, p));
++    assert(x1e_extmode::programGeometry(mdp, opts, p));
++    assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4u] == ((1080u << 16) | 960u));
++    assert(mdp[(kMdpVig2 + kSsppImgSize) / 4u] == ((1080u << 16) | 1920u));
++    assert(mdp[(kMdpVig2 + kSsppSrcXy) / 4u] == 0u);
++    assert(mdp[(kMdpVig2 + kSsppOutSize) / 4u] == ((1440u << 16) | 1280u));
++    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4u] == 960u);
++    assert(mdp[(kMdpVig3 + kSsppOutXy) / 4u] == 1280u);
++    assert(mdp[(kMdpVig2 + 0xa00u + 0x40u) / 4u] == ((1080u << 16) | 960u));
++    assert(mdp[(kMdpVig2 + 0xa00u + 0x48u) / 4u] == ((1440u << 16) | 1280u));
++
++    // The writer refuses the same option combinations dpuExternalGeometry refused.
++    assert(!x1e_extmode::programGeometry(mdp, kDesktopOptions & ~kMirOptDualFetch, p));
++    assert(!x1e_extmode::programGeometry(mdp, opts & ~kMirOptCtl1, p));
++    assert(!x1e_extmode::programGeometry(mdp, opts | kMirOptDma1, p));
++    assert(!x1e_extmode::programGeometry(mdp, opts | kMirOptBorderOnly, p));
++    assert(!x1e_extmode::programGeometry(nullptr, opts, p));
++}
++
++void testSkyEdidAndHbr1()
++{
++    using namespace x1e_typec_dp;
++    EdidSummary sum;
++    assert(parseEdidBlock0(kSky28u1, sum));
++    assert(strcmp(sum.mfg, "SKY") == 0 && sum.product == 0x2800u);
++    assert(strcmp(sum.monitorName, "28U1") == 0);
++    assert(sum.hActive == 3840 && sum.vActive == 2160 && sum.pixelClkKhz == 262950u);   // preferred 4K30 (too big)
++    assert(x1e_extmode::sinkSupported(sum.mfg, sum.product));
++
++    uint32_t wcm = 0, hcm = 0;
++    assert(x1e_extmode::edidSizeCm(kSky28u1, sizeof(kSky28u1), wcm, hcm));
++    assert(wcm == 62 && hcm == 33);
++    assert(!x1e_extmode::edidSizeCm(kSky28u1, 127, wcm, hcm));
++    assert(!x1e_extmode::edidSizeCm(nullptr, 256, wcm, hcm));
++    uint8_t zero[128] = {};
++    assert(!x1e_extmode::edidSizeCm(zero, sizeof(zero), wcm, hcm));
++
++    // HBR1 x4 (2.7 Gbps/lane): ctrl=16 selects 2560x1440@59.951 (pclk 241500) and TU fits.
++    VideoMode m;
++    EdidSummary pick;
++    assert(selectBestFitEdidMode(kSky28u1, sizeof(kSky28u1), 2560u, 1840u, 2700u, 4u, m, &pick));
++    assert(m.hdisplay == 2560u && m.vdisplay == 1440u && m.pclkKhz == 241500u);
++    assert(m.htotal == 2720u && m.vtotal == 1481u);
++    TuParams tu;
++    assert(dpComputeTu(dpSpreadKhz(m.pclkKhz), 24u, 4u, 2700u, tu));
++    assert(tu.ratioPpm < 700000u);   // 0.672 of the 2.7 Gbps x4 lane bandwidth
++
++    // HBR2 x4 also picks 2560x1440 (the same mode, more headroom).
++    VideoMode m2;
++    assert(selectBestFitEdidMode(kSky28u1, sizeof(kSky28u1), 2560u, 1840u, 5400u, 4u, m2));
++    assert(m2.hdisplay == 2560u && m2.vdisplay == 1440u && m2.pclkKhz == 241500u);
++
++    // RBR x2 (1.62 Gbps x2) cannot carry 2560x1440 (TU would exceed the lane bandwidth).
++    TuParams lowTu;
++    assert(!dpComputeTu(dpSpreadKhz(241500u), 24u, 2u, 1620u, lowTu));
++
++    // Published timings for SKY: exactly the active mode at 60 Hz, at both link rates (CYS-only fast modes stay out),
++    // so set_digital_out_mode's hz != fRefreshHz branch (switchExternalRate's 5400 check) is never entered.
++    ExternalTimings t;
++    t.build(m, kSky28u1, sizeof(kSky28u1), 0u, 4u);
++    assert(t.count == 1u && t.hz(0) == 60u && t.modes[0].hdisplay == 2560u && t.modes[0].vdisplay == 1440u);
++    assert(t.hz(0) == (modeMilliHz(m) + 500u) / 1000u);   // identical to setExternalTiming's fRefreshHz
++    t.build(m, kSky28u1, sizeof(kSky28u1), 2700u, 4u);
++    assert(t.count == 1u && t.hz(0) == 60u);
++    t.build(m, kSky28u1, sizeof(kSky28u1), 5400u, 4u);
++    assert(t.count == 1u && t.hz(0) == 60u);
++}
++
++} // namespace
++
++int main()
++{
++    testSinkAndModeGates();
++    testGeometryPlan();
++    testProgramGeometry();
++    testSkyEdidAndHbr1();
++    printf("external mode host test: PASS\n");
++    return 0;
++}

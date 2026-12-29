@@ -1,0 +1,476 @@
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 0893ecc..c916f4c 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -93,6 +93,8 @@ extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
+ #include <sys/errno.h>
+ #include <sys/sysctl.h>
+ #include <kern/thread_call.h>
++#define X1E_SAVER_KERNEL_OWNER // X1ESaver.h kernel state + sysctl OID live in this TU only
++#include "X1ESaver.h"
+ 
+ extern "C" void proc_selfname(char *, int);
+ 
+@@ -2482,7 +2484,10 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+     } else {
+         gX1ECpuAnimStreak = 0u;
+     }
+-    const bool animBoost = (gX1ECpuAnimStreak >= 3u);
++    x1e_saver::bootArgInit();
++    const bool saver = x1e_saver::saverActive();
++    if (shared) __atomic_store_n(&shared->batterySaver, saver ? 1u : 0u, __ATOMIC_RELAXED); // GPU / NVMe APST / Wi-Fi PS follow
++    const bool animBoost = !saver && (gX1ECpuAnimStreak >= 3u); // 0024 Tier-B: on battery the load follower replaces the animation floor
+ 
+     if (gov == 3) {
+         uint32_t maxU[3] = { 0u, 0u, 0u };
+@@ -2543,7 +2548,10 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+             bool anyChange = false;
+             for (uint32_t d = 0; d < 3u; ++d) {
+                 uint32_t curL = gX1EClusterHwLvl[d];
+-                uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
++                uint32_t wantL = saver // 0024 Tier-B: on battery pick by measured load (X1ESaver.h, MEDION 0010 lineage);
++                                       ? x1e_saver::want(x1e_saver::gClusters[d], kX1EOppKhz, curL, maxU[d], inputBoost,
++                                                         d == busiestCluster, x1e_audio::jackBusy() ? 5u : 0u) // audio streams keep level 5 (1670 MHz)
++                                       : x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
+                                                      inputBoost, animBoost, top1Cluster, top2Cluster, useProfile ? &policy : nullptr);
+                 if (wantL > thermalMaxLvl)
+                     wantL = thermalMaxLvl;
+@@ -2551,7 +2559,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+                 if (wantL > curL) {
+                     nextL[d] = wantL;
+                     raised[d] = useProfile ? sampleTime : 0;
+-                    gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
++                    gX1EClusterHoldTicks[d] = saver ? 2u : (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping (saver: follow the load faster)
+                     gX1EClusterDownDiv[d] = 0u;
+                 } else if (curL > thermalMaxLvl) {
+                     nextL[d] = thermalMaxLvl;
+@@ -3602,6 +3610,7 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         __atomic_store_n(&gSfaAcLast, acNow, __ATOMIC_RELEASE);
+         gX1EBattSnap.external = ext;
+         gX1EBattSnap.charging = chg;
++        x1e_saver::setOnBattery(!ext); // 0024 Tier-B: battery-saver input (mode 2 follows this)
+         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
+         uint64_t deadline = 0;
+         x1eBattScheduleSeconds(deadline, 30u); // six missed five-second status polls
+@@ -5252,6 +5261,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
+     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
+     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
++    sysctl_register_oid(&sysctl__debug_x1e_saver);
+     sysctl_register_oid(&sysctl__debug_x1e_power_profile);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+@@ -5779,6 +5789,7 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
+             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
+             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
++            sysctl_unregister_oid(&sysctl__debug_x1e_saver);
+             sysctl_unregister_oid(&sysctl__debug_x1e_power_profile);
+             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
+             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+index 0b7f5db..614d179 100644
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -50,6 +50,10 @@ struct X1EPlatformShared {
+     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
+     volatile uint32_t cdspActiveCount;
+     IOLock *rpmhLock;
++
++    // 0024 Tier-B: 1 while the battery saver is active -- GPU DCVS floors relax and
++    // NVMe APST / Wi-Fi PS follow the saver transitions (see X1ESaver.h).
++    volatile uint32_t batterySaver;
+ };
+ 
+ static inline X1EPlatformShared *x1ePlatformShared()
+diff --git a/tools/stage1-kc/native-display/X1ESaver.h b/tools/stage1-kc/native-display/X1ESaver.h
+new file mode 100644
+index 0000000..2370148
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1ESaver.h
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: MIT
++// 0024 Tier-B battery saver (ported from MEDION 0010 "power: clocks follow the load on
++// battery", rev 4cf586c; provenance: the want()/level math is kept as machine-proven,
++// the battery-rate decode / remaining-time estimate is intentionally NOT ported --
++// our 0017 X1EBatteryPolicy.h already covers signed-rate decode, EMA and expiry).
++// While the saver is active the CPU level follows the measured load instead of the
++// animation/input floors (which pin two clusters near 3 GHz during any video); the
++// 0021 SfaPowerProfile/thermal cap still clamps from above: saver picks a lower tier,
++// 0021/thermal cap it ("saver 选档、0021 封顶"). Pure logic below, host-tested.
++#pragma once
++#include <stdint.h>
++
++namespace x1e_saver {
++
++static constexpr uint32_t kLevels = 13u, kTargetPct = 70u;
++
++struct Cluster { uint32_t avg; };
++
++// khz: ascending table (kX1EOppKhz, 13 levels); cur: level now; load: busiest core of
++// the cluster in the last tick (0..100); busiest: this cluster is the busiest one;
++// floorLvl: audio floor (5 = 1670 MHz) while headphone/headset-mic streams run.
++static inline uint32_t want(Cluster &c, const uint32_t khz[kLevels], uint32_t cur, uint32_t load,
++                            bool inputBoost, bool busiest, uint32_t floorLvl)
++{
++    if (cur >= kLevels) cur = kLevels - 1u;
++    if (load > 100u) load = 100u;
++    c.avg = (c.avg * 3u + load + 2u) / 4u;                          // a single busy tick is not a trend
++    const uint32_t use = inputBoost && load > c.avg ? load : c.avg; // but react at once while the user is typing or moving
++    const uint64_t need = static_cast<uint64_t>(khz[cur]) * use / kTargetPct;
++    uint32_t lvl = 0u;
++    while (lvl + 1u < kLevels && khz[lvl] < need) lvl++;
++    if (use >= 90u) {                                               // saturated: the real need is unknown, climb fast
++        const uint32_t up = cur + 3u < kLevels ? cur + 3u : kLevels - 1u;
++        if (lvl < up) lvl = up;
++    }
++    const uint32_t ui = inputBoost && busiest ? 5u : 0u;
++    if (lvl < ui) lvl = ui;
++    return lvl < floorLvl ? (floorLvl < kLevels ? floorLvl : kLevels - 1u) : lvl;
++}
++
++// Battery-saver transition filter (pure): a peripheral (NVMe APST, Wi-Fi PS) follows
++// only real on/off transitions of the saver, and only turns a feature off if the
++// previous state was "on" -- so hand-written sysctl values survive between
++// transitions (MEDION 0011 semantics). last: -1 = not seen yet; on: desired state.
++static inline bool transition(int &last, bool saverNow, bool &on)
++{
++    const int now = saverNow ? 1 : 0;
++    if (now == last) return false;
++    const bool act = now == 1 || last == 1;
++    last = now;
++    on = now == 1;
++    return act;
++}
++
++} // namespace x1e_saver
++
++#if defined(KERNEL) && defined(X1E_SAVER_KERNEL_OWNER)
++// ---------------------------------------------------------------------------
++// Kernel-side state, compiled into exactly one TU: X1EGopDisplay.cpp defines
++// X1E_SAVER_KERNEL_OWNER before including this header. Other kernel TUs
++// (native-gpu / native-nvme / native-wifi) include it for the pure helpers only
++// and read the saver state through X1EPlatformShared::batterySaver -- otherwise
++// the sysctl OID below would be defined twice and break the KC link.
++// ---------------------------------------------------------------------------
++extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++
++namespace x1e_saver {
++
++// 0 off, 1 always, 2 while on battery (default; x1e-saver=0 bootarg or debug.x1e_saver=0 reverts instantly)
++static volatile int gSaverMode = 2;
++static volatile bool gOnBattery = false;   // set from the PMIC battery-status decode
++static Cluster gClusters[3] = {};
++
++static inline void setOnBattery(bool on) { __atomic_store_n(&gOnBattery, on, __ATOMIC_RELAXED); }
++
++static inline void bootArgInit()   // lazy: first CPU-governor tick (boot args are long up by then)
++{
++    static bool done = false;
++    if (!done) {
++        done = true;
++        uint32_t mode = 2u;
++        PE_parse_boot_argn("x1e-saver", &mode, sizeof(mode));
++        if (mode > 2u) mode = 2u;
++        __atomic_store_n(&gSaverMode, static_cast<int>(mode), __ATOMIC_RELEASE);
++    }
++}
++
++static inline bool saverActive()
++{
++    const int mode = __atomic_load_n(&gSaverMode, __ATOMIC_RELAXED);
++    return mode == 1 || (mode == 2 && __atomic_load_n(&gOnBattery, __ATOMIC_RELAXED));
++}
++
++static inline int saverSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int v = __atomic_load_n(&gSaverMode, __ATOMIC_RELAXED);
++    const int error = sysctl_handle_int(oidp, &v, 0, req);
++    if (error || !req->newptr) return error;
++    if (v < 0 || v > 2) return EINVAL;
++    __atomic_store_n(&gSaverMode, v, __ATOMIC_RELEASE);
++    return 0;
++}
++
++} // namespace x1e_saver
++
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_saver, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
++                  x1e_saver::saverSysctl, "I",
++                  "X1E battery saver: 0 off, 1 always, 2 while on battery (clocks follow the load; GPU/NVMe APST/Wi-Fi PS follow)");
++
++#endif // defined(KERNEL) && defined(X1E_SAVER_KERNEL_OWNER)
+diff --git a/tools/stage1-kc/native-display/test_saver_host.cpp b/tools/stage1-kc/native-display/test_saver_host.cpp
+new file mode 100644
+index 0000000..bb1030e
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_saver_host.cpp
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// 0024 Tier-B battery-saver host tests: x1e_saver::want() level math (MEDION 0010
++// lineage, host-tested there too) and the peripheral transition() filter used by the
++// NVMe APST / Wi-Fi PS battery linkage. Kernel-side glue (tick merge, GPU floors,
++// sysctl) is reviewed in REPORT-0024-saver.md and exercised on the machine.
++//
++// Level math reminders (kept honest by the asserts below):
++//   avg = (avg*3 + load + 2)/4  -- fixed point is load+2, a single tick is smoothed;
++//   use = raw load only while inputBoost and load > avg (instant reaction);
++//   need = khz[cur] * use / 70, level = first table entry >= need;
++//   use >= 90 climbs fast (cur+3); inputBoost on the busiest cluster floors at 5;
++//   floorLvl (audio jack streams) overrides anything lower.
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#include "X1ESaver.h"
++
++namespace {
++
++// kX1EOppKhz from X1EGopDisplay.cpp (X1E-78-100 CPU OPP table, 13 levels, ascending)
++const uint32_t kKhz[13] = {
++    710400u,  806400u,  998400u,  1190400u, 1440000u,
++    1670400u, 1920000u, 2188800u, 2515200u, 2707200u,
++    2976000u, 3206400u, 3417600u
++};
++
++void testWantLevelMath()
++{
++    using namespace x1e_saver;
++
++    /* First tick is smoothed: raw load 30 updates avg to (0*3+32)/4 = 8, so the pick
++     * is based on 8%, not 30% -- a single busy tick is not a trend (MEDION by design). */
++    {
++        Cluster c{};
++        assert(want(c, kKhz, 12u, 30u, false, false, 0u) == 0u);
++        assert(c.avg == 8u);
++    }
++    /* MEDION's headline case: sustained video load (busiest core 30%) while the old
++     * animation floor pinned the cluster near 3 GHz. The truncated EMA converges to
++     * 29 (from 0: 8,14,18,21,23,25,26,27,28,29,29...), need = 3417600*29/70 =
++     * 1415862 -> level 4 (1.44 GHz) -- the win is 3.42 GHz -> 1.44 GHz. */
++    {
++        Cluster c{};
++        uint32_t lvl = 0u;
++        for (int i = 0; i < 20; ++i) lvl = want(c, kKhz, 12u, 30u, false, false, 0u);
++        assert(c.avg == 29u);
++        assert(lvl == 4u);
++    }
++    /* Sustained 35% (heavier video) converges to 34, need = 1659977 -> level 5 (1.67 GHz). */
++    {
++        Cluster c{};
++        uint32_t lvl = 0u;
++        for (int i = 0; i < 20; ++i) lvl = want(c, kKhz, 12u, 35u, false, false, 0u);
++        assert(c.avg == 34u);
++        assert(lvl == 5u);
++    }
++    /* Sustained light load 10% -> avg 9, need 439577 -> level 0 (710400). */
++    {
++        Cluster c{};
++        uint32_t lvl = 0u;
++        for (int i = 0; i < 20; ++i) lvl = want(c, kKhz, 12u, 10u, false, false, 0u);
++        assert(c.avg == 9u);
++        assert(lvl == 0u);
++    }
++    /* Trivial 2% -> level 0. */
++    {
++        Cluster c{};
++        assert(want(c, kKhz, 12u, 2u, false, false, 0u) == 0u);
++    }
++    /* Saturated core (>=90%) climbs fast: cur 4 -> 4+3 = 7 (the estimate lands at 7 too). */
++    {
++        Cluster c{};
++        c.avg = 95u;
++        assert(want(c, kKhz, 4u, 95u, false, false, 0u) == 7u);
++    }
++    /* Saturation from the top stays clamped inside the table. */
++    {
++        Cluster c{};
++        c.avg = 100u;
++        assert(want(c, kKhz, 12u, 100u, false, false, 0u) == 12u);
++    }
++    /* ui floor: input boost on the busiest cluster keeps at least level 5 even when
++     * the trend is low (avg 8, need tiny). */
++    {
++        Cluster c{};
++        c.avg = 8u;
++        assert(want(c, kKhz, 0u, 8u, true, true, 0u) == 5u);
++    }
++    /* jack floor (0023 audio streams): level 5 minimum while headphone audio runs. */
++    {
++        Cluster c{};
++        c.avg = 4u;
++        assert(want(c, kKhz, 0u, 4u, false, false, 5u) == 5u);
++    }
++    /* floor never exceeds the table. */
++    {
++        Cluster c{};
++        assert(want(c, kKhz, 0u, 0u, false, false, 99u) == 12u);
++    }
++    /* bounds: cur and load are clamped, not trusted. */
++    {
++        Cluster c{};
++        c.avg = 60u;
++        assert(want(c, kKhz, 99u, 150u, false, false, 0u) == 12u); // load->100: need = full clock
++    }
++    /* EMA decay: after the load disappears the average decays by /4 each tick. */
++    {
++        Cluster c{};
++        c.avg = 100u;
++        (void)want(c, kKhz, 12u, 0u, false, false, 0u);
++        assert(c.avg == 75u);
++        (void)want(c, kKhz, 12u, 0u, false, false, 0u);
++        assert(c.avg == 56u); // (75*3+2)/4
++        (void)want(c, kKhz, 12u, 0u, false, false, 0u);
++        assert(c.avg == 42u);
++    }
++}
++
++void testWantInputBoostLevel()
++{
++    using namespace x1e_saver;
++    /* inputBoost fast-path: typing starts while the trend is low (avg 20) and the raw
++     * load (85) wins within a single tick. avg -> (20*3+87)/4 = 36, use = 85,
++     * need = 998400*85/70 = 1212342 -> first entry >= need is 1440000 (level 4). */
++    Cluster c{};
++    c.avg = 20u;
++    assert(want(c, kKhz, 2u, 85u, true, false, 0u) == 4u);
++    assert(c.avg == 36u);
++}
++
++void testTransition()
++{
++    using namespace x1e_saver;
++    /* AC boot: saver not seen yet (-1) -> no action, remembered as off. */
++    {
++        int last = -1;
++        bool on = false;
++        assert(!transition(last, false, on) && last == 0 && !on);
++    }
++    /* Battery boot: -1 -> on: act immediately. */
++    {
++        int last = -1;
++        bool on = false;
++        assert(transition(last, true, on) && last == 1 && on);
++    }
++    /* Unplug while running: on -> off: act, turning the feature off. */
++    {
++        int last = 1;
++        bool on = false;
++        assert(transition(last, false, on) && last == 0 && !on);
++    }
++    /* Steady states never act. */
++    {
++        int last = 1;
++        bool on = false;
++        assert(!transition(last, true, on));
++        last = 0;
++        assert(!transition(last, false, on));
++    }
++    /* A hand-written sysctl value survives between transitions: nothing re-acts
++     * until the saver actually flips. */
++    {
++        int last = 0;
++        bool on = false;
++        assert(!transition(last, false, on));
++        assert(transition(last, true, on) && on);
++        assert(!transition(last, true, on));
++    }
++}
++
++} // namespace
++
++int main()
++{
++    testWantLevelMath();
++    testWantInputBoostLevel();
++    testTransition();
++    printf("test_saver_host: ALL_PASSED\n");
++    return 0;
++}
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index 60b132d..89a177d 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -1341,6 +1341,12 @@ static void gpuDcvsThread(void *, wait_result_t)
+         int32_t rtSwapOpp = __atomic_load_n(&gX1EGpuDcvsSwapOpp, __ATOMIC_RELAXED);
+         int32_t rtAnimOpp = __atomic_load_n(&gX1EGpuAnimOpp, __ATOMIC_RELAXED);
+         int32_t cBoost = __atomic_load_n(&gX1EGpuComputeBoost, __ATOMIC_RELAXED);
++        X1EPlatformShared *saverShared = x1ePlatformShared(); // 0024 Tier-B battery saver (MEDION 0010 lineage)
++        const bool saver = saverShared && __atomic_load_n(&saverShared->batterySaver, __ATOMIC_RELAXED) != 0u;
++        if (saver) {
++            rtSwapOpp = rtAnimOpp = 0;       // no swap/animation OPP floors on battery
++            if (rtTarget < 60) rtTarget = 60; // tolerate >=60% GPU busy before up-clocking (default target 50); a higher user setting is kept
++        }
+         const uint32_t dynMaxOpp = computeMaxAllowedOpp();
+         gGmu.maxOpp = dynMaxOpp;
+         int32_t tmCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED);
+@@ -1519,7 +1525,7 @@ static void gpuDcvsThread(void *, wait_result_t)
+         }
+         if (inputActive && rtLock == 0) {
+             // Active mouse/trackpad/keyboard interaction: instantly lift to effMaxOpp (1250 MHz) for 90Hz fluidity.
+-            const uint32_t inputFloor = effMaxOpp;
++            const uint32_t inputFloor = saver ? x1e_dcvs::clampOpp(6u, minOpp, effMaxOpp) : effMaxOpp;   // 800 MHz on battery (0024 Tier-B)
+             if (want < inputFloor) {
+                 want = inputFloor;
+                 dcvsState.downCount = 0u;
+diff --git a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+index 2b1f4be..b07fe90 100644
+--- a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
++++ b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+@@ -30,6 +30,8 @@
+ #include <kern/clock.h>
+ #include <sys/sysctl.h>
+ #include "X1ELinkPower.h"
++#include "../native-display/X1EPlatformShared.h"
++#include "../native-display/X1ESaver.h" // pure x1e_saver::transition() only (no KERNEL state here)
+ 
+ extern "C" {
+ extern char x1e_klog_early[16384];
+@@ -392,6 +394,16 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
+         absolutetime_to_nanoseconds(mach_absolute_time(), &up);
+         static uint32_t tick = 0;
+         if (up < 180ULL * NSEC_PER_SEC || ++tick % 20u == 0u) self->flush_klog(false);  // after start-up once a minute; a crash or power-off writes the rest
++        {   // 0024 Tier-B: APST follows battery-saver transitions only (MEDION 0011 semantics,
++            // no PCIe link part); manual debug.x1e_nvme_apst switches stay usable between them.
++            static int lastSaver = -1;
++            X1EPlatformShared *shared = x1ePlatformShared();
++            if (shared && up > 60ULL * NSEC_PER_SEC) {
++                bool on = false;
++                if (x1e_saver::transition(lastSaver, __atomic_load_n(&shared->batterySaver, __ATOMIC_RELAXED) != 0u, on))
++                    (void)self->setApst(on);
++            }
++        }
+         sender->setTimeoutMS(3000);
+     }
+ }
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index f6ec411..a2d3fe5 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -76,6 +76,9 @@ int nw_wifi_power_save_state(void);
+ }
+ 
+ #include <IOKit/IODeviceTreeSupport.h>
++#include "../native-display/X1EPlatformShared.h"  // 0024 Tier-B: battery-saver link for Wi-Fi PS
++#include "../native-display/X1ESaver.h" // pure x1e_saver::transition() only; the KERNEL state/OID is compiled solely in X1EGopDisplay.cpp
++
+ #include <libkern/c++/OSData.h>
+ 
+ // Firmware: the KC has no room for 8.6 MiB of blobs, so DarwinBoot hands them over as the addon payload
+@@ -1474,6 +1477,17 @@ void worker(void *, wait_result_t)
+     uint32_t lastFramesDelta = 0;
+     int lastPs = -1;
+     for (;;) {
++        {   // 0024 Tier-B: station power save follows battery-saver transitions only
++            // (MEDION 0011 semantics, no ASPM part); manual debug.x1e_wifi_ps switches
++            // stay usable between them.
++            static int lastSaver = -1;
++            X1EPlatformShared *shared = x1ePlatformShared();
++            if (shared && nw_wifi_stats.stage >= 4) {
++                bool on = false;
++                if (x1e_saver::transition(lastSaver, __atomic_load_n(&shared->batterySaver, __ATOMIC_RELAXED) != 0u, on))
++                    gWantPs = on ? 1 : 0;
++            }
++        }
+         const int wantPs = gWantPs ? 1 : 0;
+         if (wantPs != lastPs) {
+             nw_wifi_power_save(wantPs);

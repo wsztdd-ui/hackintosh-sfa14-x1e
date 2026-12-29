@@ -1,0 +1,119 @@
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -702,7 +702,10 @@
+     void blitSwCursorLocked();
+     void initDpuVsync();
+     void applySfaNative();
++    void clearBootScanout(uint32_t color);
++    void consumeSfaNativePending();
+     bool fSfaNativePending = false;
++    uint32_t fBootFill = 0xff203050u;
+     void initDpuVsyncIrq();
+     void probeDisplaySmmuReadOnly();
+     void dumpDpuEdpTimingReadOnly();
+@@ -5436,6 +5439,17 @@
+ 
+ #include "X1EExternalDisplay.h"
+ 
++static bool
++x1eBootTextConsole()
++{
++    uint32_t vcText = 0;
++    uint32_t vFlag = 0;
++    if (PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText)) && vcText != 0)
++        return true;
++    // XNU pe_bootargs.c returns FALSE for arg_ptr == NULL or max_len == 0; pass a real stack slot.
++    return PE_parse_boot_argn("-v", &vFlag, sizeof(vFlag));
++}
++
+ bool XnuDisplay::start(IOService *provider)
+ {
+     if (fPanel) return startExternalHead(provider);
+@@ -5577,18 +5591,19 @@
+     IOLog("XnuDisplay: scanout %#lx %lux%lu row %lu -> render %ux%u (scale %ux, WC + %s + sw-cursor)\n",
+           fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes,
+           fRenderWidth, fRenderHeight, fRenderScale, fShadow ? "RAM shadow dirty-span" : "direct");
+-    // Clear to a solid colour until the first frame: the boot console's text goes away and the screen shows that this mapping reaches it.
+-    for (unsigned long y = 0; y < fVideo.v_height; y++) {
+-        auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
+-        for (unsigned long x = 0; x < fVideo.v_width; x++)
+-            row[x] = 0xff203050;
+-    }
++    // Clear to a solid colour until the first frame: stale console/early-bar pixels go away.
++    // A verbose text console (-v or vc-text=1) draws black glyph cells and scrolls the raw
++    // framebuffer, so filling it blue leaves coloured blocks under the text. Use black there so
++    // the fill, glyph background and scroll clear all agree; keep blue for graphics-mode boots.
++    const bool textConsole = x1eBootTextConsole();
++    fBootFill = textConsole ? 0xff000000u : 0xff203050u;
++    IOLog("XnuDisplay: boot fill %#08x (%s console)\n", fBootFill, textConsole ? "text" : "graphics");
++    clearBootScanout(fBootFill);
+     if (fShadow) {
+         auto *spx = reinterpret_cast<uint32_t *>(fShadow);
+         for (size_t i = 0, n = static_cast<size_t>(fRenderWidth) * fRenderHeight; i < n; i++)
+-            spx[i] = 0xff203050;
++            spx[i] = fBootFill;
+     }
+-    __builtin_arm_dsb(0xf);
+     unsigned useGpu = 0;   // bare-metal GOP scanout: no virtio-gpu
+     PE_parse_boot_argn("droidvm-display-virtio-gpu", &useGpu, sizeof(useGpu));
+     if (useGpu) {
+@@ -7665,6 +7680,9 @@
+         if (fFlushPending) {
+             fFlushPending = false;
+             IOLockUnlock(fCopyLock);
++            // The early-capture path flushes without fCopyNext; switch VIG to native first
++            // so the dirty spans are written into a 2560x1600 scanout, not a 1360x779 one.
++            consumeSfaNativePending();
+             flushDirtyToScanout();
+             IOLockLock(fCopyLock);
+             continue;
+@@ -7782,10 +7800,7 @@
+         if (!presented) {
+             bool retry = false;
+             // Only this worker consumes the flag. Skip stale work and GPU timeouts above.
+-            if (__atomic_load_n(&fSfaNativePending, __ATOMIC_ACQUIRE)) {
+-                applySfaNative();
+-                __atomic_store_n(&fSfaNativePending, false, __ATOMIC_RELEASE);
+-            }
++            consumeSfaNativePending();
+             flipped = dpuDirectFlip(surface, refresh, &preUbwc, retry);
+             if (!flipped && retry && !refresh && (!seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq))
+                 flipped = dpuDirectFlip(surface, refresh, &preUbwc, retry);
+@@ -8378,6 +8393,26 @@
+         __atomic_store_n(&fSfaNativePending, true, __ATOMIC_RELEASE);
+ }
+ 
++void XnuDisplay::clearBootScanout(uint32_t color)
++{
++    if (!fScanout || !fVideo.v_rowBytes || !fVideo.v_width || !fVideo.v_height)
++        return;
++    for (unsigned long y = 0; y < fVideo.v_height; y++) {
++        auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
++        for (unsigned long x = 0; x < fVideo.v_width; x++)
++            row[x] = color;
++    }
++    __builtin_arm_dsb(0xf);
++}
++
++void XnuDisplay::consumeSfaNativePending()
++{
++    if (__atomic_load_n(&fSfaNativePending, __ATOMIC_ACQUIRE)) {
++        applySfaNative();
++        __atomic_store_n(&fSfaNativePending, false, __ATOMIC_RELEASE);
++    }
++}
++
+ void XnuDisplay::applySfaNative()
+ {
+     if (!fDpuMdp) return;
+@@ -8395,6 +8430,10 @@
+         IOLog("XnuDisplay: SFA14 native2560 before: lm0=%#x lm1=%#x v0_sz=%#x v0_out=%#x v0_oxy=%#x v1_oxy=%#x\n",
+               lm0Out, lm1Out, v0Sz, v0Out, v0Oxy, v1Oxy);
+         if (lm0Out == ((1600u << 16) | 1280u) && lm1Out == ((1600u << 16) | 1280u)) {
++            // Drop any verbose-console pixels written at 1360x779/stride 0x1540 outside fShadow's
++            // dirty-span record. fShadow holds either fBootFill or the first frame's dirty spans, so
++            // the immediately following flushDirtyToScanout restores the exact frame.
++            clearBootScanout(fBootFill);
+             if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+             const uint32_t halfSize = (1600u << 16) | 1280u;
+             const uint32_t fullImg = (1600u << 16) | 2560u;

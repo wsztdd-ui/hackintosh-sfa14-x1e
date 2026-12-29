@@ -1,0 +1,126 @@
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index f1bc89a..6236381 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -756,8 +756,8 @@ struct Dp0ParkProbe {
+ 
+ struct Dp0ParkLog {
+     bool dpTouched = false;      /* the DP registers were written (probe.dpSafe held) */
+-    uint32_t stateCtrl = 0u;     /* readback after the park (valid when dpTouched) */
+-    uint32_t mainlinkCtrl = 0u;  /* readback: 0x03800001 mask cleared, other bits kept */
++    uint32_t stateCtrl = 0u;     /* readback captured BEFORE the branch gates (0023d; valid when dpTouched) */
++    uint32_t mainlinkCtrl = 0u;  /* readback: 0x03800001 mask cleared, other bits kept (captured pre-gate, 0023d) */
+     uint32_t cPix = 0u, cIntf = 0u, cLink = 0u; /* last CBCR sample per gated branch */
+     bool rcgCommitted = false;   /* link RCG update handshake finished within the bound */
+ };
+@@ -780,9 +780,20 @@ static inline void dp0ParkForPhyReset(const MmioOps &disp, const MmioOps *dp,
+ {
+     if (!pr.teardownNeeded) return; /* clean boot: zero MMIO past the four probe reads */
+     bool dpTouched = false;
++    uint32_t postStateCtrl = 0u, postMainlinkCtrl = 0u;
+     if (pr.dpSafe && dp) {
+         dp->wr32(dp->ctx, kDpStateCtrl, 0u);
+         dp->wr32(dp->ctx, kDpMainlinkCtrl, dp->rd32(dp->ctx, kDpMainlinkCtrl) & ~0x03800001u);
++        /* 0023d: capture the readbacks HERE, while the link/intf/aux branches are
++         * still all running. After the gates below the 0x400 block is unclocked and
++         * any read hangs the AHB bus -- the 02:43 ctrl=19 crash: v2 passed
++         * log=nullptr so the tail reads never ran, 0023c wired &parkLog in and the
++         * first park-with-log on hardware hung the machine. No dp access of any
++         * kind may follow the gates. */
++        if (log) {
++            postStateCtrl = dp->rd32(dp->ctx, kDpStateCtrl);
++            postMainlinkCtrl = dp->rd32(dp->ctx, kDpMainlinkCtrl);
++        }
+         dpTouched = true;
+     }
+     auto gate = [&disp](uint32_t cbcr, uint32_t *out) {
+@@ -813,10 +824,10 @@ static inline void dp0ParkForPhyReset(const MmioOps &disp, const MmioOps *dp,
+     }
+     if (log) {
+         log->dpTouched = dpTouched;
+-        if (dpTouched && dp) {
+-            log->stateCtrl = dp->rd32(dp->ctx, kDpStateCtrl);
+-            log->mainlinkCtrl = dp->rd32(dp->ctx, kDpMainlinkCtrl);
+-        }
++        /* 0023d: fill from the pre-gate captures only -- the link block is
++         * unclocked by now; touching dp here is the 02:43 AHB hang */
++        log->stateCtrl = postStateCtrl;
++        log->mainlinkCtrl = postMainlinkCtrl;
+         log->cPix = cPix;
+         log->cIntf = cIntf;
+         log->cLink = cLink;
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index e4aa4a7..9a06bd4 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -711,13 +711,34 @@ struct MockParkState {
+     uint32_t ccWrCnt = 0u, ccRdCnt = 0u;
+     bool ccAckBranch = true;   /* clearing CBCR bit0 makes the next read show bit31 */
+     bool ccCommitRcg = true;   /* the RCG update bit self-clears once committed */
++    /* 0023d ordering model: one global sequence counter across both banks; the last
++     * dp access and the first dptx0 gate-disable write are tracked so tests can
++     * assert "no dp access after the gates" (the 02:43 ctrl=19 AHB hang). */
++    uint32_t seq = 0u, dpAccessLastSeq = 0u, ccGateFirstSeq = 0u;
++    bool ccGateSeen = false;
+ };
+ 
++/* 0023d hardware hazard model: the DP0 0x400+ link block is only clocked while the
++ * dptx0 link/intf/aux branches report running (kClkOffBit clear). A read or write
++ * after the park gated them hangs the AHB bus on hardware -- abort the test here
++ * instead. This is what let the 0023c post-gate log readback slip through: the old
++ * mock had no clock semantics. */
++static void parkAssertDpClocked(const MockParkState *m)
++{
++    const auto &hw0 = x1e_typec_dp::kDpPorts[0];
++    assert((m->ccRegs[hw0.linkCbcr >> 2] & x1e_typec_dp::kClkOffBit) == 0u &&
++           (m->ccRegs[hw0.intfCbcr >> 2] & x1e_typec_dp::kClkOffBit) == 0u &&
++           (m->ccRegs[hw0.auxCbcr >> 2] & x1e_typec_dp::kClkOffBit) == 0u &&
++           "dp0 0x400+ link register touched with a dptx0 branch gated (AHB hang)");
++}
++
+ uint32_t parkDpRd(void *c, uint32_t off)
+ {
+     auto *m = static_cast<MockParkState *>(c);
+     ++m->dpRdCnt;
+     assert((off & 3u) == 0u && off < sizeof(m->dpRegs) * 4u);
++    m->dpAccessLastSeq = ++m->seq;
++    if (off >= 0x400u) parkAssertDpClocked(m);
+     return m->dpRegs[off >> 2];
+ }
+ 
+@@ -730,6 +751,8 @@ void parkDpWr(void *c, uint32_t off, uint32_t v)
+     m->dpWrOff[m->dpWrCnt] = off;
+     m->dpWrVal[m->dpWrCnt] = v;
+     ++m->dpWrCnt;
++    m->dpAccessLastSeq = ++m->seq;
++    if (off >= 0x400u) parkAssertDpClocked(m);
+     /* 0023c Fix B' mock: releasing DP_SW_RESET resets the controller's link-domain
+      * FSM -- the warm-reboot video-ready residue bits and any pattern state clear. */
+     if (off == x1e_typec_dp::kDpSwReset && (v & 1u) == 0u) {
+@@ -755,7 +778,14 @@ void parkCcWr(void *c, uint32_t off, uint32_t v)
+     m->ccWrOff[m->ccWrCnt] = off;
+     m->ccWrVal[m->ccWrCnt] = v;
+     ++m->ccWrCnt;
++    ++m->seq;
+     const auto &hw0 = x1e_typec_dp::kDpPorts[0];
++    if ((off == hw0.pixelCbcr || off == hw0.intfCbcr || off == hw0.linkCbcr) && (v & 1u) == 0u) {
++        if (!m->ccGateSeen) {   /* 0023d: first dptx0 branch-disable write */
++            m->ccGateSeen = true;
++            m->ccGateFirstSeq = m->seq;
++        }
++    }
+     if ((off == hw0.pixelCbcr || off == hw0.intfCbcr || off == hw0.linkCbcr) &&
+         m->ccAckBranch && (v & 1u) == 0u) {
+         m->ccRegs[off >> 2] = v | (1u << 31u); /* halt acked on the next read */
+@@ -807,6 +837,11 @@ void testDp0ParkForPhyReset()
+         assert((log.cIntf & kClkOffBit) != 0u);
+         assert((log.cLink & kClkOffBit) != 0u);
+         assert(log.rcgCommitted);
++        /* 0023d: the log readbacks are captured BEFORE the branch gates -- the
++         * last dp access must precede the first dptx0 gate write (the 02:43
++         * ctrl=19 AHB hang was exactly a post-gate read; parkAssertDpClocked
++         * enforces the same invariant structurally on every 0x400+ access). */
++        assert(s.ccGateSeen && s.dpAccessLastSeq < s.ccGateFirstSeq);
+         assert(s.ccRegs[(hw.linkRcg + 4u) >> 2] == 0u);
+         /* DP2/HDMI tree untouched: port-2 CBCRs/RCG never written */
+         assert(s.ccRegs[hw2.pixelCbcr >> 2] == 0u);

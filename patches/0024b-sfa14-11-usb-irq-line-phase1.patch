@@ -1,0 +1,384 @@
+diff --git a/tools/stage1-kc/native-usb/X1EUsbWait.h b/tools/stage1-kc/native-usb/X1EUsbWait.h
+new file mode 100644
+index 0000000..e0a0952
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbWait.h
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// How the peripheral USB event threads wait: on the controller's interrupt line, with a timed
++// look as a safety net. Pure logic, see test_usb_wait_host.cpp.
++// Phase 1 only enables this for usb_1_ss0 and usb_mp; the camera controller keeps its camVirt loop.
++#pragma once
++#include <stdint.h>
++
++namespace usbwait {
++static constexpr uint32_t kStartRounds = 20000u;  // first ~20 s after start: 1 ms as before, so detection at boot is unchanged
++static constexpr uint32_t kSafetyMs = 100u;       // longest wait, and the reaction time to a plug if a line stays silent
++
++// Acer SFA14-11 internal DTB dwc_usb3 first interrupt (GIC SPI + 32):
++//   0x0A200000 usb_2      SPI 240 -> intid 272 (camera, single-interrupter, untouched phase 1)
++//   0x0A400000 usb_mp     SPI 307 -> intid 339 (our usb-host2 / bus 3)
++//   0x0A600000 usb_1_ss0  SPI 355 -> intid 387 (our usb-host1 / bus 2)
++// Match by physical address: our kControllers[] maps bus 2 = 0x0A600000 and bus 3 = 0x0A400000
++// (patch 0004 swapped them so USB4 port 0 / USB-C stays reserved bus 2), not by bus ordinal.
++static constexpr uint32_t lineIntid(uint64_t phys)
++{
++    return phys == 0x0A200000ULL ? 32u + 240u :
++           phys == 0x0A400000ULL ? 32u + 307u :
++           phys == 0x0A600000ULL ? 32u + 355u : 0u;
++}
++static constexpr bool lineIsPeripheral(uint64_t phys)
++{
++    return phys == 0x0A400000ULL || phys == 0x0A600000ULL;
++}
++
++struct Wait {
++    bool line = false;                  // interrupt attached and not found faulty
++    bool viaIrq = false, timed = false; // how the previous wait ended
++    uint32_t rounds = 0, quiet = 0, empty = 0;
++    uint64_t hits[3] = {}, missed[3] = {}, waits = 0, empties = 0;
++
++    // after each look; found: bit per event channel that had something
++    void looked(uint32_t found) {
++        if (rounds < kStartRounds) rounds++;
++        for (uint32_t s = 0; s < 3u; s++) {
++            if (!(found & (1u << s))) continue;
++            if (viaIrq) hits[s]++;
++            else if (timed) {
++                missed[s]++;                                                    // an event the line did not announce
++                if (missed[s] >= 3u && missed[s] * 4u > hits[s]) line = false;
++            }
++        }
++        if (viaIrq) {
++            if (found) empty = 0;
++            else { empties++; if (++empty >= 50u) line = false; }               // line stuck: would never sleep
++        }
++        if (found) quiet = 0; else if (quiet < 1000u) quiet++;
++        viaIrq = timed = false;
++    }
++    bool onLine() const { return line && rounds >= kStartRounds && quiet >= 20u; }
++    // milliseconds until the next look; with onLine() the interrupt ends the wait early
++    uint32_t next(bool connected, bool battery = false) const {
++        if (rounds < kStartRounds) return 1u;
++        if (onLine()) return kSafetyMs;
++        if (quiet < 300u) return 1u;
++        return !connected ? kSafetyMs : battery ? 10u : 1u;
++    }
++    void waited(bool irq) { waits++; viaIrq = irq; timed = !irq; }
++};
++} // namespace usbwait
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index 7a03565..b31a4af 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -49,6 +49,9 @@
+ extern "C" {
+ #include <kern/thread.h>
+ boolean_t ml_set_interrupts_enabled(boolean_t enable);
++extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
++                                  uint32_t *readback, uint64_t *router);
++extern IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+ uint32_t xnuPhysReadWord(uint64_t paddr) __asm("_ml_phys_read_word_64");
+ uint64_t xnuPhysReadDouble(uint64_t paddr) __asm("_ml_phys_read_double_64");
+ void xnuPhysWriteWord(uint64_t paddr, uint32_t data) __asm("_ml_phys_write_word_64");
+@@ -57,6 +60,7 @@ void xnuPhysWriteDouble(uint64_t paddr, uint64_t data) __asm("_ml_phys_write_dou
+ 
+ #include "X1EUsbRx.h"
+ #include "X1EUsbPoll.h"
++#include "X1EUsbWait.h"
+ 
+ namespace {
+ 
+@@ -812,6 +816,28 @@ IOReturn X1EUsbXhciNub::disableInterrupt(int source)
+     return kIOReturnSuccess;
+ }
+ 
++// Phase 1: peripheral controllers only. One GIC SPI line per DWC3 controller (Acer DTB); static because
++// an attached handler can never be removed. The camera controller (0x0A200000, bus 1) keeps its camVirt loop.
++struct UsbLine { uint64_t phys; uint32_t intid; volatile uint32_t seen; bool attached; };
++static UsbLine gUsbLine[3] = {
++    { 0x0A200000ULL, usbwait::lineIntid(0x0A200000ULL), 0, false }, // 272: usb_2 camera (not attached phase 1)
++    { 0x0A400000ULL, usbwait::lineIntid(0x0A400000ULL), 0, false }, // 339: usb_mp = our bus 3
++    { 0x0A600000ULL, usbwait::lineIntid(0x0A600000ULL), 0, false }, // 387: usb_1_ss0 = our bus 2
++};
++static UsbLine *usbLineForPhys(uint64_t phys)
++{
++    for (auto &l : gUsbLine)
++        if (l.phys == phys) return &l;
++    return nullptr;
++}
++static void usbLineIrq(void *arg) // interrupt context: park the level line and wake pollLoop
++{
++    UsbLine *l = static_cast<UsbLine *>(arg);
++    armcpu_spi_set_enabled(l->intid, false);
++    __atomic_store_n(&l->seen, 1u, __ATOMIC_RELEASE);
++    thread_wakeup(reinterpret_cast<event_t>(l));
++}
++
+ void X1EUsbXhciNub::pollThreadEntry(void *arg, wait_result_t)
+ {
+     X1EUsbXhciNub *self = static_cast<X1EUsbXhciNub *>(arg);
+@@ -842,6 +868,22 @@ void X1EUsbXhciNub::pollLoop()
+     usbPoll::Window pollWindow{};
+     const bool pollCapable = rx && base && rtsOff >= 0x20u &&
+                              rtsOff <= kXhciWindowBytes - 0x80u;
++    UsbLine *line = usbwait::lineIsPeripheral(fPhys) ? usbLineForPhys(fPhys) : nullptr;
++    uint32_t wantLine = 1u;
++    PE_parse_boot_argn("x1e-usb-irq", &wantLine, sizeof(wantLine));
++    if (!wantLine) line = nullptr;
++    if (line && base && rtsOff >= 0x20u && !line->attached) {
++        const IOReturn rc = armcpu_spi_attach(line->intid, false, usbLineIrq, line, nullptr, nullptr);
++        if (rc == kIOReturnSuccess) armcpu_spi_set_enabled(line->intid, false);
++        line->attached = rc == kIOReturnSuccess;
++        IOLog("[x1e-usb] %s: interrupt line %u (bus %u, phys %#llx) attach rc=%#x\n", getName(), line->intid,
++              fBusNum, (unsigned long long)fPhys, rc);
++    }
++    usbwait::Wait wait;
++    wait.line = line && base && line->attached;
++    uint32_t shown = 0;
++    uint64_t lastLog = mach_absolute_time(), logGap = 0;
++    nanoseconds_to_absolutetime(300ULL * NSEC_PER_SEC, &logGap);
+     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+         bool deliveredPendingIo = false;
+         if (fUseCamVirt && base && __atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
+@@ -882,6 +924,7 @@ void X1EUsbXhciNub::pollLoop()
+             IOSleep(1);
+             continue;
+         }
++        uint32_t found = 0u;
+         for (int s = 0; s < 3; s++) {
+             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
+                 bool fire = true;
+@@ -905,6 +948,7 @@ void X1EUsbXhciNub::pollLoop()
+                     }
+                 }
+                 if (fire) {
++                    found |= 1u << s;
+                     IOInterruptAction fn = fIrq[s].handler;
+                     OSObject *tgt = fIrq[s].target;
+                     void *ref = fIrq[s].refCon;
+@@ -931,6 +975,28 @@ void X1EUsbXhciNub::pollLoop()
+             __atomic_load_n(&rx->live, __ATOMIC_ACQUIRE) == usbRx::newRx &&
+             __atomic_load_n(&fIrq[1].enabled, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
++        const bool had = wait.line;
++        wait.looked(found);
++        const uint32_t ms = wait.next(false, false);
++        const uint64_t now = mach_absolute_time();
++        if (had != wait.line || (shown < 12u && now - lastLog >= logGap)) {
++            shown++; lastLog = now;
++            IOLog("[x1e-usb] %s: %s; waits=%llu announced=%llu/%llu/%llu missed=%llu/%llu/%llu empty=%llu\n", getName(),
++                  wait.line ? "waiting for interrupts" : "timed poll", wait.waits, wait.hits[0], wait.hits[1], wait.hits[2],
++                  wait.missed[0], wait.missed[1], wait.missed[2], wait.empties);
++        }
++        if (wait.onLine()) {
++            // Phase 1 peripheral wait: park the line, clear the latch, wait up to 100 ms.
++            __atomic_store_n(&line->seen, 0u, __ATOMIC_RELEASE);
++            assert_wait_timeout(reinterpret_cast<event_t>(line), THREAD_UNINT, ms, NSEC_PER_MSEC);
++            armcpu_spi_set_enabled(line->intid, true);
++            thread_block(THREAD_CONTINUE_NULL);
++            armcpu_spi_set_enabled(line->intid, false);
++            const bool irq = __atomic_load_n(&line->seen, __ATOMIC_ACQUIRE) != 0u;
++            wait.waited(irq);
++            if (irq && wait.empty) IOSleep(1); // at most 1000 a second even if the line is stuck
++            continue;
++        }
+         pollWindow.rest(eligible, deliveredPendingIo);
+     }
+ 
+diff --git a/tools/stage1-kc/native-usb/test_usb_wait_host.cpp b/tools/stage1-kc/native-usb/test_usb_wait_host.cpp
+new file mode 100644
+index 0000000..3dbcc80
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_usb_wait_host.cpp
+@@ -0,0 +1,190 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host test for X1EUsbWait.h: DTB interrupt mapping, startup quiet window, interrupt wait,
++// missed/empty auto-degrade and the timed-polling fallback cadence.
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "X1EUsbWait.h"
++
++using namespace usbwait;
++
++static void testMapping()
++{
++    // Acer internal DTB: dwc_usb3 SPI hwirq + 32. Note bus2=0x0A600000 -> 387, bus3=0x0A400000 -> 339.
++    assert(lineIntid(0x0A200000ULL) == 272u); // usb_2 camera, phase 2 only
++    assert(lineIntid(0x0A400000ULL) == 339u); // usb_mp, our usb-host2 / bus 3
++    assert(lineIntid(0x0A600000ULL) == 387u); // usb_1_ss0, our usb-host1 / bus 2
++    assert(lineIntid(0x0A800000ULL) == 0u);   // disabled controller
++    assert(lineIntid(0x0A000000ULL) == 0u);   // usb_1 USB2-only
++    assert(!lineIsPeripheral(0x0A200000ULL)); // camera stays on camVirt polling in phase 1
++    assert(!lineIsPeripheral(0x0A800000ULL));
++    assert(lineIsPeripheral(0x0A400000ULL));
++    assert(lineIsPeripheral(0x0A600000ULL));
++    puts("mapping PASS");
++}
++
++static void testStartupAndQuietWindow()
++{
++    Wait w;
++    w.line = true;
++    assert(!w.onLine());
++    for (uint32_t i = 0; i < kStartRounds - 1u; i++) {
++        assert(w.next(false, false) == 1u);
++        w.looked(0u);
++        assert(!w.onLine());
++    }
++    assert(w.rounds == kStartRounds - 1u);
++    // Last startup second: next is still 1 ms, then rounds reaches kStartRounds.
++    assert(w.next(false, false) == 1u);
++    w.looked(0u);
++    assert(w.rounds == kStartRounds);
++    assert(w.quiet == 1000u); // capped
++    assert(w.onLine());
++    assert(w.next(false, false) == kSafetyMs);
++    assert(w.next(true, true) == kSafetyMs);
++
++    // A found event clears quiet; the line is only used after 20 quiet looks.
++    w.looked(1u);
++    w.waited(true);
++    w.looked(1u); // viaIrq hit, quiet reset
++    assert(w.quiet == 0u && w.hits[0] == 1u && !w.onLine());
++    for (uint32_t i = 1; i < 20u; i++) { w.looked(0u); assert(!w.onLine()); }
++    w.looked(0u);
++    assert(w.quiet == 20u && w.onLine());
++
++    // Rounds saturate and quiet still caps when zero.
++    Wait z;
++    z.line = true;
++    for (uint32_t i = 0; i < 5u * kStartRounds; i++) z.looked(0u);
++    assert(z.rounds == kStartRounds && z.quiet == 1000u && z.onLine());
++    puts("startup/quiet window PASS");
++}
++
++static void testTimedCadence()
++{
++    // Not onLine (line=false): next() uses the timed-polling fallback cadence.
++    Wait w;
++    w.line = false;
++    w.rounds = kStartRounds;
++    w.quiet = 299u;
++    assert(w.next(false, false) == 1u);
++    w.quiet = 300u;
++    assert(w.next(false, false) == kSafetyMs);
++    assert(w.next(true, true) == 10u);
++    assert(w.next(true, false) == 1u);
++
++    // Before the 20 s startup window the 1 ms cadence wins even when quiet >= 300.
++    Wait s;
++    s.line = true;
++    s.quiet = 900u;
++    assert(s.next(false, false) == 1u);
++    s.rounds = kStartRounds;
++    s.quiet = 19u;
++    assert(!s.onLine() && s.next(false, false) == 1u);
++    puts("timed cadence PASS");
++}
++
++static void testHitsMissesAndDegrade()
++{
++    // Interrupt-announced events count as hits.
++    Wait w;
++    w.line = true;
++    w.rounds = kStartRounds;
++    w.quiet = 1000u;
++    for (unsigned s = 0; s < 3u; s++) {
++        w.waited(true);
++        w.looked(1u << s);
++        assert(w.hits[s] == 1u && w.missed[s] == 0u);
++    }
++    assert(w.waits == 3u && w.viaIrq == false && w.timed == false);
++    assert(w.quiet == 0u && !w.onLine());
++    for (unsigned i = 0; i < 20u; i++) w.looked(0u);
++    assert(w.onLine());
++
++    // Timed wakes that find an event count as missed; 3 missed with missed*4 > hits degrades once.
++    Wait m;
++    m.line = true;
++    m.rounds = kStartRounds;
++    for (unsigned i = 0; i < 2u; i++) { m.waited(false); m.looked(1u); assert(m.line); }
++    assert(m.missed[0] == 2u && m.hits[0] == 0u);
++    m.waited(false);
++    m.looked(1u);
++    assert(m.missed[0] == 3u && !m.line);
++
++    // Enough announced hits keep the line even with 3 missed events (3*4 == 12 is not > 12).
++    Wait h;
++    h.line = true;
++    h.rounds = kStartRounds;
++    for (unsigned i = 0; i < 12u; i++) { h.waited(true); h.looked(1u); }
++    for (unsigned i = 0; i < 3u; i++) { h.waited(false); h.looked(1u); }
++    assert(h.hits[0] == 12u && h.missed[0] == 3u && h.line);
++    h.waited(false);
++    h.looked(1u);
++    assert(h.missed[0] == 4u && !h.line);
++
++    // An event during a timed look with no prior waited() is not counted as missed.
++    Wait n;
++    n.line = true;
++    n.rounds = kStartRounds;
++    n.looked(1u);
++    assert(n.missed[0] == 0u && n.hits[0] == 0u && n.quiet == 0u);
++    puts("hits/misses/degrade PASS");
++}
++
++static void testEmptyWakeDegrade()
++{
++    Wait w;
++    w.line = true;
++    w.rounds = kStartRounds;
++    w.quiet = 1000u;
++    for (unsigned i = 0; i < 49u; i++) {
++        w.waited(true);
++        w.looked(0u);
++        assert(w.line && w.empties == i + 1u && w.empty == i + 1u);
++    }
++    w.waited(true);
++    w.looked(0u);
++    assert(!w.line && w.empties == 50u && w.empty == 50u);
++
++    // A hit resets the consecutive-empty counter.
++    Wait r;
++    r.line = true;
++    r.rounds = kStartRounds;
++    for (unsigned i = 0; i < 40u; i++) { r.waited(true); r.looked(0u); }
++    r.waited(true);
++    r.looked(1u);
++    assert(r.empty == 0u && r.line && r.hits[0] == 1u);
++    for (unsigned i = 0; i < 50u; i++) { r.waited(true); r.looked(0u); }
++    assert(!r.line && r.empties == 90u);
++    puts("empty wake degrade PASS");
++}
++
++static void testMultiChannelIsolation()
++{
++    Wait w;
++    w.line = true;
++    w.rounds = kStartRounds;
++    w.waited(true);
++    w.looked(0x5u); // channels 0 and 2, not 1
++    assert(w.hits[0] == 1u && w.hits[1] == 0u && w.hits[2] == 1u);
++    assert(w.missed[0] == 0u && w.missed[1] == 0u && w.missed[2] == 0u);
++
++    Wait d;
++    d.line = true;
++    d.rounds = kStartRounds;
++    for (unsigned i = 0; i < 3u; i++) { d.waited(false); d.looked(0x2u); }
++    assert(d.missed[1] == 3u && d.missed[0] == 0u && d.missed[2] == 0u && !d.line);
++    puts("multi-channel isolation PASS");
++}
++
++int main()
++{
++    testMapping();
++    testStartupAndQuietWindow();
++    testTimedCadence();
++    testHitsMissesAndDegrade();
++    testEmptyWakeDegrade();
++    testMultiChannelIsolation();
++    puts("ALL USB WAIT TESTS PASSED");
++    return 0;
++}

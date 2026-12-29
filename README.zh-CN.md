@@ -14,13 +14,14 @@
 
 ---
 
-## 核心进展亮点（截至补丁 `0021b` 与 Metal `0020`，2026-12-29）
+## 核心进展亮点（截至补丁 `0025b` 与 Metal `0020`，2026-12-30）
 
-- **内屏原生 120 Hz 高刷（`0018`–`0019`）**：从 Acer BOE `0x0a92`（`NE140QDM-NX2`）面板实机采集真值时序（`2560×1600 @ 120.00 Hz`，像素时钟 `538.56 MHz`），配合 `x1e-dpu-90hz=2` 开机直出并持久化 120 Hz，支持 `60↔120 Hz` 无缝热切换且 `0` 欠载（underrun）。
-- **DPU 零拷贝 `flip=2` 全通过（`0021`）**：原生 `2560×1600 @ 120 Hz` 硬件零拷贝扫描实测通过（`1317` 次翻页、`0` 次回退、`0` 欠载，硬件光标跨双 VIG 屏幕中缝顺滑无撕裂）。
-- **SFA14-11 专属 SoC 三档温控调度（`0021`）**：新增 `debug.x1e_power_profile`（`0` 静音 `2.19 GHz` / `1` 均衡 `3.21 GHz` / `2` 性能 `3.42 GHz`，支持 AC/电池感知与 `75/82/88°C` 渐进限温，零 EC 写入）—— 日常温度从 `67–80°C` 降至 **`51–58.5°C`，风扇直接停转（`0 RPM`）**。
-- **Metal `0020` 驱动包（`e2472811…`）**：在 PR #106 + 上游 `287888c` 修复 + `#123` bicubic 基础上，合入 **PR #75 YCbCr 动态壁纸/视频格式（`mtlFmt=543`）** 与 **PR #159 X1-85 窄行拷贝修复**，`WindowServer` 全局加载零崩溃，全部探针 PASS。
-- **主力日常功能基本齐备**：5 GHz Wi-Fi 6/7（`#162`/`#176`/`#158`）、蓝牙 A2DP、4× WSA8845 外放扬声器与内麦（修复 `os_workgroup_interval`）、1080p 内置摄像头（`~31.8 fps`）、原生 HDMI（`DP2`）、SMB/NFS（`#152`）、触控板防误双击（`#146`）、AppleSMC 传感器接入 Stats，以及实机验证通过的 macOS 用户态指纹匹配 CLI 原型（`Realtek 3274:9003`）。
+- **3.5mm 耳机孔（`WCD9385`）实机验收通过（`0023a` + HAL v2.1）**：开启 `x1e-hp=1` 后支持耳机播音、视频播放、连续 4 次热插拔闭环（`bad=0`、`err=0`、`misses=0`，CoreAudio 在 `Headphones + Headset Microphone` 与 `Built-in Audio` 间自动切换），且耳麦硬件 DMA 采音实测有信号（`peak=1215`）。
+- **100% 纯黑干净 `-v` 跑码开机（`0022b` + `0023b` + XNU `0053`）**：延迟原分辨率 VIG 切换至首帧 swap、清除 UEFI 残留显存色块，并去掉 XNU 副核黄橙色启动彩条——保留 `-v vc-text=1` 的同时彻底消除开机花屏。
+- **USB-C DP0 LTTPR 镜像与暖重启自愈（`0022a` + `0023c` + `0024d/e/f`）**：打通 Parade `PS8830` LTTPR 透明模式链路训练（`HBR1 2.7G×4` / `HBR2 5.4G×4`），点亮 `SKY 28U1` 外屏镜像；`0024d` 活时钟 `DP_SW_RESET` 已真机验证可清掉暖重启 `MAINLINK_READY=0x8001` 残留，`0024e` `parkD` 安全释放零 AHB 挂起。
+- **续航与低功耗 Tier-A/B + PCIe ASPM Stage 0（`0023d–g`、`0024a/b`、`0025a`）**：IOMFB 去 YUV（`0023d`）、NVMe 增量 klog + APST（`0023e`）、WCN7850 Wi-Fi 省电（`0023f`）、电池/负载时钟联动省电（`0024a`，`debug.x1e_saver` 自动联动 NVMe APST 与 Wi-Fi PS 并受 `0021` 温控封顶保护）、USB-C xHCI 真中断驱动（`0024b`，`usb-host1` INTID 387），以及只读 PCIe ASPM 能力采集（`0025a`，`wrCnt=0`）。
+- **内屏原生 120 Hz + DPU 零拷贝 `flip=2` + SoC 三档温控（`0018`–`0021`）+ Metal `0020`**：BOE `0x0a92` 原生 `2560×1600 @ 120.00 Hz`（`x1e-dpu-90hz=2`）、`flip=2`（`0` 回退 / `0` 欠载）、`debug.x1e_power_profile`（日常 `51–58.5°C` / `0 RPM` 停转）及 `NativeAdrenoMetalV2.bundle`（`e2472811…`）。
+- **实验性功能（暂不适合日用，如实标注）**：独立扩展双屏（`0024c` + `0025b`，`x1e-ext=1`）已可在 `SKY 28U1` 点亮 `2560×1440 @ 60 Hz`（`Mirror: Off`、`vig=1`），**但实机目视验收出现外屏鼠标闪烁/偶发跳回旧桌面，且双屏触发 Adreno GPU 抢占超时 Hang 与 `scanout-sync` 卡死，导致内屏 Dock/GUI 缺块与系统卡死**——日常槽位请勿开启 `x1e-ext=1`。S2Idle 运行时二分（`xnu/0051`–`0052`）已合入并验过普通槽 `EPERM` 锁定，待专槽 `macos-test-sleep` 人工值守实测。
 
 ---
 
@@ -30,25 +31,25 @@
 
 | 功能 / 子系统 | 硬件规格 | 当前状态 | 说明 / 追踪 |
 | :--- | :--- | :--- | :--- |
-| **macOS 启动与 CPU** | Snapdragon X Elite `X1E-78-100`（12 核 Oryon，32 GB） | **正常工作** | 原生 macOS 27.3（`26C62`），`ArmCpu::start()` 中断顺序修复（`0002`），XNU `0014`/`0046`/`0047`/`0049`/`0050` |
-| **SoC 温控与功耗档位** | X1E 调频 + GMU DCVS + `x1e_tsens` + Acer EC（只读） | **正常工作** | 补丁 `0021`：`debug.x1e_power_profile`（`0` 静音 `2.19 GHz`、`1` 均衡 `3.21 GHz`、`2` 性能 `3.42 GHz`），日常 `51–58.5°C` / `0 RPM`。Acer EC 协议（`I2C6 @ 0x76`：`FC20/FC23/FC24/FC28`）已通过 DSDT 与 Ghidra 反编译 `qcpep8380.sys` 解码，为安全暂保持风扇只读 |
-| **GPU 与 Metal** | Adreno X1-85（`3d00000.gpu`，Acer `qcdxkmsuc8380.mbn`） | **正常工作** | `NativeAdrenoMetalV2.bundle`（`0020`，可执行文件 SHA256 `e2472811…`：PR #106 + `287888c` 修复 + `#123` bicubic + PR `#75` YCbCr + PR `#159` 窄行拷贝），`WindowServer` 全局加载；天气、HEIC/预览与探针全过；`MTLAssetUpgraderD` 保持禁用 |
-| **内屏显示与背光** | BOE `0x0a92`（`NE140QDM-NX2`）`2560×1600 @ 120 Hz` 8-bit sRGB IPS LCD，PMIC LPG PWM ch3（`gpio8`） | **正常工作（120 Hz + `flip=2`）** | 原生 1:1 `2560×1600 @ 120.00 Hz`（`0018`–`0019`，`x1e-dpu-90hz=2`，`com.apple.windowserver.displays.plist` 持久化，`60↔120 Hz` 热切换 `0` 欠载）+ DPU 零拷贝 `flip=2`（`1317` 次翻页 / `0` 回退）。注：面板为 8-bit 300 nit，无原生内屏 HDR |
-| **NVMe 固态存储** | Kingston `OM8PGP4`（`2646:501b`，`pcie@1bf8000`） | **正常工作** | 原生 APFS 容器 + `iSC`；内置盘 Ubuntu 26.04（编译/救援）+ macOS 27.3（`26C62`）双系统 |
+| **macOS 启动与 CPU** | Snapdragon X Elite `X1E-78-100`（12 核 Oryon，32 GB） | **正常工作** | 原生 macOS 27.3（`26C62`），`ArmCpu::start()` 中断顺序修复（`0002`），XNU `0014`/`0046`/`0047`/`0049`/`0050`/`0053`；纯黑 `-v vc-text=1` 跑码（`0022b`/`0023b`/`0053`） |
+| **SoC 温控与功耗档位** | X1E 调频 + GMU DCVS + `x1e_tsens` + Acer EC（只读） | **正常工作** | `0021` `debug.x1e_power_profile`（`0` 静音 `2.19 GHz`、`1` 均衡 `3.21 GHz`、`2` 性能 `3.42 GHz`，日常 `51–58.5°C` / `0 RPM`）+ `0024a` `debug.x1e_saver` 电池/负载省电自动联动 NVMe APST 与 Wi-Fi PS（零 EC 写入） |
+| **GPU 与 Metal** | Adreno X1-85（`3d00000.gpu`，Acer `qcdxkmsuc8380.mbn`） | **正常工作** | `NativeAdrenoMetalV2.bundle`（`0020`，可执行文件 SHA256 `e2472811…`：PR #106 + `287888c` 修复 + `#123` bicubic + PR `#75` YCbCr + PR `#159` 窄行拷贝），`WindowServer` 全局加载；`MTLAssetUpgraderD` 保持禁用 |
+| **内屏显示与背光** | BOE `0x0a92`（`NE140QDM-NX2`）`2560×1600 @ 120 Hz` 8-bit sRGB IPS LCD，PMIC LPG PWM ch3（`gpio8`） | **正常工作（120 Hz + `flip=2`）** | 原生 1:1 `2560×1600 @ 120.00 Hz`（`0018`–`0019`，`x1e-dpu-90hz=2`，`60↔120 Hz` 热切 `0` 欠载）+ DPU 零拷贝 `flip=2`（`0` 回退）+ `0023d` IOMFB 去 YUV。注：面板为 8-bit 300 nit，无原生内屏 HDR |
+| **NVMe 固态存储** | Kingston `OM8PGP4`（`2646:501b`，`pcie@1bf8000`） | **正常工作** | 原生 APFS + `iSC`；`0023e` 增量 klog（`+20 KB`）+ APST（`states=2`）；`0025a` 只读 ASPM 遥测（`wrCnt=0`；端点 `L1ExitLat=unlimited`，默认保持关闭） |
 | **键盘与触控板** | `i2c@b80000` 键盘 `0x3a` / 触控板 `0x2c` | **正常工作** | 按压键修复（`0001`）+ 触控板防误双击停顿修复（`0020` / PR `#146`） |
-| **Wi-Fi** | Qualcomm WCN7850（`pcie@1c08000`） | **正常工作** | `x1e-wpa_supplicant`（`en0`），5 GHz 11ax；`0017`–`0020` 补齐扫描缓存通知、`en0` 链路质量（供 `apsd`）、自动连网（`#162`）、26C62 IOCTL 白名单（`#176`，`strict-set=1`）与 5 GHz 扫描补查（`#158`） |
-| **蓝牙** | Qualcomm WCN7850（`serial@a98000`） | **正常工作** | `x1e-bluetool` + `com.apple.bluetoothd`，重启后保持可用，A2DP 音频已验 |
+| **Wi-Fi** | Qualcomm WCN7850（`pcie@1c08000`） | **正常工作** | `x1e-wpa_supplicant`（`en0`），5 GHz 11ax；`0017`–`0020`（`#162`/`#176`/`#158`）+ `0023f` station 省电（`debug.x1e_wifi_ps`）+ `0025a` 只读 ASPM 遥测（`L1ExitLat<=64us`） |
+| **蓝牙** | Qualcomm WCN7850（`serial@a98000`） | **正常工作** | `x1e-bluetool` + `com.apple.bluetoothd`，重启后保持可用，A2DP 音频已验；`0023g` `__DATA` 512 B 余量 |
 | **扬声器与内置麦克风** | 4× WSA8845（`swr0`/`swr2`）+ VA DMIC0/1 | **正常工作** | 通过 `org.sfa14.audio.plist` 开机自启；`xnu/0014` 修复 `os_workgroup_interval`，消除 `coreaudiod` workgroup 报错（`st=70 err=0`） |
+| **3.5mm 耳机孔** | Qualcomm `WCD9385`（`swr1` RX `0x06AD0000` / `swr2` TX `0x06D30000`） | **正常工作（`0023a`，需 `x1e-hp=1`）** | 完整 AudioReach + SoundWire 驱动（`0023a`）+ HAL v2.1（`X1EAudio.driver`，`d628094a…`）：播音、视频、4 次热插拔闭环（`bad=0/err=0/misses=0`）、CoreAudio 自动切换及耳麦硬件 DMA 采音均已真机验证（[笔记](docs/wcd9385-jack-notes.md)） |
 | **SMB / NFS 文件共享** | 内核文件系统驱动（`smbfs`、`nfs`） | **正常工作** | 补丁 `0020`（PR `#152`）：`nfs` 开机已加载，`smbfs` 可正常按需加载 |
 | **SMC 与传感器** | PMIC + `x1e_tsens` + EC 风扇 | **正常工作** | 补丁 `0015a`：`#KEY` + cmd 8 枚举，CPU/GPU 温度与风扇转速已接入 Stats |
 | **电池与充电阈值** | PMIC GLINK 电池 + `debug.x1e_batt_limit` | **正常工作** | 有符号充放电速率解码与断连过期处理（`0017`）；支持通过 `debug.x1e_batt_limit` 或 `SFA14 Control` 运行时限充 |
-| **USB-A 接口（×2）** | `usb_mp`（`0x0A400000`，Genesys `05e3:0610` + `05e3:0626` 集线器） | **正常工作** | 总线映射（`0004`）、多口 U3 挂起（`0005`）、集线器唤醒（`0006`），`0020` 只读实测确认 `PKTCNTSEL` 已为 `0` |
+| **USB-A 接口（×2）** | `usb_mp`（`0x0A400000`，Genesys `05e3:0610` + `05e3:0626` 集线器） | **正常工作** | 总线映射（`0004`）、多口 U3 挂起（`0005`）、集线器唤醒（`0006`）；`0024b` 单中断 host2 自动安全降级定时轮询 |
 | **HDMI 视频输出** | `mdss_dp2` → Acer 主板 DP2 HDMI，`GPIO126` HPD，RTD2171 桥接 | **正常工作** | 补丁 `0007`/`0009`/`0010`：原生 HBR2（`sfa14-hdmi on`，`2560×1440@75 Hz` 等比居中镜像，`VIG_2+VIG_3` 双拉取） |
 | **内置摄像头** | Sunplus UVC `1bcf:28c4` 挂于 `usb_2`（`0x0A200000`，单中断控制器） | **正常工作** | 补丁 `0008`–`0016`（虚拟 3 中断 xHCI + 等时工作循环唤醒）；Photo Booth 1080p MJPEG 实测 `~31.8 fps`，`0` 解码丢帧 |
-| **USB-C 接口（`DP0` 外接显示 & USB 3.x）** | `usb_1_ss0`（`0x0A600000`）+ Parade `PS8830` 重定时器（`i2c3@0x08`） | **攻坚中** | `0017` 合入 USB bulk-IN 修复（`debug.x1e_usb_rx`）。DP0：`0019` 加入 `auxReady` 防看门狗重启门禁，`0020` 修正 `DP_PHY_CTRL` 复位顺序恢复 DPCD/EDID（`SKY 28U1 4K`）；`0021` 的 QMP PHY0 BCR 复位打破 `MAINLINK_READY=0x8001` 死锁（TPS1 ready 首次置位）；`0021b` 证实 TPS1 期间单字节 `0x202` 亦遇 `NACK_DEFER`，正进行在线二分定位 |
-| **指纹识别** | Realtek USB 2.0 片上匹配（`3274:9003`） | **原型可用（CLI）** | macOS 正常枚举；用户态 `libusb` CLI 已在真机通过 0 号指纹槽匹配（`rc=0`）与错手指拦截（`rc=1`）；诊断版 PAM 原型已编好（暂保留密码认证待审完错误码）。骁龙平台无原生 SEP，无法实现原生 Touch ID |
-| **3.5mm 耳机孔** | Qualcomm `WCD9385`（`swr1` RX `0x06AD0000` / `swr2` TX `0x06D30000`） | **开发中（`0022` 就绪）** | 已解码 AudioReach 拓扑（`MM1 SG 0x4001 → RX_CODEC_DMA_RX_0 SG 0x4007`）与播放态寄存器差分（WCD9385 21 处 + RX-Macro 15 处）；`0020` 已合并只读 `debug.x1e_hp_jack`；`0022` Stage 1 真机插拔检测与 Stage 2 播放状态机已离线完成单测（[笔记](docs/wcd9385-jack-notes.md)） |
-| **睡眠 / S2Idle** | `machdep.x1e_sleep`（`0038`） | **排查中（默认禁用）** | 已测明全部硬件唤醒源（合盖 GPIO92、键盘 GPIO67、触控板 GPIO3、PMIC 电源键）；首轮 5 秒 S2Idle 测试在内核态黑屏挂起（首要嫌疑：主核虚拟定时器 PPI 27 未唤起 `WFI`）；四阶段二分诊断补丁（`0051`）已备好待 `0022` 验证；日常槽位保持 `SleepDisabled=1` |
+| **USB-C 接口（`DP0` 外接显示 & USB 3.x）** | `usb_1_ss0`（`0x0A600000`）+ Parade `PS8830` 重定时器（`i2c3@0x08`） | **镜像可用 / 独立扩展实验性** | USB：`0017` bulk-IN 修复 + `0024b` 真中断驱动（`INTID 387`，`waiting for interrupts`）。DP0 镜像：`0022a` LTTPR（`HBR1 2.7G×4` / `HBR2 5.4G×4`）+ `0024d/e/f` 活时钟清 `0x8001` 与安全 `parkD` 释放已验。**DP0 独立扩展（`0024c`+`0025b`，`x1e-ext=1`）**：实验性——可点亮 `SKY 28U1` `2560×1440@60`（`vig=1`、`Mirror: Off`），**存在双屏 GPU Hang（`scanout-sync` 卡死）与外屏鼠标闪烁/跳旧画面，暂勿用于日常** |
+| **指纹识别** | Realtek USB 2.0 片上匹配（`3274:9003`） | **原型可用（CLI）** | macOS 正常枚举；用户态 `libusb` CLI 已在真机通过 0 号指纹槽匹配（`rc=0`）与错手指拦截（`rc=1`）；诊断版 PAM 原型已编好。骁龙平台无原生 SEP，无法实现原生 Touch ID |
+| **睡眠 / S2Idle** | `machdep.x1e_sleep`（`0038` + `xnu/0051`–`0052`） | **排查中（日常默认禁用）** | 已测明硬件唤醒源（合盖 GPIO92、键盘 GPIO67、触控板 GPIO3、PMIC 电源键）；`xnu/0052` 新增运行时 Stage 1–5 二分与 GICv3 PPI 27 WFI 探针（仅 `macos-test-sleep` 专槽）并强制普通槽 `EPERM` 锁定（已验）；日常槽保持 `SleepDisabled=1` |
 | **硬件虚拟化** | EL2 / `kern.hv_support` | **不支持** | Gunyah Hypervisor 占用 EL2，XNU 运行于 EL1 |
 
 ---
@@ -57,19 +58,19 @@
 
 ### 补丁序列（`patches/`，按顺序应用于 `c0d3d98`）
 
-- `0001`–`0006` — 主板基础适配、`ArmCpu` 中断 PAC 修复（`0002`）、UniXNU GOP 最大分辨率（`0003`）、USB-A/USB4 总线映射与多口 U3 唤醒（`0004`–`0006`）
-- `0007`–`0016` — DP0 AUX/EDID 与 Acer 原生 HDMI（`DP2`）等比居中镜像（`0007`/`0009`/`0010`）、单中断 xHCI 虚拟化与 UVC 1080p 摄像头打通（`0008`–`0016`）、Stats 用 AppleSMC 传感器（`0015a`）、XNU `os_workgroup_interval` 音频修复（`patches/xnu/0012`、`0014`）
-- `0017` — 上游同步：26C62 菜单栏紧凑脚本、Wi-Fi 扫描缓存通知与 `en0` 链路质量、电池有符号速率与过期清零、DCVS 下限钳制、解除 `dasd` 拦截、USB DWC3.1 bulk-IN 补丁与 250 µs 轮询（`debug.x1e_usb_rx`）
-- `0018` — **内屏原生 120 Hz**（`BOE0a92` 实测时序、`X1EDpuTiming.h` 面板配置化与 60↔120 Hz 热切单测）、CDSP MXC 修复（`8fc4b0a`）、Wi-Fi `a8c95a6`、XNU `0046` 重启看门狗意图（`429ac5e`）、AUX/underrun/显示同步（`9007373`/`049a950`/`d26a3e9`）、实验性 `debug.x1e_dp0_dpcd`（`X1E_DP_DEBUG=1`）
-- `0019` — DP0 `DP_PHY_CTRL` 软复位、DP0 10-bpc `CONFIGURATION_CTRL`（`0x4277`）、训练前后寄存器诊断与 `debug.x1e_dp0_dpcd` **`auxReady` 防看门狗门禁**
-- `0020` — `0019b` 调整 DP0 PHY 复位到 QMP 初始化之前（恢复 DP0 EDID/DPCD）、只读 `debug.x1e_hp_jack`（`0020A`）、USB-A `0x0A400000` `mp_ro` 只读核验、Wi-Fi PR `#162` + `#176` + `#158`、触控板 PR `#146`、SMB/NFS PR `#152`、XNU PR `#150`/`#151`/`#155`（`0047`/`0049`/`0050`）
-- `0021` — **SFA14-11 专属 SoC 三档温控调度**（`debug.x1e_power_profile`）、DP0 QMP PHY0 BCR 复位脉冲 + GDSC 核查 + COM 重初始化（解锁 TPS1 ready），以及 `0021b` DP0 逐字节 AUX 回退（`fb=`）与 Linux 拆写对齐
+- `0001`–`0016` — 主板基础适配、`ArmCpu` 中断 PAC 修复（`0002`）、UniXNU GOP 最大分辨率（`0003`）、USB-A/USB4 多口修复（`0004`–`0006`）、DP0 AUX/EDID 与 Acer 原生 HDMI（`DP2`）等比居中镜像（`0007`/`0009`/`0010`）、单中断 xHCI 虚拟化与 UVC 1080p 摄像头（`0008`–`0016`）、AppleSMC 传感器（`0015a`）、XNU `os_workgroup_interval` 音频修复（`patches/xnu/0012`、`0014`）
+- `0017`–`0021` — 上游同步（`0017`）、**内屏原生 120 Hz**（`0018`–`0019`）、DP0 PHY 复位顺序 + Wi-Fi `#162/#176/#158` + SMB/NFS `#152` + 触控板 `#146` + XNU `0047/0049/0050`（`0020`）、**SFA14-11 专属 SoC 三档温控** + DP0 QMP BCR 复位与逐字节 AUX 回退（`0021`）
+- `0022a`–`0022b` — **DP0 Parade `PS8830` LTTPR** 链路训练（`0022a`）与 `-v` 延迟原分辨率切换修复开机花屏（`0022b`）
+- `0023a`–`0023g` — **完整 `WCD9385` 3.5mm 耳机与耳麦驱动**（`0023a`，已合入编译勘误）、清除 UEFI 显存残留实现纯黑 `-v` 背景（`0023b`）、DP0 暖重启安全清理 v2（`0023c`），以及 Tier-A 低功耗包：IOMFB 去 YUV（`0023d`）、NVMe 增量 klog + APST（`0023e`）、WCN7850 Wi-Fi 省电（`0023f`，独立参考 diff 见 `patches/ath12k/0001-station-power-save-sfa14.patch`）、蓝牙 `__DATA` 512 B 余量（`0023g`）
+- `0024a`–`0024f` — Tier-B 电池/负载时钟省电联动（`0024a`，已合入头文件顺序勘误）、USB 真中断 Phase 1（`0024b`）、实验性外屏独立扩展（`0024c`）、DP0 活时钟 `DP_SW_RESET` 与全指纹诊断（`0024d`）、`park` 门控前读回修复 AHB 挂起（`0024e`）与 `ctrl=13` 250 ms 沉定/复验窗（`0024f`，已合入编译勘误）
+- `0025a`–`0025b` — **PCIe ASPM Stage 0 纯只读能力诊断**（`0025a`：`debug.x1e_nvme_aspm_ro` / `debug.x1e_wifi_aspm_ro`，零 MMIO 写入）与实验性单管 `VIG_3` SKY 28U1 独立扩展（`0025b`，双屏 GPU Hang 与鼠标闪烁排查中）
+- `patches/xnu/0051`–`0053` — S2Idle 四阶段二分（`0051`）、运行时 Stage 1–5 二分 + GICv3 PPI 27 WFI + 普通槽 `EPERM` 锁定（`0052`），以及去除 XNU 副核开机黄橙彩条（`0053`）
 
 各版本完整验证数据与已部署 KC/Metal 哈希见 **[docs/PATCHES.md](docs/PATCHES.md)**；任务清单与路线图见 **[TASKS.md](TASKS.md)**。
 
 ### 工具、应用与文档
 
-- [scripts/apply-patches.sh](scripts/apply-patches.sh) — 一键幂等应用 `0001`–`0021`（含 XNU 补丁与启动参数长度校验）
+- [scripts/apply-patches.sh](scripts/apply-patches.sh) — 一键幂等应用全部 36 个 KC 补丁（`0001`–`0025b`）+ 5 个 XNU 补丁（`0012`/`0014`/`0051`–`0053`）与启动参数长度校验
 - [apps/SFA14Control](apps/SFA14Control) — 原生 SwiftUI 控制面板 v1.2.0（简体中文；CPU 功耗档位、运行时电池限充、音频/SMC/DP0 面板）
 - [scripts/patch-mac-img-data.sh](scripts/patch-mac-img-data.sh) / [scripts/install-metal-bundles.sh](scripts/install-metal-bundles.sh) / [scripts/post-install-macos.sh](scripts/post-install-macos.sh) — 离线 `mac.img` 修补、Metal 驱动安装与 macOS 初始化脚本
 - [scripts/probe_bk_a14.sh](scripts/probe_bk_a14.sh) — 只读硬件信息采集脚本
@@ -99,8 +100,8 @@ sudo bash tools/deploy-esp.sh --kc-profile 26C60 --no-bootnext
 *（如需编译实验性 `debug.x1e_dp0_dpcd` 调试接口，额外加 `X1E_DP_DEBUG=1`。）*
 
 ### 2. 推荐日用配置
-- **120 Hz + DPU 零拷贝**：启动参数带 `x1e-dpu-90hz=2 x1e-dpu-flip=2 x1e-dpu-pcc=0`（**保留 `-v vc-text=1`**），进桌面后在 **系统设置 → 显示器** 选一次 `120 Hz`，`WindowServer` 即可持久化记忆。
-- **SoC 三档温控（`0021`）**：`sudo sysctl -w debug.x1e_power_profile=0`（静音 `2.19 GHz`）、`1`（均衡 `3.21 GHz`，默认）或 `2`（性能 `3.42 GHz`）。
+- **120 Hz + DPU 零拷贝 + 3.5mm 耳机**：启动参数带 `x1e-dpu-90hz=2 x1e-dpu-flip=2 x1e-dpu-pcc=0 x1e-hp=1`（**保留 `-v vc-text=1`**；**日常槽请勿加 `x1e-ext=1` 与 `x1e-sleep=1`**），进桌面后在 **系统设置 → 显示器** 选一次 `120 Hz`，`WindowServer` 即可持久化记忆。
+- **SoC 三档温控（`0021`）与电池省电（`0024a`）**：`sudo sysctl -w debug.x1e_power_profile=0`（静音 `2.19 GHz`）、`1`（均衡 `3.21 GHz`，默认）或 `2`（性能 `3.42 GHz`）；`debug.x1e_saver`（`0` 电池自动、`1` 强制开、`2` 强制关）。
 
 ### 3. 离线修补 `mac.img` 数据卷并刷写
 ```bash

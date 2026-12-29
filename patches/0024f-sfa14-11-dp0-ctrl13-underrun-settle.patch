@@ -1,0 +1,173 @@
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 2d19e11..89c426c 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -10338,7 +10338,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+             }
+             st->desktopPrepared = false;
+             st->streamReady = true;
+-            IOSleep(100);
++            IOSleep(250);   /* 0023e: widened settle (was 100ms) -- boot-time load spikes produced a single first-frame underrun blip that the latch clear below then missed */
+             const uint32_t f0 = fDpuMdp[(intfBase + x1e_typec_dp::kIntfFrameCount) / 4u];
+             const uint32_t l0 = fDpuMdp[(intfBase + x1e_typec_dp::kIntfLineCount) / 4u];
+             fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;
+@@ -10355,14 +10355,39 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+                 ((fDpuMdp[(intfBase + 0x180u) / 4u] & fDpuMdp[(kMdpLm2 + 0x310u) / 4u] & 0x200u) != 0);
+             const uint32_t expected = static_cast<uint32_t>((uint64_t(st->mode.pclkKhz) * 1000u +
+                 uint32_t(st->mode.htotal) * st->mode.vtotal / 2u) / (uint32_t(st->mode.htotal) * st->mode.vtotal));
+-            const bool valid = linkHealthy && pixels && te && f1 - f0 + 3u >= expected &&
+-                               f1 - f0 <= expected + 5u && !(intr & hw.underrun) &&
+-                               gX1EDpConnectors.changes() == st->generation &&
+-                               !(fsr & kDpuSmmuFaultMask) && fDpuUnderrunCount == undInt0;
++            /* 0023e: the window verdict is a pure, host-tested policy (see
++             * Dp0MirrorWindowCheck in X1ETypecDp.h): everything healthy = pass;
++             * ONLY the DP0 underrun interrupt latch set with the driver-wide
++             * counter still clean = one 500ms re-verify; anything else fails
++             * outright (an internal-screen underrun bumps the driver counter
++             * and can never be retried). */
++            Dp0MirrorWindowCheck win{};
++            win.linkHealthy = linkHealthy;
++            win.pixels = pixels;
++            win.timingEn = te != 0u;
++            win.framesOk = f1 - f0 + 3u >= expected && f1 - f0 <= expected + 5u;
++            win.generationOk = gX1EDpConnectors.changes() == st->generation;
++            win.noSmmuFault = !(fsr & kDpuSmmuFaultMask);
++            win.noDriverUnderrun = fDpuUnderrunCount == undInt0;
++            win.noIntrUnderrun = !(intr & hw.underrun);
++            const Dp0MirrorVerdict verdict = dp0MirrorWindowVerdict(win);
++            bool valid = verdict == Dp0MirrorVerdict::Pass;
++            int und0Retry = 0;
++            if (verdict == Dp0MirrorVerdict::RetryUnderrun) {
++                und0Retry = 1;
++                const uint64_t undRetry0 = fDpuUnderrunCount;
++                fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;   /* drop the one-shot latch */
++                IOSleep(500);
++                const uint32_t f2 = fDpuMdp[(intfBase + x1e_typec_dp::kIntfFrameCount) / 4u];
++                const uint32_t intr2 = fDpuMdp[kMdpIntrStatus / 4u];
++                /* pass only on zero underrun of either kind AND a pipe that kept
++                 * advancing -- a persistent underrun still fails, never masked */
++                valid = dp0MirrorRetryOk({ f2 != f1, !(intr2 & hw.underrun) && fDpuUnderrunCount == undRetry0 });
++            }
+             snprintf(st->status, sizeof(st->status),
+-                     "mirror %s port=%u intf=%u opt=0x%x te=%u frames/s=%u line=%u->%u und0=%d intr=0x%x flush=0x%x fsr=0x%x undInt=%llu "
++                     "mirror %s port=%u intf=%u opt=0x%x te=%u frames/s=%u line=%u->%u und0=%d und0Retry=%d intr=0x%x flush=0x%x fsr=0x%x undInt=%llu "
+                      "src=%ux%u+%u+%u img=0x%x ctl0L=0x%x extL=0x%x lmOp=0x%x cfg=0x%x fmt=0x%x vbif(lim %x->%x halt %x->%x) %s %s",
+-                     valid ? "on" : "failed", st->portIndex, hw.intf, opts, te, f1 - f0, l0, l1, (intr & hw.underrun) ? 1 : 0, intr, flush, fsr,
++                     valid ? "on" : "failed", st->portIndex, hw.intf, opts, te, f1 - f0, l0, l1, (intr & hw.underrun) ? 1 : 0, und0Retry, intr, flush, fsr,
+                      (unsigned long long)(fDpuUnderrunCount - undInt0), rep.w, rep.h, rep.sx, rep.sy, rep.imgSize,
+                      rep.ctl0Layer, rep.ctlLayer, rep.lmOp, rep.intfCfg, rep.panelFmt, rep.vbifLimBefore, rep.vbifLimAfter,
+                      rep.vbifHaltBefore, rep.vbifHaltAfter, dh, err);
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index 6236381..be17c13 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -881,6 +881,44 @@ static inline Dp0LiveClkReset dp0LiveClkReset(const MmioOps &dp)
+     return r;
+ }
+ 
++/* 0023e (ctrl=13 bring-up window verdict, host-tested policy): the 1000ms mirror/
++ * extend health window is judged by a pure function. PASS needs everything healthy.
++ * Exactly one underrun shape may retry: the DP0 INTF underrun interrupt LATCH alone
++ * (und0=1) with the driver-wide underrun counter still clean -- the 02:43 boot-time
++ * blip (load 7.52, single first-frame underrun). An internal-screen underrun bumps
++ * the driver counter and must FAIL outright, never retry; so does any link/pixels/
++ * TE/fps/generation/SMMU failure. The single 500ms re-verify passes only on zero
++ * underrun of either kind AND a still-advancing pipe -- persistent underrun is
++ * never masked. */
++enum class Dp0MirrorVerdict { Pass, RetryUnderrun, Fail };
++
++struct Dp0MirrorWindowCheck {
++    bool linkHealthy = false;      /* DP0 lanes/status healthy (dp0HealthString) */
++    bool pixels = false;           /* MISR pixels flowing (when enabled) */
++    bool timingEn = false;         /* INTF timing engine enabled */
++    bool framesOk = false;         /* frame delta inside the expected window */
++    bool generationOk = false;     /* typec connector generation unchanged */
++    bool noSmmuFault = false;      /* DPU FSR SMMU fault mask clear */
++    bool noDriverUnderrun = false; /* driver-wide underrun counter unchanged (undInt) */
++    bool noIntrUnderrun = false;   /* DP0 INTF underrun interrupt latch clear (und0) */
++};
++
++static inline Dp0MirrorVerdict dp0MirrorWindowVerdict(const Dp0MirrorWindowCheck &c)
++{
++    const bool base = c.linkHealthy && c.pixels && c.timingEn && c.framesOk &&
++                      c.generationOk && c.noSmmuFault && c.noDriverUnderrun;
++    if (base && c.noIntrUnderrun) return Dp0MirrorVerdict::Pass;
++    if (base) return Dp0MirrorVerdict::RetryUnderrun; /* only und0==1: one re-verify */
++    return Dp0MirrorVerdict::Fail;
++}
++
++struct Dp0MirrorRetryCheck {
++    bool framesAdvanced = false; /* the pipe kept flipping frames through the window */
++    bool noUnderrun = false;     /* intr latch clear AND driver counter unchanged */
++};
++
++static inline bool dp0MirrorRetryOk(const Dp0MirrorRetryCheck &c) { return c.framesAdvanced && c.noUnderrun; }
++
+ static constexpr uint32_t kPhyErrNone = 0, kPhyErrCReady = 1, kPhyErrCmn = 2, kPhyErrStatus0 = 3,
+                           kPhyErrStatus1 = 4, kPhyErrFinal = 5, kPhyErrRate = 6;
+ 
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 9a06bd4..7686bad 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -1084,6 +1084,52 @@ void testDp0LiveClkReset()
+     }
+ }
+ 
++/* 0023e (ctrl=13 window verdict policy): persistent underrun must be rejected,
++ * the 02:43-style single latch blip with a clean driver counter gets exactly one
++ * re-verify (passing only when the pipe keeps advancing with zero underrun), and
++ * every other failure -- including an internal-screen underrun, which bumps the
++ * driver-wide counter -- rejects outright with no retry. */
++void testDp0MirrorWindowVerdict()
++{
++    using namespace x1e_typec_dp;
++    Dp0MirrorWindowCheck all{};
++    all.linkHealthy = all.pixels = all.timingEn = all.framesOk = true;
++    all.generationOk = all.noSmmuFault = all.noDriverUnderrun = all.noIntrUnderrun = true;
++    assert(dp0MirrorWindowVerdict(all) == Dp0MirrorVerdict::Pass);
++
++    /* the 02:43 shape: only the interrupt latch tripped, counter clean -> retry */
++    Dp0MirrorWindowCheck blip = all;
++    blip.noIntrUnderrun = false;
++    assert(dp0MirrorWindowVerdict(blip) == Dp0MirrorVerdict::RetryUnderrun);
++    /* the retry window: clean + advancing passes; still underrunning fails;
++     * a frozen pipe is not "zero underrun" and must fail too */
++    assert(dp0MirrorRetryOk({ true, true }));
++    assert(!dp0MirrorRetryOk({ true, false }));
++    assert(!dp0MirrorRetryOk({ false, true }));
++
++    /* internal-screen underrun: the driver-wide counter moved -> fail, no retry */
++    Dp0MirrorWindowCheck internal = all;
++    internal.noDriverUnderrun = false;
++    assert(dp0MirrorWindowVerdict(internal) == Dp0MirrorVerdict::Fail);
++    /* latch + counter together (a real sustained event) -> fail, no retry */
++    Dp0MirrorWindowCheck both = internal;
++    both.noIntrUnderrun = false;
++    assert(dp0MirrorWindowVerdict(both) == Dp0MirrorVerdict::Fail);
++
++    /* every other condition rejects outright: link, pixels, TE, frame drop,
++     * connector-generation change, SMMU fault */
++    Dp0MirrorWindowCheck bad = all;
++    bad.linkHealthy = false;         assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    bad = all; bad.pixels = false;   assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    bad = all; bad.timingEn = false; assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    bad = all; bad.framesOk = false; assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    bad = all; bad.generationOk = false; assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    bad = all; bad.noSmmuFault = false;  assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    /* an underrun blip on top of any other failure still rejects -- retry never masks */
++    bad = blip; bad.noSmmuFault = false;  assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++    bad = blip; bad.framesOk = false;     assert(dp0MirrorWindowVerdict(bad) == Dp0MirrorVerdict::Fail);
++}
++
+ void testVideoStreamMath()
+ {
+     using namespace x1e_typec_dp;
+@@ -1989,6 +2035,7 @@ int main()
+     testQmpComInitDp();
+     testDp0ParkForPhyReset();
+     testDp0LiveClkReset();
++    testDp0MirrorWindowVerdict();
+     printf("test_typec_dp: ALL_PASSED\n");
+     return 0;
+ }

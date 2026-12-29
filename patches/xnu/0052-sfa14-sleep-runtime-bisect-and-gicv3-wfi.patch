@@ -1,0 +1,307 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 64af1dc..cc66c12 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -470,6 +470,46 @@ SYSCTL_ULONG(_debug, OID_AUTO, trap_telemetry_capacity_dropped_events,
+ #endif /* CONFIG_TELEMETRY && (DEBUG || DEVELOPMENT) */
+ 
+ #if defined(__arm64__) && defined(BCM2837)
++#include <os/atomic_private.h>
++extern int x1e_stage_io(int *, bool);
++extern size_t x1e_trace_format(char *, size_t);
++
++static int
++sysctl_x1e_stage SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = 0;
++	(void)x1e_stage_io(&val, false);
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	return x1e_stage_io(&val, true);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, x1e_sleep_stage,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_x1e_stage, "I", "Next X1E suspend probe (0 = normal sleep)");
++
++static int
++sysctl_x1e_diag SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	static char buf[8192];
++	static uint32_t busy;
++	if (!os_atomic_cmpxchg(&busy, 0u, 1u, acquire)) {
++		return EBUSY;
++	}
++	size_t n = x1e_trace_format(buf, sizeof(buf));
++	int err = n ? SYSCTL_OUT(req, buf, n + 1) : EOVERFLOW;
++	os_atomic_store(&busy, 0u, release);
++	return err;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, x1e_sleep_diag,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_x1e_diag, "A", "Last completed X1E sleep probe");
++
+ extern bool x1e_sleep_enabled(void);
+ extern int  x1e_sleep_set_enabled(int enable);
+ extern uint32_t x1e_sleep_get_max_secs(void);
+@@ -506,7 +546,7 @@ sysctl_debug_x1e_sleep_enable SYSCTL_HANDLER_ARGS
+ }
+ 
+ SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_enable,
+-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_sleep_enable, "I",
+     "X1E80100 S2Idle enable switch (0=off, 1=on)");
+ 
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index 6ecc740..7f31e97 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -60,6 +60,10 @@
+ 
+ #if defined(__arm64__) && defined(BCM2837)
+ 
++#include <sys/errno.h>
++#define X1E_PMR "S3_0_C4_C6_0"
++#define X1E_GROUP "S3_0_C12_C12_7"
++static bool x1e_sleep_opted;
+ #define X1E_ICC_IAR1_EL1      "S3_0_C12_C12_0"
+ #define X1E_ICC_EOIR1_EL1     "S3_0_C12_C12_1"
+ #define X1E_ICC_HPPIR1_EL1    "S3_0_C12_C12_2"
+@@ -150,6 +154,9 @@ x1e_sleep_enabled(void)
+ int
+ x1e_sleep_set_enabled(int enable)
+ {
++	if (enable && !x1e_sleep_opted) {
++		return EPERM;
++	}
+ 	os_atomic_store(&x1e_sleep_on, enable ? 1 : 0, release);
+ 	return 0;
+ }
+@@ -615,10 +622,13 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 
+ /* SFA14: one writer, system sleep thread. Volatile RAM only while parked. */
+ static uint32_t x1e_diag_stage;
+-static volatile struct {
+-	uint64_t at;
++static uint32_t x1e_next_stage;
++struct x1e_sample {
++	uint64_t at, cval;
++	uint32_t pmr, group;
+ 	uint32_t tag, parked, frozen, ctl, hppir, daif;
+-} x1e_diag_trace[24];
++};
++static volatile struct x1e_sample x1e_diag_trace[24];
+ static uint32_t x1e_diag_count;
+ 
+ static void
+@@ -628,6 +638,9 @@ x1e_diag_mark(uint32_t tag)
+ 		return;
+ 	}
+ 	const uint32_t i = x1e_diag_count;
++	x1e_diag_trace[i].pmr = (uint32_t)__builtin_arm_rsr64(X1E_PMR);
++	x1e_diag_trace[i].group = (uint32_t)__builtin_arm_rsr64(X1E_GROUP);
++	x1e_diag_trace[i].cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+ 	x1e_diag_trace[i].at = x1e_cntvct();
+ 	x1e_diag_trace[i].parked = os_atomic_load(&x1e_parked, acquire);
+ 	x1e_diag_trace[i].frozen = os_atomic_load(&x1e_frozen_ack, acquire);
+@@ -638,9 +651,87 @@ x1e_diag_mark(uint32_t tag)
+ 	x1e_diag_count = i + 1u;
+ }
+ 
++/* Copy only after unpark. Never hold this lock across formatting or copyout. */
++struct x1e_snapshot {
++	uint32_t stage, count;
++	struct x1e_sample row[24];
++};
++static struct x1e_snapshot x1e_last;
++static uint32_t x1e_busy;
++
++static void
++x1e_snapshot_lock(void)
++{
++	disable_preemption();
++	while (!os_atomic_cmpxchg(&x1e_busy, 0u, 1u, acquire)) {
++		__asm__ volatile("yield");
++	}
++}
++
++static void
++x1e_snapshot_unlock(void)
++{
++	os_atomic_store(&x1e_busy, 0u, release);
++	enable_preemption();
++}
++
++int x1e_stage_io(int *, bool);
++size_t x1e_trace_format(char *, size_t);
++
++int
++x1e_stage_io(int *v, bool write_stage)
++{
++	if (!write_stage) {
++		*v = (int)os_atomic_load(&x1e_next_stage, acquire);
++		return 0;
++	}
++	if (!x1e_sleep_opted || !x1e_sleep_enabled()) {
++		return EPERM;
++	}
++	if (*v < 0 || *v > 5) {
++		return EINVAL;
++	}
++	os_atomic_store(&x1e_next_stage, (uint32_t)*v, release);
++	return 0;
++}
++
++size_t
++x1e_trace_format(char *buf, size_t len)
++{
++	struct x1e_snapshot snap;
++	x1e_snapshot_lock();
++	snap = x1e_last;
++	x1e_snapshot_unlock();
++	int n = snprintf(buf, len, "stage=%u count=%u", snap.stage, snap.count);
++	if (n < 0 || (size_t)n >= len) {
++		return 0;
++	}
++	size_t used = (size_t)n;
++	for (uint32_t i = 0; i < snap.count; i++) {
++		const struct x1e_sample *r = &snap.row[i];
++		n = snprintf(buf + used, len - used,
++		    "\ntag=%u ticks=%llu parked=%#x frozen=%#x daif=%#x ctl=%#x cval=%llu cntvct=%llu hppir=%u pmr=%#x igrpen1=%#x",
++		    r->tag, (unsigned long long)(r->at - snap.row[0].at), r->parked, r->frozen,
++		    r->daif, r->ctl, (unsigned long long)r->cval, (unsigned long long)r->at,
++		    r->hppir, r->pmr, r->group);
++		if (n < 0 || (size_t)n >= len - used) {
++			return 0;
++		}
++		used += (size_t)n;
++	}
++	return used;
++}
++
+ static void
+ x1e_diag_dump(void)
+ {
++	x1e_snapshot_lock();
++	x1e_last.stage = x1e_diag_stage;
++	x1e_last.count = x1e_diag_count;
++	for (uint32_t i = 0; i < x1e_diag_count; i++) {
++		x1e_last.row[i] = x1e_diag_trace[i];
++	}
++	x1e_snapshot_unlock();
+ 	for (uint32_t i = 0; i < x1e_diag_count; ++i) {
+ 		printf("[x1e-bisect] stage=%u tag=%u t=%llu parked=%#x frozen=%#x ctl=%#x hppir=%u daif=%#x\n",
+ 		    x1e_diag_stage, x1e_diag_trace[i].tag, (unsigned long long)x1e_diag_trace[i].at,
+@@ -651,7 +742,7 @@ x1e_diag_dump(void)
+ 
+ /* Never acknowledge an interrupt here. The normal return path restores the timer. */
+ static int
+-x1e_diag_probe(uint64_t frq)
++x1e_diag_probe(uint64_t frq, bool five)
+ {
+ 	if (x1e_diag_stage == 3u) {
+ 		const uint64_t t = x1e_cntvct();
+@@ -664,7 +755,7 @@ x1e_diag_probe(uint64_t frq)
+ 		x1e_diag_mark(32);
+ 		return X1E_WAKE_ABORTED;
+ 	}
+-	if (x1e_diag_stage != 4u || (__builtin_arm_rsr64("DAIF") & 0x80u) == 0u) {
++	if ((!five && x1e_diag_stage != 4u) || (__builtin_arm_rsr64("DAIF") & 0x80u) == 0u) {
+ 		x1e_diag_mark(40);
+ 		return X1E_WAKE_ABORTED;
+ 	}
+@@ -678,7 +769,7 @@ x1e_diag_probe(uint64_t frq)
+ 			continue;
+ 		}
+ 		x1e_diag_mark(42);
+-		x1e_timer_in(frq / 100u);
++		x1e_timer_in(frq / (five ? 20u : 100u));
+ 		x1e_diag_mark(43);
+ 		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) != 1u ||
+ 		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) != 1023u) {
+@@ -701,18 +792,53 @@ x1e_diag_probe(uint64_t frq)
+ }
+ 
+ 
++/* One 50 ms step, below any nonzero max_s. No IAR/EOIR or GICR writes. */
++static int
++x1e_probe5(uint64_t frq)
++{
++	if ((__builtin_arm_rsr64("DAIF") & 0x80u) == 0u) {
++		x1e_diag_mark(50);
++		return X1E_WAKE_ABORTED;
++	}
++	const uint64_t pmr = __builtin_arm_rsr64(X1E_PMR);
++	const uint64_t group = __builtin_arm_rsr64(X1E_GROUP);
++	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	__builtin_arm_wsr64("CNTV_CTL_EL0", 0);
++	__builtin_arm_isb(ISB_SY);
++	__builtin_arm_wsr64(X1E_PMR, 0xffu);
++	__builtin_arm_wsr64(X1E_GROUP, 1u);
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++	x1e_diag_mark(51);
++	int reason = x1e_diag_probe(frq, true);
++	__builtin_arm_wsr64("CNTV_CTL_EL0", 0);
++	__builtin_arm_isb(ISB_SY);
++	__builtin_arm_wsr64(X1E_GROUP, group);
++	__builtin_arm_wsr64(X1E_PMR, pmr);
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", cval);
++	__builtin_arm_isb(ISB_SY);
++	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
++	__builtin_arm_isb(ISB_SY);
++	x1e_diag_mark(reason == X1E_WAKE_TIMER ? 52 : 53);
++	return reason;
++}
++
+ int
+ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ {
+ 	if (!x1e_sleep_enabled()) {
+ 		return X1E_WAKE_ABORTED;
+ 	}
++	x1e_diag_stage = os_atomic_load(&x1e_next_stage, acquire);
+ 	if (x1e_diag_stage) {
+ 		x1e_diag_count = 0;
+ 		printf("[x1e-bisect] stage=%u after PreSleep frq=%llu\n", x1e_diag_stage,
+ 		    (unsigned long long)__builtin_arm_rsr64("CNTFRQ_EL0"));
+ 		x1e_diag_mark(1);
+-		if (x1e_diag_stage == 1u || x1e_diag_stage > 4u ||
++		if (x1e_diag_stage == 1u || x1e_diag_stage > 5u ||
+ 		    __builtin_arm_rsr64("CNTFRQ_EL0") < 1000u) {
+ 			x1e_sleep_aborts++;
+ 			x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
+@@ -827,7 +953,8 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 
+ 	/* 3. Low-power poll loop on boot CPU */
+ 	bool ipi = false;
+-	int reason = x1e_diag_stage ? x1e_diag_probe(frq) :
++	int reason = x1e_diag_stage == 5u ? x1e_probe5(frq) :
++	    x1e_diag_stage ? x1e_diag_probe(frq, false) :
+ 	    x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 
+@@ -970,8 +1097,13 @@ static void
+ x1e_sleep_init(void)
+ {
+ 	PE_parse_boot_argn("x1e-sleep-stage", &x1e_diag_stage, sizeof(x1e_diag_stage));
++	if (x1e_diag_stage > 5u) {
++		x1e_diag_stage = 1u;
++	}
++	os_atomic_store(&x1e_next_stage, x1e_diag_stage, release);
+ 	uint32_t on = 0u;
+-	if (PE_parse_boot_argn("x1e-sleep", &on, sizeof(on)) && on != 0u) {
++	if (PE_parse_boot_argn("x1e-sleep", &on, sizeof(on)) && on == 1u) {
++		x1e_sleep_opted = true;
+ 		os_atomic_store(&x1e_sleep_on, 1, release);
+ 	}
+ 	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));

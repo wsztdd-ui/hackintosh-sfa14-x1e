@@ -2,10 +2,15 @@
 # Apply Acer Swift 14 AI (SFA14-11 / X1E-78-100) patches onto a clean
 # sqlsec/Snapdragon-Hackintosh checkout (base commit: c0d3d9870e02ab16f64d8cd9a497426002b2ec89).
 #
-# Verified on 2026-12-29: patches/0001,0004-0006,0007-0016,0017-0021 (and 0002 to
-# the build tree) apply cleanly in the order below. patches/xnu/* and the XNU
+# Verified on 2026-12-30: all 36 KC patches (0001, 0004-0021, 0022a-0025b) apply
+# cleanly in the order below (0002 applies to the generated build tree; 0003
+# targets UniXNU edk2). patches/xnu/* (0012, 0014, 0051, 0052, 0053) and the XNU
 # series entries added by 0018/0020 (0046/0047/0049/0050) target the XNU source
 # tree (build/xnu-x1e/xnu) and require a full kernel rebuild, not KC_ONLY=1.
+#
+# Note: patches/ath12k/0001-station-power-save-sfa14.patch is a standalone audit
+# reference equivalent to the in-memory patcher wired by 0023f; do not apply it
+# separately.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,7 +42,7 @@ apply_repo_patch() {
   fi
 }
 
-# KC / native-kext patch series (ordered). 0002 and 0003 are handled separately below.
+# KC / native-kext patch series (ordered, 36 patches). 0002 and 0003 are handled separately below.
 KC_PATCHES=(
   0001-sfa14-11-snapdragon-hackintosh.patch
   0004-sfa14-11-usb-usb4-bus-mapping.patch
@@ -58,6 +63,23 @@ KC_PATCHES=(
   0019-sfa14-11-dp0-phyreset-bpc-and-debug-gate.patch
   0020-sfa14-11-dp0-order-hp-passive-wifi-smb-trackpad-xnu.patch
   0021-sfa14-11-soc-thermal-profiles-and-dp0-bcr-aux-fallback.patch
+  0022a-sfa14-11-dp0-lttpr.patch
+  0022b-sfa14-11-boot-v-defer-native2560.patch
+  0023a-sfa14-11-wcd9385-headphone-full.patch
+  0023b-sfa14-11-bootv-clean.patch
+  0023c-sfa14-11-dp0-warmreboot-teardown.patch
+  0023d-sfa14-11-iomfb-yuv-unsupported.patch
+  0023e-sfa14-11-nvme-klog-apst.patch
+  0023f-sfa14-11-wifi-station-power-save.patch
+  0023g-sfa14-11-bt-kc-data-margin.patch
+  0024a-sfa14-11-tier-b-battery-saver.patch
+  0024b-sfa14-11-usb-irq-line-phase1.patch
+  0024c-sfa14-11-ext-display-sky28u1.patch
+  0024d-sfa14-11-dp0-liveclk-reset-diag.patch
+  0024e-sfa14-11-dp0-park-read-before-gate.patch
+  0024f-sfa14-11-dp0-ctrl13-underrun-settle.patch
+  0025a-sfa14-11-pcie-aspm-stage0-ro.patch
+  0025b-sfa14-11-ext-display-single-vig3-sky28u1.patch
 )
 
 echo "==> Applying KC patch series (${#KC_PATCHES[@]} patches)..."
@@ -86,18 +108,41 @@ done
 # 0003: UniXNU GOP max mode — applies to the UniXNU (edk2) repo, not this checkout.
 echo "==> Note: patches/0003-unixnu-gop-max-mode.patch applies to the UniXNU bootloader repo (package/UniXNUPkg/Library/UniXNULib/Ui.c), not to $TARGET."
 
-# XNU source patches (bsd/kern/sys_work_interval.c): diagnostics first, then the
-# os_workgroup_interval instance fix. Full rebuild required (do NOT use KC_ONLY=1).
+# Sync XNU series patches (0051/0052/0053) into $TARGET/patches/xnu-x1e/ so fresh full builds pick them up.
+XNU_SERIES_PATCHES=(
+  0051-sfa14-sleep-bisect.patch
+  0052-sfa14-sleep-runtime-bisect-and-gicv3-wfi.patch
+  0053-sfa14-bootv-no-secondary-bars.patch
+)
+if [[ -f "$TARGET/patches/xnu-x1e/series" ]]; then
+  echo "==> Registering XNU series patches (${#XNU_SERIES_PATCHES[@]} patches) in $TARGET/patches/xnu-x1e/..."
+  for sp in "${XNU_SERIES_PATCHES[@]}"; do
+    cp "$REPO_ROOT/patches/xnu/$sp" "$TARGET/patches/xnu-x1e/$sp"
+    if ! grep -qxF "$sp" "$TARGET/patches/xnu-x1e/series"; then
+      printf '%s\n' "$sp" >> "$TARGET/patches/xnu-x1e/series"
+      echo "    added    patches/xnu-x1e/$sp"
+    else
+      echo "    present  patches/xnu-x1e/$sp"
+    fi
+  done
+fi
+
+# XNU source patches: work-interval diagnostics/instance fix (0012/0014) + S2Idle
+# runtime bisection (0051/0052) + boot-v secondary-bar removal (0053).
+# Full rebuild required whenever XNU patches change (do NOT use KC_ONLY=1).
 XNU_PATCHES=(
   0012-xnu-work-interval-diag.patch
   0014-xnu-work-interval-instance.patch
+  0051-sfa14-sleep-bisect.patch
+  0052-sfa14-sleep-runtime-bisect-and-gicv3-wfi.patch
+  0053-sfa14-bootv-no-secondary-bars.patch
 )
 XNU_ROOT=""
 for cand in "$TARGET/build/xnu-x1e/xnu" "$TARGET/build/xnu-x1e"; do
   if [[ -f "$cand/bsd/kern/sys_work_interval.c" ]]; then XNU_ROOT="$cand"; break; fi
 done
 if [[ -n "$XNU_ROOT" ]]; then
-  echo "==> Checking XNU patches against $XNU_ROOT ..."
+  echo "==> Checking XNU patches (${#XNU_PATCHES[@]} patches) against $XNU_ROOT ..."
   for xp in "${XNU_PATCHES[@]}"; do
     p="$REPO_ROOT/patches/xnu/$xp"
     [[ -f "$p" ]] || { echo "ERROR: missing $p" >&2; exit 1; }
@@ -112,7 +157,7 @@ if [[ -n "$XNU_ROOT" ]]; then
     fi
   done
 else
-  echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually to bsd/kern/sys_work_interval.c."
+  echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually once unpacked (0051-0053 are registered in patches/xnu-x1e/series)."
 fi
 
 echo "==> Validating boot-args length (<= 1023 bytes)..."

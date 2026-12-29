@@ -1,0 +1,446 @@
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index a9c81eb..3b302e0 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -730,6 +730,100 @@ static constexpr uint32_t kDpPhyCtrlSwResetPll    = 0x01u;  /* DP_PHY_CTRL_SW_RE
+ /* TRAINING CONFIGURATION_CTRL: BPC=2 (10 bpc, 30 bpp) like Linux config_ctrl_streams */
+ static constexpr uint32_t kDpCfgBpc10             = 0x200u;
+ 
++/* 0023 DP0 warm-reboot teardown (Fix A/D v2, REPORT-dp0-warmreboot-8001.md): reproduce
++ * the tail of Linux msm_dp_ctrl_off_link() -- mainlink disable, STATE_CTRL clear,
++ * DISP_CC dptx0 link/intf/pixel branches gated, link RCG parked on XO.  A warm reboot
++ * from a live mirror leaves those branches enabled; pulsing the PHY BCRs in that state
++ * kills their parent PLL, and the DP_SW_RESET that follows releases into a dead
++ * link-clock domain, wedging TPS1-ready at MAINLINK_READY=0x8001 in state no register
++ * readback exposes.  Gating the tree first makes every later reset identical to a
++ * clean boot.
++ *
++ * v2 clock-safety contract (the v1 lesson): the DP0 link block registers
++ * (MAINLINK_CTRL 0x400 / STATE_CTRL 0x404) are only clocked while the dptx0
++ * link/intf/aux branches actually run -- touching them on a clean boot, where those
++ * branches are still gated, hangs the AHB bus (observed: SError -> x1e-panic-wait
++ * watchdog reboot, 2026-12-29 22:55).  So the probe reads ONLY DISP_CC CBCRs (safe
++ * once mdssGdsc/dAhb are on); on a clean boot (all three main branches gated) the
++ * teardown is a complete no-op and dp0 is never even mapped by the callers; the DP
++ * registers are written only when link+intf+aux all report running.  MmioOps-based so
++ * the host unit test can drive the exact register sequence. */
++struct Dp0ParkProbe {
++    uint32_t cPix = 0u, cIntf = 0u, cLink = 0u, cAux = 0u; /* raw CBCR samples */
++    bool teardownNeeded = false; /* any of pixel/intf/link not gated (warm-reboot leftover) */
++    bool dpSafe = false;         /* link+intf+aux all running -> DP0 link regs are clocked */
++};
++
++struct Dp0ParkLog {
++    bool dpTouched = false;      /* the DP registers were written (probe.dpSafe held) */
++    uint32_t stateCtrl = 0u;     /* readback after the park (valid when dpTouched) */
++    uint32_t mainlinkCtrl = 0u;  /* readback: 0x03800001 mask cleared, other bits kept */
++    uint32_t cPix = 0u, cIntf = 0u, cLink = 0u; /* last CBCR sample per gated branch */
++    bool rcgCommitted = false;   /* link RCG update handshake finished within the bound */
++};
++
++static inline Dp0ParkProbe dp0ParkProbeClocks(const MmioOps &disp, const DpHardware &hw)
++{
++    Dp0ParkProbe p{};
++    p.cPix = disp.rd32(disp.ctx, hw.pixelCbcr);
++    p.cIntf = disp.rd32(disp.ctx, hw.intfCbcr);
++    p.cLink = disp.rd32(disp.ctx, hw.linkCbcr);
++    p.cAux = disp.rd32(disp.ctx, hw.auxCbcr);
++    p.teardownNeeded = !((p.cPix & kClkOffBit) && (p.cIntf & kClkOffBit) && (p.cLink & kClkOffBit));
++    p.dpSafe = ((p.cLink | p.cIntf | p.cAux) & kClkOffBit) == 0u;
++    return p;
++}
++
++static inline void dp0ParkForPhyReset(const MmioOps &disp, const MmioOps *dp,
++                                      const DpHardware &hw, const Dp0ParkProbe &pr,
++                                      Dp0ParkLog *log)
++{
++    if (!pr.teardownNeeded) return; /* clean boot: zero MMIO past the four probe reads */
++    bool dpTouched = false;
++    if (pr.dpSafe && dp) {
++        dp->wr32(dp->ctx, kDpStateCtrl, 0u);
++        dp->wr32(dp->ctx, kDpMainlinkCtrl, dp->rd32(dp->ctx, kDpMainlinkCtrl) & ~0x03800001u);
++        dpTouched = true;
++    }
++    auto gate = [&disp](uint32_t cbcr, uint32_t *out) {
++        uint32_t v = disp.rd32(disp.ctx, cbcr);
++        if ((v & kClkOffBit) == 0u) {
++            disp.wr32(disp.ctx, cbcr, v & ~kClkEnableBit);
++            /* bounded poll; a dead parent may never ack the halt -- tolerate it */
++            for (uint32_t i = 0; i < 200u; ++i) {
++                v = disp.rd32(disp.ctx, cbcr);
++                if (v & kClkOffBit) break;
++                disp.delayUs(disp.ctx, 10u);
++            }
++        }
++        *out = v;
++    };
++    uint32_t cPix = 0u, cIntf = 0u, cLink = 0u;
++    gate(hw.pixelCbcr, &cPix);
++    gate(hw.intfCbcr, &cIntf);
++    gate(hw.linkCbcr, &cLink);
++    /* park the link RCG on bi_tcxo (src=0, hid_div=0) so the next ctrl=4 performs a
++     * real XO->PLL parent commit, exactly like a clean (from-Ubuntu) boot does */
++    disp.wr32(disp.ctx, hw.linkRcg + 4u, 0u);
++    disp.wr32(disp.ctx, hw.linkRcg, disp.rd32(disp.ctx, hw.linkRcg) | kRcgUpdateBit);
++    bool committed = false;
++    for (uint32_t i = 0; i < 200u; ++i) {
++        if ((disp.rd32(disp.ctx, hw.linkRcg) & kRcgUpdateBit) == 0u) { committed = true; break; }
++        disp.delayUs(disp.ctx, 10u);
++    }
++    if (log) {
++        log->dpTouched = dpTouched;
++        if (dpTouched && dp) {
++            log->stateCtrl = dp->rd32(dp->ctx, kDpStateCtrl);
++            log->mainlinkCtrl = dp->rd32(dp->ctx, kDpMainlinkCtrl);
++        }
++        log->cPix = cPix;
++        log->cIntf = cIntf;
++        log->cLink = cLink;
++        log->rcgCommitted = committed;
++    }
++}
++
+ static constexpr uint32_t kPhyErrNone = 0, kPhyErrCReady = 1, kPhyErrCmn = 2, kPhyErrStatus0 = 3,
+                           kPhyErrStatus1 = 4, kPhyErrFinal = 5, kPhyErrRate = 6;
+ 
+@@ -2868,6 +2962,43 @@ static inline int releasePortLocked(Dp0State *st, DpConnectors &connectors, cons
+         snprintf(st->status, sizeof(st->status), "mirror off, shared or tunneled mode owns port");
+         return 0;
+     }
++    if (st->portIndex == 0u) {
++        /* 2023 Fix D v2 (DP0): leave the link tree in Linux msm_dp_ctrl_off_link()
++         * shape on release, so a warm reboot -- even straight from a live mirror --
++         * hands the next boot a clean DISP_CC/mainlink state instead of enabled
++         * branches clocked from a PHY0 that the next ctrl=3 will hard-reset.  Same
++         * v2 clock-safety contract as Fix A: probe CBCRs first; clean state (all
++         * branches gated, e.g. a second ctrl=19 after a Fix D teardown) is a zero-MMIO
++         * no-op and dp0 is never mapped. */
++        volatile uint8_t *gccD = nullptr, *dispD = nullptr;
++        IOMemoryMap *mGccD = mapPhys(kGccPhysBase, kGccPhysSize, &gccD);
++        IOMemoryMap *mDispD = nullptr, *mDp0D = nullptr;
++        if (mGccD && (mmioRd32(gccD, kGccDispAhbCbcr) & kClkOffBit) == 0u)
++            mDispD = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispD);
++        if (mDispD) {
++            const uint32_t mdssGdsc = mmioRd32(dispD, kDispCcMdssGdscr);
++            const uint32_t dAhb = mmioRd32(dispD, kDispCcAhbCbcr);
++            if ((mdssGdsc & kGdscPwrOnBit) != 0u && (dAhb & kClkOffBit) == 0u) {
++                KernMmioCtx dcc{dispD};
++                MmioOps dco{&dcc, kernRd32, kernWr32, kernDelayUs};
++                const Dp0ParkProbe pr = dp0ParkProbeClocks(dco, st->hardware());
++                if (pr.teardownNeeded) {
++                    volatile uint8_t *dp0D = nullptr;
++                    mDp0D = mapPhys(st->hardware().dpBase, kDpPhysSize, &dp0D);
++                    if (mDp0D) {
++                        KernMmioCtx dpc{dp0D};
++                        MmioOps dpo{&dpc, kernRd32, kernWr32, kernDelayUs};
++                        dp0ParkForPhyReset(dco, &dpo, st->hardware(), pr, nullptr);
++                    } else {
++                        dp0ParkForPhyReset(dco, nullptr, st->hardware(), pr, nullptr);
++                    }
++                }
++            }
++        }
++        if (mDp0D) mDp0D->release();
++        if (mDispD) mDispD->release();
++        if (mGccD) mGccD->release();
++    }
+     if (st->route.saved) {
+         volatile uint8_t *gcc = nullptr, *phy = nullptr;
+         IOMemoryMap *clocks = mapPhys(kGccPhysBase, kGccPhysSize, &gcc);
+@@ -2906,6 +3037,11 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+     st->auxReady = st->linkTrained = st->streamReady = st->desktopPrepared = false;
+     st->edidLen = 0;
+     st->edidSum = {};
++    /* 0023 Fix A guard: never tear the link tree down under a live mirror pipeline. */
++    if (st->pipeActive) {
++        snprintf(st->status, sizeof(st->status), "ctrl=3 err=pipe_active (run ctrl=14 first)");
++        return EBUSY;
++    }
+     if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xff01u) {
+         snprintf(st->status, sizeof(st->status), "ctrl=3 err=no_dp_hpd");
+         return ENODEV;
+@@ -2946,6 +3082,27 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+     /* DP0 only: the QMP PHY power-domain is GCC_USB_0_PHY_GDSC at phyReset+0x24
+      * (Linux DT power-domains), not the USB30 controller GDSC at usbBase+4. */
+     const bool phyGdscOk = st->portIndex != 0u || ensureGdscOn(gcc, hw.phyReset + 0x24u, &phyGdsc);
++    if (st->portIndex == 0u) {
++        /* 2023 Fix A v2 (DP0 only): Linux-shaped teardown BEFORE the BCR pulses below.
++         * A warm reboot from a live mirror leaves MAINLINK_CTRL enabled and the DISP_CC
++         * dptx0 branches clocking from PHY0; resetting PHY0 in that state kills their
++         * parent PLL and the DP_SW_RESET further down releases into a dead link-clock
++         * domain (warm-reboot 0x8001 TPS1 wedge, REPORT-dp0-warmreboot-8001.md §3).
++         * Probe the CBCRs first: on a clean boot (all branches gated) this is a zero-
++         * MMIO no-op and dp0 is never mapped -- the link block is unclocked there and
++         * touching 0x400/0x404 hangs the bus (v1 lesson, 22:55 SError reboot). */
++        KernMmioCtx dcc{dispcc};
++        MmioOps dco{&dcc, kernRd32, kernWr32, kernDelayUs};
++        const Dp0ParkProbe pr = dp0ParkProbeClocks(dco, hw);
++        if (pr.teardownNeeded) {
++            volatile uint8_t *dp0Pre = nullptr;
++            IOMemoryMap *mDp0Pre = mapPhys(hw.dpBase, kDpPhysSize, &dp0Pre);
++            KernMmioCtx dpc{mDp0Pre ? dp0Pre : nullptr};
++            MmioOps dpo{&dpc, kernRd32, kernWr32, kernDelayUs};
++            dp0ParkForPhyReset(dco, mDp0Pre ? &dpo : nullptr, hw, pr, nullptr);
++            if (mDp0Pre) mDp0Pre->release();
++        }
++    }
+     uint32_t pRst0 = mmioRd32(gcc, hw.phyReset);
+     uint32_t pRst1 = mmioRd32(gcc, hw.phyReset + 0x10u);
+     if (st->portIndex == 0u) {
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 8146df9..64e1d47 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -698,6 +698,244 @@ void testQmpComInitDp()
+     }
+ }
+ 
++/* Mock for dp0ParkForPhyReset (0023 Fix A/D): two banks behind one context -- the DP
++ * controller (offsets 0x400/0x404) and DISP_CC (dptx0 CBCRs + link RCG).  Models the
++ * CBCR halt ack (bit31 on the read after the enable is cleared) and the RCG update
++ * commit; both can be disabled to exercise the bounded-timeout tolerance paths. */
++struct MockParkState {
++    uint32_t dpRegs[0x500 / 4] = {};
++    uint32_t dpWrOff[16] = {}, dpWrVal[16] = {};
++    uint32_t dpWrCnt = 0u, dpRdCnt = 0u;
++    uint32_t ccRegs[0x9000 / 4] = {};
++    uint32_t ccWrOff[32] = {}, ccWrVal[32] = {};
++    uint32_t ccWrCnt = 0u, ccRdCnt = 0u;
++    bool ccAckBranch = true;   /* clearing CBCR bit0 makes the next read show bit31 */
++    bool ccCommitRcg = true;   /* the RCG update bit self-clears once committed */
++};
++
++uint32_t parkDpRd(void *c, uint32_t off)
++{
++    auto *m = static_cast<MockParkState *>(c);
++    ++m->dpRdCnt;
++    assert((off & 3u) == 0u && off < sizeof(m->dpRegs) * 4u);
++    return m->dpRegs[off >> 2];
++}
++
++void parkDpWr(void *c, uint32_t off, uint32_t v)
++{
++    auto *m = static_cast<MockParkState *>(c);
++    assert((off & 3u) == 0u && off < sizeof(m->dpRegs) * 4u);
++    assert(m->dpWrCnt < 16u);
++    m->dpRegs[off >> 2] = v;
++    m->dpWrOff[m->dpWrCnt] = off;
++    m->dpWrVal[m->dpWrCnt] = v;
++    ++m->dpWrCnt;
++}
++
++uint32_t parkCcRd(void *c, uint32_t off)
++{
++    auto *m = static_cast<MockParkState *>(c);
++    ++m->ccRdCnt;
++    assert((off & 3u) == 0u && off < sizeof(m->ccRegs) * 4u);
++    return m->ccRegs[off >> 2];
++}
++
++void parkCcWr(void *c, uint32_t off, uint32_t v)
++{
++    auto *m = static_cast<MockParkState *>(c);
++    assert((off & 3u) == 0u && off < sizeof(m->ccRegs) * 4u);
++    assert(m->ccWrCnt < 32u);
++    m->ccRegs[off >> 2] = v;
++    m->ccWrOff[m->ccWrCnt] = off;
++    m->ccWrVal[m->ccWrCnt] = v;
++    ++m->ccWrCnt;
++    const auto &hw0 = x1e_typec_dp::kDpPorts[0];
++    if ((off == hw0.pixelCbcr || off == hw0.intfCbcr || off == hw0.linkCbcr) &&
++        m->ccAckBranch && (v & 1u) == 0u) {
++        m->ccRegs[off >> 2] = v | (1u << 31u); /* halt acked on the next read */
++    }
++    if (off == hw0.linkRcg && (v & 1u) != 0u && m->ccCommitRcg) {
++        m->ccRegs[off >> 2] = v & ~1u; /* update committed immediately */
++    }
++}
++
++void testDp0ParkForPhyReset()
++{
++    using namespace x1e_typec_dp;
++    const DpHardware &hw = kDpPorts[0];
++    const DpHardware &hw2 = kDpPorts[2];
++    const uint32_t kOff = 0x80000000u;
++
++    /* Case 1: warm-reboot leftover -- mirror was live at reboot, all four dptx0
++     * branches (incl. aux from the previous session's ctrl=3) still running */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpStateCtrl >> 2] = 0x80u;           /* leftover SEND_VIDEO */
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800001u;  /* ENABLE + flush bits + FB boundary */
++        s.ccRegs[hw.pixelCbcr >> 2] = 1u;
++        s.ccRegs[hw.intfCbcr >> 2] = 1u;
++        s.ccRegs[hw.linkCbcr >> 2] = 1u;
++        s.ccRegs[hw.auxCbcr >> 2] = 1u;
++        s.ccRegs[(hw.linkRcg + 4u) >> 2] = 0x100u;     /* RCG still on the DP PLL source */
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc{&s, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr = dp0ParkProbeClocks(cc, hw);
++        assert(pr.teardownNeeded && pr.dpSafe);
++        assert(pr.cAux == 1u);
++        Dp0ParkLog log{};
++        dp0ParkForPhyReset(cc, &dp, hw, pr, &log);
++        /* dp order: STATE_CTRL=0 first, then MAINLINK_CTRL cleared of 0x03800001 */
++        assert(s.dpWrCnt == 2u);
++        assert(s.dpWrOff[0] == kDpStateCtrl && s.dpWrVal[0] == 0u);
++        assert(s.dpWrOff[1] == kDpMainlinkCtrl && s.dpWrVal[1] == 0u);
++        /* disp order: pixel -> intf -> link gates, then CFG=0 (XO park), then CMD update */
++        assert(s.ccWrCnt == 5u);
++        assert(s.ccWrOff[0] == hw.pixelCbcr && s.ccWrVal[0] == 0u);
++        assert(s.ccWrOff[1] == hw.intfCbcr && s.ccWrVal[1] == 0u);
++        assert(s.ccWrOff[2] == hw.linkCbcr && s.ccWrVal[2] == 0u);
++        assert(s.ccWrOff[3] == hw.linkRcg + 4u && s.ccWrVal[3] == 0u);
++        assert(s.ccWrOff[4] == hw.linkRcg && (s.ccWrVal[4] & kRcgUpdateBit) != 0u);
++        /* readbacks: branches gated, RCG committed, controller cleared */
++        assert(log.dpTouched && log.stateCtrl == 0u && log.mainlinkCtrl == 0u);
++        assert((log.cPix & kClkOffBit) != 0u);
++        assert((log.cIntf & kClkOffBit) != 0u);
++        assert((log.cLink & kClkOffBit) != 0u);
++        assert(log.rcgCommitted);
++        assert(s.ccRegs[(hw.linkRcg + 4u) >> 2] == 0u);
++        /* DP2/HDMI tree untouched: port-2 CBCRs/RCG never written */
++        assert(s.ccRegs[hw2.pixelCbcr >> 2] == 0u);
++        assert(s.ccRegs[hw2.linkCbcr >> 2] == 0u);
++        assert(s.ccRegs[(hw2.linkRcg + 4u) >> 2] == 0u);
++    }
++
++    /* Case 2: MAINLINK_CTRL keeps unrelated bits (e.g. the bit1 SW_RESET) */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800003u;
++        s.ccRegs[hw.pixelCbcr >> 2] = 1u;
++        s.ccRegs[hw.intfCbcr >> 2] = 1u;
++        s.ccRegs[hw.linkCbcr >> 2] = 1u;
++        s.ccRegs[hw.auxCbcr >> 2] = 1u;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc{&s, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr = dp0ParkProbeClocks(cc, hw);
++        Dp0ParkLog log{};
++        dp0ParkForPhyReset(cc, &dp, hw, pr, &log);
++        assert(log.dpTouched);
++        assert(s.dpWrCnt == 2u && s.dpWrVal[1] == 0x2u);
++        assert(log.mainlinkCtrl == 0x2u);
++    }
++
++    /* Case 3: clean boot (all three main branches gated) -- the v1 crash scenario.
++     * The teardown must be a complete no-op: zero dp reads, zero dp writes, zero
++     * DISP_CC writes (dp0 is never even mapped by the kernel call sites). */
++    {
++        MockParkState s{};
++        s.ccRegs[hw.pixelCbcr >> 2] = kOff;
++        s.ccRegs[hw.intfCbcr >> 2] = kOff;
++        s.ccRegs[hw.linkCbcr >> 2] = kOff;
++        s.ccRegs[hw.auxCbcr >> 2] = kOff;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc{&s, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr = dp0ParkProbeClocks(cc, hw);
++        assert(!pr.teardownNeeded && !pr.dpSafe);
++        Dp0ParkLog log{};
++        dp0ParkForPhyReset(cc, &dp, hw, pr, &log);
++        assert(s.dpRdCnt == 0u && s.dpWrCnt == 0u && s.ccWrCnt == 0u);
++        assert(!log.dpTouched && !log.rcgCommitted);
++        /* sub-case: aux left running (second ctrl=3 in a boot after a Fix D teardown)
++         * but all three main branches gated -- still a complete no-op */
++        MockParkState s2{};
++        s2.ccRegs[hw.pixelCbcr >> 2] = kOff;
++        s2.ccRegs[hw.intfCbcr >> 2] = kOff;
++        s2.ccRegs[hw.linkCbcr >> 2] = kOff;
++        s2.ccRegs[hw.auxCbcr >> 2] = 1u;
++        MmioOps dp2{&s2, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc2{&s2, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr2 = dp0ParkProbeClocks(cc2, hw);
++        assert(!pr2.teardownNeeded);
++        assert(!pr2.dpSafe); /* aux runs, but dpSafe needs link+intf+aux all on */
++        dp0ParkForPhyReset(cc2, &dp2, hw, pr2, nullptr);
++        assert(s2.dpRdCnt == 0u && s2.dpWrCnt == 0u && s2.ccWrCnt == 0u);
++    }
++
++    /* Case 4: dead parent never acks the halt and the RCG never commits -- bounded
++     * polls, tolerated, teardown still completes (rcgCommitted=false reported) */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800001u;
++        s.ccRegs[hw.pixelCbcr >> 2] = 1u;
++        s.ccRegs[hw.intfCbcr >> 2] = 1u;
++        s.ccRegs[hw.linkCbcr >> 2] = 1u;
++        s.ccRegs[hw.auxCbcr >> 2] = 1u;
++        s.ccAckBranch = false;
++        s.ccCommitRcg = false;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc{&s, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr = dp0ParkProbeClocks(cc, hw);
++        Dp0ParkLog log{};
++        dp0ParkForPhyReset(cc, &dp, hw, pr, &log);
++        assert(log.dpTouched && s.dpWrCnt == 2u);
++        assert(s.ccWrCnt == 5u); /* all gates + both CFG/CMD writes still happen */
++        assert((log.cPix & kClkOffBit) == 0u && (log.cLink & kClkOffBit) == 0u);
++        assert(!log.rcgCommitted);
++        /* bounded: probe 4 + 3 gates x (1 + 200) + RCG (1 + 200) reads + slack */
++        assert(s.ccRdCnt <= 4u + 3u * 201u + 201u + 4u);
++    }
++
++    /* Case 5 (v2 protective): some main branches left on but aux is gated -- the DP
++     * link block may be unclocked, so no dp0 read/write at all; the DISP_CC branches
++     * are still gated and the RCG parked (DISP_CC access needs only mdssGdsc/dAhb) */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800001u;
++        s.ccRegs[hw.pixelCbcr >> 2] = 1u;              /* pixel left running */
++        s.ccRegs[hw.intfCbcr >> 2] = kOff;             /* intf gated */
++        s.ccRegs[hw.linkCbcr >> 2] = 1u;               /* link left running */
++        s.ccRegs[hw.auxCbcr >> 2] = kOff;              /* aux gated -> dp not safe */
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc{&s, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr = dp0ParkProbeClocks(cc, hw);
++        assert(pr.teardownNeeded && !pr.dpSafe);
++        Dp0ParkLog log{};
++        dp0ParkForPhyReset(cc, &dp, hw, pr, &log);
++        assert(s.dpRdCnt == 0u && s.dpWrCnt == 0u); /* dp0 completely untouched */
++        assert(!log.dpTouched);
++        /* gates: pixel + link written, already-gated intf skipped; then CFG + CMD */
++        assert(s.ccWrCnt == 4u);
++        assert(s.ccWrOff[0] == hw.pixelCbcr && s.ccWrVal[0] == 0u);
++        assert(s.ccWrOff[1] == hw.linkCbcr && s.ccWrVal[1] == 0u);
++        assert(s.ccWrOff[2] == hw.linkRcg + 4u && s.ccWrVal[2] == 0u);
++        assert(s.ccWrOff[3] == hw.linkRcg && (s.ccWrVal[3] & kRcgUpdateBit) != 0u);
++        assert(log.rcgCommitted);
++        /* no write ever landed on the already-gated intf branch */
++        for (uint32_t i = 0; i < s.ccWrCnt; ++i) assert(s.ccWrOff[i] != hw.intfCbcr);
++    }
++
++    /* Case 6: the helper is fully parameterised -- driving port 2's own tree touches
++     * only port-2 registers (kernel call sites gate it to portIndex==0 for DP0) */
++    {
++        MockParkState s{};
++        s.dpRegs[kDpMainlinkCtrl >> 2] = 0x03800001u;
++        s.ccRegs[hw2.pixelCbcr >> 2] = 1u;
++        s.ccRegs[hw2.linkCbcr >> 2] = 1u;
++        MmioOps dp{&s, parkDpRd, parkDpWr, mockDelayUs};
++        MmioOps cc{&s, parkCcRd, parkCcWr, mockDelayUs};
++        Dp0ParkProbe pr = dp0ParkProbeClocks(cc, hw2);
++        assert(pr.teardownNeeded);
++        dp0ParkForPhyReset(cc, &dp, hw2, pr, nullptr);
++        for (uint32_t i = 0; i < s.ccWrCnt; ++i) {
++            assert(s.ccWrOff[i] == hw2.pixelCbcr || s.ccWrOff[i] == hw2.intfCbcr ||
++                   s.ccWrOff[i] == hw2.linkCbcr || s.ccWrOff[i] == hw2.linkRcg ||
++                   s.ccWrOff[i] == hw2.linkRcg + 4u);
++        }
++        /* port-0 tree never touched in this run */
++        assert(s.ccRegs[hw.pixelCbcr >> 2] == 0u);
++        assert(s.ccRegs[hw.linkCbcr >> 2] == 0u);
++        assert(s.ccRegs[(hw.linkRcg + 4u) >> 2] == 0u);
++    }
++}
++
+ void testVideoStreamMath()
+ {
+     using namespace x1e_typec_dp;
+@@ -1601,6 +1839,7 @@ int main()
+     testGeniI2cMock();
+     testClockAndGdscOffsets();
+     testQmpComInitDp();
++    testDp0ParkForPhyReset();
+     printf("test_typec_dp: ALL_PASSED\n");
+     return 0;
+ }

@@ -1,0 +1,13 @@
+diff --git a/tools/stage1-kc/native-bt/X1EBluetooth.cpp b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+index cd05b65..dfbcfc3 100644
+--- a/tools/stage1-kc/native-bt/X1EBluetooth.cpp
++++ b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+@@ -59,7 +59,7 @@ static constexpr uint32_t kGpioWcn3p3   = 214u;
+ 
+ static constexpr size_t kLogRingBytes   = 64 * 1024;
+ static constexpr size_t kHciRingBytes   = 64 * 1024;
+-static constexpr size_t kHostPendingMax = 8192;
++static constexpr size_t kHostPendingMax = 7680;   // 512 B off __DATA; layout margin for the 0024 sysctl OIDs (from Medion 0011)
+ 
+ struct MmioRegion {
+     IOMemoryMap *map = nullptr;

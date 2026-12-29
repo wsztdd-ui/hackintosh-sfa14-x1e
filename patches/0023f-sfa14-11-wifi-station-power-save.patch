@@ -1,0 +1,278 @@
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index 12db82e..f6ec411 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -71,6 +71,8 @@ extern void _disable_preemption(void);
+ extern void _enable_preemption(void);
+ void nw_wifi_rx_state(char *text, int size);
+ void nw_wifi_ring_state(char *text, int size);
++void nw_wifi_power_save(int on);
++int nw_wifi_power_save_state(void);
+ }
+ 
+ #include <IOKit/IODeviceTreeSupport.h>
+@@ -1252,6 +1254,10 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_supplicant, CTLTYPE_OPAQUE | CTLFLA
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_plist, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                   (void *)"org.x1e.wifi.supplicant.plist", 0, addonFileSysctl, "", "X1E W5: launchd job for the supplicant");
+ 
++// 0024: Wi-Fi station power save request (0 off, 1 on). The ath12k build patches nw_mainline.c/mac.c; this
++// board side exposes the switch and forwards it to the worker. Default off; x1e-wifi-ps=1 enables at boot.
++volatile int gWantPs = 0;
++
+ // W9/W10: non-root readable telemetry snapshot (worker updates under lock; sysctl only copies).
+ char gStatsText[2048] = "initializing\n";
+ size_t gStatsLen = 13;
+@@ -1273,6 +1279,28 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
+ 
++int wifiPowerSysctl(struct sysctl_oid *oidp, void *arg1, int max, struct sysctl_req *req)
++{
++    volatile int *want = static_cast<volatile int *>(arg1);
++    int v = *want;
++    const int error = sysctl_handle_int(oidp, &v, 0, req);
++    if (error || !req->newptr) return error;
++    if (v < 0 || v > max) return EINVAL;
++    *want = v;
++    wifiWake();
++    return 0;
++}
++int wifiPowerText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char t[64];
++    snprintf(t, sizeof(t), "ps=%d/%d", gWantPs, nw_wifi_power_save_state());
++    return SYSCTL_OUT(req, t, strlen(t) + 1);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  const_cast<int *>(&gWantPs), 1, wifiPowerSysctl, "I", "Wi-Fi station power save: 0 off, 1 on");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiPowerText, "A", "Wi-Fi power facts: wanted/applied");
++
+ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
+                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
+ {
+@@ -1383,6 +1411,8 @@ void bsdServicesStart()
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_power);
+     x1e_wifi_awdl_register_sysctl();
+     const uint8_t *d;
+     size_t n;
+@@ -1442,7 +1472,13 @@ void worker(void *, wait_result_t)
+     uint32_t reportedFrames = 0;
+     uint64_t lastPermille = 0, lastCpuMs = 0, lastStepMs = 0, lastMaxStepUs = 0, lastRounds = 0, lastYields = 0, lastIrqsDelta = 0;
+     uint32_t lastFramesDelta = 0;
++    int lastPs = -1;
+     for (;;) {
++        const int wantPs = gWantPs ? 1 : 0;
++        if (wantPs != lastPs) {
++            nw_wifi_power_save(wantPs);
++            lastPs = wantPs;
++        }
+         const uint64_t stepBegan = nowNs();
+         const int busy = nw_wifi_step();
+         const uint64_t stepNs = nowNs() - stepBegan;
+@@ -1630,9 +1666,12 @@ bool X1EWifi::start(IOService *provider)
+     PE_parse_boot_argn("x1e-wifi-selfscan", &gSelfScan, sizeof(gSelfScan));
+     PE_parse_boot_argn("x1e-wifi-linkwatch", &gLinkWatch, sizeof(gLinkWatch));
+     PE_parse_boot_argn("x1e-wifi-irq", &gWantIrq, sizeof(gWantIrq));
++    uint32_t wifiPs = 0;
++    PE_parse_boot_argn("x1e-wifi-ps", &wifiPs, sizeof(wifiPs));
++    if (wifiPs) gWantPs = 1;
+     gTraceLock = IOLockAlloc();
+-    xlog("X1EWifi W14 start: enable=%u dma=%u MiB bufpool=%u MiB txq=%u/%uK flush=%u debug=%u trace=%u linkwatch=%u bhie-quiet=%u irq=%u\n",
+-         enable, mib, gBufPoolMib, gTxQueueMax, gTxQueueKb, gDmaFlush, gDebug, gTrace, gLinkWatch, gBhieQuietMs, gWantIrq);
++    xlog("X1EWifi W14 start: enable=%u dma=%u MiB bufpool=%u MiB txq=%u/%uK flush=%u debug=%u trace=%u linkwatch=%u bhie-quiet=%u irq=%u wifi-ps=%u\n",
++         enable, mib, gBufPoolMib, gTxQueueMax, gTxQueueKb, gDmaFlush, gDebug, gTrace, gLinkWatch, gBhieQuietMs, gWantIrq, gWantPs);
+     registerService();
+     if (!enable)
+         return true;
+diff --git a/tools/stage5-wifi/ath12k_station_ps.py b/tools/stage5-wifi/ath12k_station_ps.py
+new file mode 100644
+index 0000000..f694b20
+--- /dev/null
++++ b/tools/stage5-wifi/ath12k_station_ps.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: GPL-2.0-only
++"""sfa14-0024: Wi-Fi station power save for the pinned Linux v7.0.14 ath12k/mac80211 sources.
++
++mac80211 reports a station power save change through BSS_CHANGED_PS in vif_cfg_changed; ath12k only
++handled it in link_info_changed, so set_power_mgmt never reached the firmware. The board also never
++asked cfg80211 to enable power save. Both hunks mirror Medion's tested patch and are applied in memory
++while compiling, so neither the generated tree nor an upstream source is touched on disk.
++"""
++
++MARKER = "sfa14-0024"
++
++
++def patch_mainline(s):
++    if MARKER in s:
++        return s
++    anchor = "void nw_mainline_run(void) {\n"
++    if s.count(anchor) != 1:
++        raise ValueError("unexpected nw_mainline.c layout at nw_mainline_run")
++    helper = (
++        "/* sfa14-0024: Wi-Fi station power save; mac80211 keeps the choice over reconnects, the firmware sleeps between beacons after 100 ms without traffic. */\n"
++        "static int ps_want, ps_now;\n"
++        "void nw_wifi_power_save(int on) { WRITE_ONCE(ps_want, on != 0); }\n"
++        "int nw_wifi_power_save_state(void) { return READ_ONCE(ps_now); }\n"
++        "static void power_save_run(void) {\n"
++        "  const int want = READ_ONCE(ps_want);\n"
++        "  struct net_device *dev = nw_cfg80211_primary();\n"
++        "  if (want == ps_now || !dev || !dev->ieee80211_ptr) return;\n"
++        "  struct wireless_dev *wdev = dev->ieee80211_ptr;\n"
++        "  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);\n"
++        "  if (READ_ONCE(rdev->scan_req) || !rdev->ops->set_power_mgmt) return;   /* after the scan */\n"
++        "  wiphy_lock(&rdev->wiphy);\n"
++        "  const int result = rdev->ops->set_power_mgmt(&rdev->wiphy, dev, want, -1);\n"
++        "  if (!result) wdev->ps = want;\n"
++        "  wiphy_unlock(&rdev->wiphy);\n"
++        "  WRITE_ONCE(ps_now, want);                                              /* a refusal is not repeated */\n"
++        "  lx_log(6, \"wifi: power save %s: %d\", want ? \"on\" : \"off\", result);\n"
++        "}\n"
++    )
++    s = s.replace(anchor, helper + anchor, 1)
++    tail = (
++        "    struct net_device *dev = nw_cfg80211_primary();\n"
++        "    if (dev) channels_snapshot(dev);\n"
++        "  }\n"
++        "  nw_mainline_poll();\n"
++        "}\n"
++    )
++    if s.count(tail) != 1:
++        raise ValueError("unexpected nw_mainline.c tail of nw_mainline_run")
++    s = s.replace(tail, tail.replace("  nw_mainline_poll();\n}\n", "  power_save_run();\n  nw_mainline_poll();\n}\n"), 1)
++    return s
++
++
++def patch_mac(s):
++    if MARKER in s:
++        return s
++    decl = "void ath12k_mac_op_vif_cfg_changed(struct ieee80211_hw *hw,\n"
++    if s.count(decl) != 1:
++        raise ValueError("unexpected ath12k mac.c layout at ath12k_mac_op_vif_cfg_changed")
++    s = s.replace(
++        decl,
++        "/* sfa14-0024: forward declaration for BSS_CHANGED_PS */\n"
++        "static void ath12k_mac_vif_setup_ps(struct ath12k_link_vif *arvif);\n\n" + decl,
++        1,
++    )
++    tail = (
++        "\t\t\t} else {\n"
++        "\t\t\t\tath12k_bss_disassoc(ar, arvif);\n"
++        "\t\t\t}\n"
++        "\t\t}\n"
++        "\t}\n"
++        "}\n"
++        "EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);\n"
++    )
++    if s.count(tail) != 1:
++        raise ValueError("unexpected ath12k mac.c tail of ath12k_mac_op_vif_cfg_changed")
++    added = (
++        "\t\t\t} else {\n"
++        "\t\t\t\tath12k_bss_disassoc(ar, arvif);\n"
++        "\t\t\t}\n"
++        "\t\t}\n"
++        "\t}\n\n"
++        "\t/* sfa14-0024: mac80211 reports a power save change here, not through link_info_changed */\n"
++        "\tif (changed & BSS_CHANGED_PS) {\n"
++        "\t\tlinks = ahvif->links_map;\n"
++        "\t\tfor_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {\n"
++        "\t\t\tarvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);\n"
++        "\t\t\tif (!arvif || !arvif->ar || !arvif->is_created ||\n"
++        "\t\t\t    !arvif->ar->ab->hw_params->supports_sta_ps)\n"
++        "\t\t\t\tcontinue;\n"
++        "\t\t\tahvif->ps = vif->cfg.ps;\n"
++        "\t\t\tath12k_mac_vif_setup_ps(arvif);\n"
++        "\t\t}\n"
++        "\t}\n"
++        "}\n"
++        "EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);\n"
++    )
++    s = s.replace(tail, added, 1)
++    return s
+diff --git a/tools/stage5-wifi/build-ath12k-objs.py b/tools/stage5-wifi/build-ath12k-objs.py
+index 7b76c3f..af3632a 100644
+--- a/tools/stage5-wifi/build-ath12k-objs.py
++++ b/tools/stage5-wifi/build-ath12k-objs.py
+@@ -27,8 +27,10 @@ SRC = ROOT / "build/ath12k/src"
+ OBJ = ROOT / "build/ath12k/obj"
+ CLANG = os.environ.get("CLANG") or shutil.which("clang-22") or shutil.which("clang-23") or shutil.which("clang") or "clang-23"
+ AWDL_UNIT = "src/nw_awdl_bridge.c"
++MAINLINE_UNIT = "src/nw_mainline.c"
+ AWDL_MAC_UNIT = "ath12k:mac.c"
+ AWDL_RESTART = Path(__file__).with_name("ath12k_awdl_restart.py")
++STATION_PS = Path(__file__).with_name("ath12k_station_ps.py")
+ AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
+ AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
+ 
+@@ -95,9 +97,14 @@ def compile_one(j):
+     source, dest, extra = j
+     unit = [str(source)]
+     contents = None
+-    if source in (SRC / AWDL_UNIT, SRC / "out/ath12k-src/mac.c"):
++    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/mac.c"):
+         try:
+-            contents = patched_bridge(source) if source == SRC / AWDL_UNIT else patched_mac(source)
++            if source == SRC / AWDL_UNIT:
++                contents = patched_bridge(source)
++            elif source == SRC / MAINLINE_UNIT:
++                contents = patched_mainline(source)
++            else:
++                contents = patched_mac(source)
+         except ValueError as error:
+             return str(error)
+         unit = ["-x", "c", "-"]
+@@ -169,19 +176,36 @@ def patch_dp_peer_id_zero():
+     p.write_text(s)
+ 
+ 
++def station_ps_module():
++    spec = importlib.util.spec_from_file_location("ath12k_station_ps", STATION_PS)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def patched_mainline(source):
++    # 0024: patch in memory so a generated tree or an upstream source is never modified.
++    return station_ps_module().patch_mainline(source.read_text())
++
++
+ def patched_mac(source):
+     # Patch in memory so a generated symlink can never modify upstream sources.
+     spec = importlib.util.spec_from_file_location("ath12k_awdl_restart", AWDL_RESTART)
+     mod = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(mod)
+-    return mod.patch(source.read_text())
++    return station_ps_module().patch_mac(mod.patch(source.read_text()))
+ 
+ 
+ def awdl_signature(source, extra):
+     digest = hashlib.sha256()
+     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
+     digest.update(subprocess.check_output([CLANG, "--version"]))
+-    patches = (AWDL_FIX, AWDL_SESSION) if source == SRC / AWDL_UNIT else (AWDL_RESTART,)
++    if source == SRC / AWDL_UNIT:
++        patches = (AWDL_FIX, AWDL_SESSION)
++    elif source == SRC / MAINLINE_UNIT:
++        patches = (STATION_PS,)
++    else:
++        patches = (AWDL_RESTART, STATION_PS)
+     for path in (source, *patches, Path(__file__)):
+         digest.update(hashlib.sha256(path.read_bytes()).digest())
+     return digest.hexdigest()
+@@ -216,8 +240,9 @@ def build(incremental):
+     manifest = OBJ / "objects.json"
+     objects = [str(dest) for _, dest, _ in jobs]
+     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
+-        if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
+-            return refresh_awdl_unit(AWDL_UNIT) or refresh_awdl_unit(AWDL_MAC_UNIT)
++        if all(dest.is_file() or source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT) for source, dest, _ in jobs):
++            return (refresh_awdl_unit(AWDL_UNIT) or refresh_awdl_unit(AWDL_MAC_UNIT)
++                    or refresh_awdl_unit(MAINLINE_UNIT))
+     patch_bhie_hooks()
+     patch_reg_freq_range()
+     patch_dp_peer_id_zero()

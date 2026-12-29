@@ -1,0 +1,320 @@
+diff --git a/tools/stage1-kc/native-nvme/X1ELinkPower.h b/tools/stage1-kc/native-nvme/X1ELinkPower.h
+new file mode 100644
+index 0000000..7610010
+--- /dev/null
++++ b/tools/stage1-kc/native-nvme/X1ELinkPower.h
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// NVMe autonomous power state transitions (APST) and the changed part of the kernel log ring.
++// Written from the NVMe Base Specification. Pure logic: host test in test_linkpower_host.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace linkpower {
++
++// NVMe APST table from the Identify Controller page (bytes 2048..3071 hold one 32-byte descriptor per power state).
++// Returns how many sleep states are used. A state is entered after being idle at least 50 times its wake-up cost;
++// only non-operational states no slower than maxLatencyUs are used.
++static inline int apstTable(const uint8_t *id, uint64_t table[32], uint32_t maxLatencyUs) {
++    for (int i = 0; i < 32; i++) table[i] = 0;
++    const int last = id[263];                                  // NPSS: highest power state index
++    if (!(id[265] & 1u) || last > 31) return 0;                // APSTA bit 0: APST supported
++    uint64_t target = 0; int used = 0;
++    for (int s = last; s >= 0; s--) {
++        table[s] = target;                                     // from state s: the next deeper sleep state after its idle time
++        const uint8_t *d = id + 2048 + 32 * s;
++        if (!(d[3] & 2u)) continue;                            // NOPS: non-operational state
++        const uint64_t lat = uint64_t(d[4] | d[5] << 8 | d[6] << 16 | uint32_t(d[7]) << 24) +
++                             (d[8] | d[9] << 8 | d[10] << 16 | uint32_t(d[11]) << 24);
++        if (lat > maxLatencyUs) continue;
++        uint64_t ms = lat * 50u / 1000u;                       // idle at least 50 times the wake-up cost
++        if (ms < 100u) ms = 100u; if (ms > 0xffffffu) ms = 0xffffffu;
++        target = uint64_t(s) << 3 | ms << 8;
++        used++;
++    }
++    return used;
++}
++
++// The parts of the log area [0, total) that changed since the last write; header page always. Returns the number of ranges (1..3).
++struct Range { uint32_t off, len; };
++static inline int logRanges(uint32_t last, uint32_t cur, uint32_t hdr, uint32_t total, Range out[3]) {
++    const uint32_t cap = total - hdr, page = 4096u;
++    last = last > 1024u ? last - 1024u : 0;                    // a slow writer may still have been filling in
++    if (cur < last || cur - last >= cap - 2u * page) { out[0] = { 0, total }; return 1; }
++    int n = 0; out[n++] = { 0, page };
++    uint32_t a = hdr + last % cap, left = cur - last;
++    while (left) {
++        const uint32_t part = left < total - a ? left : total - a;
++        const uint32_t from = a & ~(page - 1u), to = (a + part + page - 1u) & ~(page - 1u);
++        out[n++] = { from, to - from };
++        left -= part; a = hdr;
++    }
++    return n;
++}
++
++} // namespace linkpower
+diff --git a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+index 546d0a5..2b1f4be 100644
+--- a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
++++ b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+@@ -25,6 +25,11 @@
+ #include <libkern/OSByteOrder.h>
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <kern/clock.h>
++#include <sys/sysctl.h>
++#include "X1ELinkPower.h"
+ 
+ extern "C" {
+ extern char x1e_klog_early[16384];
+@@ -236,6 +241,17 @@ private:
+     uint32_t klog_last_pos_ = 0;
+     bool klog_ready_ = false;
+     static X1ENVMeBlock *s_instance_;
++    uint64_t apst_[32] = {};
++    int apst_states_ = 0;
++    bool apst_on_ = false;
++    uint64_t log_bytes_ = 0;
++    static IOReturn powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
++public:
++    static X1ENVMeBlock *instance() { return s_instance_; }
++    int setApst(bool on);
++    bool apstOn() const { return apst_on_; }
++    int describe(char *buf, size_t n);
++private:
+     friend void x1e_klog_flush_now(void);
+     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
+         if (!write_enabled_ || nblks == 0) {
+@@ -337,16 +353,23 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
+     OSWriteLittleInt32(klog_page_, 20, cur_pos > kLogRingBodyCap ? 1u : 0u);
+ 
+     const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
+-    const uint32_t total_blks = kLogRingTotalBytes / (uint32_t)block_size_;
+-    uint32_t done_blks = 0;
+-    while (done_blks < total_blks) {
+-        const uint32_t chunk = (total_blks - done_blks < max_chunk_blks) ? (total_blks - done_blks) : max_chunk_blks;
+-        const uint32_t bytes = chunk * (uint32_t)block_size_;
+-        memcpy(bounce_.va, klog_page_ + done_blks * block_size_, bytes);
+-        if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk) != 0) {
+-            break;
++    linkpower::Range parts[3] = { { 0, kLogRingTotalBytes } };
++    const int count = panic_ctx || klog_seq_ == 1 ? 1 :   /* the first write replaces the previous session's log */ linkpower::logRanges(klog_last_pos_, cur_pos, kLogRingHdrBytes, kLogRingTotalBytes, parts);
++    bool wrote = true;
++    for (int p = 0; p < count && wrote; p++) {
++        uint32_t done_blks = parts[p].off / (uint32_t)block_size_;
++        const uint32_t end_blks = done_blks + parts[p].len / (uint32_t)block_size_;
++        while (done_blks < end_blks) {
++            const uint32_t chunk = (end_blks - done_blks < max_chunk_blks) ? (end_blks - done_blks) : max_chunk_blks;
++            const uint32_t bytes = chunk * (uint32_t)block_size_;
++            memcpy(bounce_.va, klog_page_ + done_blks * block_size_, bytes);
++            if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk) != 0) {
++                wrote = false;
++                break;
++            }
++            done_blks += chunk;
++            log_bytes_ += bytes;
+         }
+-        done_blks += chunk;
+     }
+     if (panic_ctx) {
+         SQE fl = {};
+@@ -354,7 +377,7 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
+         fl.nsid = 1;
+         submit(io_, fl, nullptr);
+     }
+-    klog_last_pos_ = cur_pos;
++    if (wrote) klog_last_pos_ = cur_pos;
+     if (!panic_ctx) {
+         IOLockUnlock(io_lock_);
+     }
+@@ -365,7 +388,10 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+     auto *self = OSDynamicCast(X1ENVMeBlock, owner);
+     if (self) {
+-        self->flush_klog(false);
++        uint64_t up = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++        static uint32_t tick = 0;
++        if (up < 180ULL * NSEC_PER_SEC || ++tick % 20u == 0u) self->flush_klog(false);  // after start-up once a minute; a crash or power-off writes the rest
+         sender->setTimeoutMS(3000);
+     }
+ }
+@@ -445,6 +471,68 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
+     return -1;
+ }
+ 
++IOReturn
++X1ENVMeBlock::powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
++{
++    if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart || type == kIOMessageSystemWillSleep) {
++        auto *self = static_cast<X1ENVMeBlock *>(target);
++        self->flush_klog(false);
++    }
++    return kIOReturnSuccess;
++}
++
++int
++X1ENVMeBlock::setApst(bool on)
++{
++    if (on == apst_on_) return 0;
++    if (on && apst_states_ == 0) return -1;
++    DMA page;
++    if (!page.alloc(kPageSize)) return -2;
++    if (on) memcpy(page.va, apst_, sizeof(apst_));
++    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)page.va, kPageSize);
++    __builtin_arm_dsb(0xf);
++    SQE c = {};
++    c.cdw0 = 0x09;                  // Set Features: Autonomous Power State Transition, until the next reset (not saved)
++    c.prp1 = page.pa;
++    c.cdw10 = 0x0c;
++    c.cdw11 = on ? 1u : 0u;
++    IOLockLock(io_lock_);
++    const int st = submit(admin_, c, nullptr);
++    IOLockUnlock(io_lock_);
++    if (st >= 0) page.release();    // after a timeout the SSD might still read it
++    if (st == 0) apst_on_ = on;
++    IOLog("[x1e-nvme] APST sleep states %s: status %d\n", on ? "on" : "off", st);
++    return st;
++}
++
++int
++X1ENVMeBlock::describe(char *buf, size_t n)
++{
++    return snprintf(buf, n, "states=%d/%s reads=%llu writes=%llu logKB=%llu", apst_states_, apst_on_ ? "on" : "off",
++                    read_ops_, write_ops_, log_bytes_ >> 10);
++}
++
++static int ssdApstSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    X1ENVMeBlock *b = X1ENVMeBlock::instance();
++    if (!b) return ENXIO;
++    int v = b->apstOn() ? 1 : 0;
++    const int error = sysctl_handle_int(oidp, &v, 0, req);
++    if (error || !req->newptr) return error;
++    if (v < 0 || v > 1) return EINVAL;
++    return b->setApst(v != 0) < 0 ? EIO : 0;
++}
++static int ssdPowerSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    X1ENVMeBlock *b = X1ENVMeBlock::instance();
++    if (!b) return ENXIO;
++    char text[192];
++    b->describe(text, sizeof(text));
++    return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_apst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, ssdApstSysctl, "I", "SSD APST sleep states: 0 off, 1 on");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, ssdPowerSysctl, "A", "SSD power facts");
++
+ bool
+ X1ENVMeBlock::adopt_controller()
+ {
+@@ -525,6 +613,8 @@ X1ENVMeBlock::adopt_controller()
+         const uint8_t *id = static_cast<const uint8_t *>(ident.va);
+         copy_trimmed(product_, sizeof(product_), id + 24, 40);
+         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
++        apst_states_ = linkpower::apstTable(id, apst_, 100000u);
++        IOLog("[x1e-nvme] power states=%u apsta=%u usable APST sleep states=%d\n", id[263] + 1u, id[265], apst_states_);
+     }
+ 
+     // Identify Namespace 1
+@@ -876,7 +966,11 @@ X1ENVMeBlock::start(IOService *provider)
+     if (!io_lock_ || !adopt_controller()) {
+         return false;
+     }
++    if (!s_instance_) s_instance_ = this;
+     setup_klog_ring();
++    registerPrioritySleepWakeInterest(&X1ENVMeBlock::powerInterest, this, nullptr);
++    sysctl_register_oid(&sysctl__debug_x1e_nvme_apst);
++    sysctl_register_oid(&sysctl__debug_x1e_nvme_power);
+ 
+     OSDictionary *protocol = OSDictionary::withCapacity(2);
+     OSDictionary *device = OSDictionary::withCapacity(2);
+diff --git a/tools/stage1-kc/native-nvme/test_linkpower_host.cpp b/tools/stage1-kc/native-nvme/test_linkpower_host.cpp
+new file mode 100644
+index 0000000..5f149ec
+--- /dev/null
++++ b/tools/stage1-kc/native-nvme/test_linkpower_host.cpp
+@@ -0,0 +1,81 @@
++// Host test for X1ELinkPower.h (APST table parsing and log ring changed ranges). No Apple headers needed.
++#include "X1ELinkPower.h"
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++#include <vector>
++
++using namespace linkpower;
++static int bad = 0;
++#define CK(c) do { if (!(c)) { bad++; printf("WRONG line %d: %s\n", __LINE__, #c); } } while (0)
++
++int main()
++{
++    {   // Identify Controller with no APST support / bad NPSS
++        uint8_t id[4096] = {};
++        uint64_t t[32];
++        CK(apstTable(id, t, 100000) == 0);
++        id[263] = 4; id[265] = 0;
++        CK(apstTable(id, t, 100000) == 0);
++        id[265] = 1; id[263] = 32;
++        CK(apstTable(id, t, 100000) == 0);
++    }
++    {   // two usable non-operational states out of NPSS=4; latency boundary and ordering checked
++        uint8_t id[4096] = {};
++        uint64_t t[32];
++        id[263] = 4; id[265] = 1;
++        auto st = [&](int s, bool nops, uint32_t en, uint32_t ex) {
++            uint8_t *d = id + 2048 + 32 * s;
++            d[3] = nops ? 2 : 0;
++            memcpy(d + 4, &en, 4);
++            memcpy(d + 8, &ex, 4);
++        };
++        st(0, 0, 0, 0); st(1, 0, 0, 0); st(2, 0, 0, 0); st(3, 1, 5000, 10000); st(4, 1, 20000, 45000);
++        CK(apstTable(id, t, 100000) == 2);
++        CK(t[4] == 0);
++        CK(t[3] == (4u << 3 | 3250ull << 8));
++        CK(t[2] == (3u << 3 | 750ull << 8) && t[0] == t[2] && t[1] == t[2] && t[5] == 0);
++        CK(apstTable(id, t, 30000) == 1 && t[0] == (3u << 3 | 750ull << 8) && t[3] == 0);
++        CK(apstTable(id, t, 15000) == 1);                    // latency equal to the limit counts as usable
++        CK(apstTable(id, t, 14999) == 0);                    // and just above it does not
++        st(3, 1, 0, 0);                                      // zero latency clamps the idle time at 100 ms
++        CK(apstTable(id, t, 100000) == 2 && t[0] == (3u << 3 | 100ull << 8) && t[3] == (4u << 3 | 3250ull << 8));
++    }
++    {   // range bounds and full-write cases
++        Range g[3];
++        const uint32_t total = 65536, hdr = 64, cap = total - hdr;
++        CK(logRanges(1000, 1100, hdr, total, g) == 2);       // header + first body page
++        CK(g[0].off == 0 && g[0].len == 4096 && g[1].off == 0 && g[1].len == 4096);
++        CK(logRanges(5000, 6000, hdr, total, g) == 2);
++        CK(g[0].off == 0 && g[0].len == 4096 && g[1].off == 0 && g[1].len == 8192);
++        CK(logRanges(total - 100, total + 5000, hdr, total, g) == 3);   // wraps once: tail page + head pages
++        for (int i = 0; i < 3; i++) CK(g[i].len && g[i].off % 4096 == 0 && g[i].len % 4096 == 0 && g[i].off + g[i].len <= total);
++        CK(logRanges(5000, 100, hdr, total, g) == 1 && g[0].off == 0 && g[0].len == total);
++        CK(logRanges(1000, 1000 + cap, hdr, total, g) == 1 && g[0].off == 0 && g[0].len == total);
++    }
++    {   // random ring simulation: every written range is page aligned and mirroring them keeps the disk copy identical
++        const uint32_t total = 65536, hdr = 64, cap = total - hdr;
++        std::vector<uint8_t> mem(total), disk(total);
++        uint32_t pos = 0, last = 0;
++        srand(1);
++        uint64_t wrote = 0;
++        for (int r = 0; r < 20000; r++) {
++            uint32_t n = rand() % 100 == 0 ? rand() % 90000 : rand() % 3000;
++            for (uint32_t i = 0; i < n; i++) mem[hdr + pos++ % cap] = uint8_t(rand());
++            memcpy(&mem[0], &pos, 4);
++            Range g[3];
++            int k = logRanges(last, pos, hdr, total, g);
++            CK(k >= 1 && k <= 3);
++            for (int i = 0; i < k; i++) {
++                CK(g[i].off % 4096 == 0 && g[i].len % 4096 == 0 && g[i].len && g[i].off + g[i].len <= total);
++                memcpy(&disk[g[i].off], &mem[g[i].off], g[i].len);
++                wrote += g[i].len;
++            }
++            last = pos;
++            if (memcmp(&mem[0], &disk[0], total)) { CK(!"disk copy differs"); break; }
++        }
++        CK(wrote < 20000ull * total / 4);
++    }
++    printf("link power test: %d wrong\n", bad);
++    return bad != 0;
++}
