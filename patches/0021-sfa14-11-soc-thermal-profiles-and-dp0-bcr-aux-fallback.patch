@@ -1,0 +1,690 @@
+diff --git a/tools/stage1-kc/native-display/SfaPowerProfile.h b/tools/stage1-kc/native-display/SfaPowerProfile.h
+new file mode 100644
+index 0000000..0718268
+--- /dev/null
++++ b/tools/stage1-kc/native-display/SfaPowerProfile.h
+@@ -0,0 +1,49 @@
++#pragma once
++namespace sfa {
++struct Policy {
++    unsigned cpu, gpu, top, other, boostMs, holdMs;
++};
++constexpr Policy modes[3][2] = {{{6, 7, 5, 2, 80, 32}, {7, 8, 6, 3, 100, 40}},
++                                {{9, 9, 7, 3, 160, 64}, {11, 10, 8, 4, 200, 80}},
++                                {{11, 10, 9, 4, 300, 96}, {12, 11, 10, 5, 550, 128}}};
++struct State {
++    unsigned band = 0, coolMs = 0;
++};
++inline unsigned low(unsigned a, unsigned b) { return a < b ? a : b; }
++inline void applyBand(Policy &p, unsigned band) {
++    constexpr unsigned cpu[] = {12, 10, 8, 6}, gpu[] = {11, 9, 8, 6};
++    p.cpu = low(cpu[band], p.cpu);
++    p.gpu = low(gpu[band], p.gpu);
++    p.top = low(p.top, p.cpu);
++    p.other = low(p.other, p.cpu);
++}
++inline Policy step(State &s, unsigned mode, bool ac, int mc, bool valid, unsigned elapsedMs,
++                   unsigned hardCPU, unsigned hardGPU) {
++    constexpr int t[] = {75000, 82000, 88000};
++    unsigned goal = !valid ? 3 : unsigned(mc >= t[0]) + unsigned(mc >= t[1]) + unsigned(mc >= t[2]);
++    if (goal > s.band) {
++        s.band = goal;
++        s.coolMs = 0;
++    } else if (valid && s.band && mc <= t[s.band - 1] - 4000 && elapsedMs <= 900) {
++        s.coolMs += elapsedMs;
++        if (s.coolMs >= 5000) {
++            --s.band;
++            s.coolMs = 0;
++        }
++    } else
++        s.coolMs = 0;
++    auto p = modes[mode < 3 ? mode : 0][ac];
++    p.cpu = low(hardCPU, p.cpu);
++    p.gpu = low(hardGPU, p.gpu);
++    applyBand(p, s.band);
++    return p;
++}
++} // namespace sfa
++namespace sfa {
++inline bool acStable(unsigned long long ageMs, unsigned long long latestMs, bool plugged) {
++    return plugged && ageMs >= 3000 && latestMs <= 15000;
++}
++inline unsigned floorLevel(Policy p, bool top, bool busy) {
++    return low(p.cpu, top ? p.top + (busy ? 2u : 0u) : p.other + (busy ? 1u : 0u));
++}
++} // namespace sfa
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index b909c12..84d3c07 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -44,6 +44,7 @@
+ #include "X1ECpuFreq.h"
+ #include "X1EMemlat.h"
+ #include "X1ETsens.h"
++#include "SfaPowerProfile.h"
+ #include "X1EYogaEC.h"
+ #include "X1EAdspSurvey.h"
+ #include "X1EBattery.h"
+@@ -2192,6 +2193,36 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW |
+ extern "C" uint32_t avenrun[3];
+ extern "C" uint32_t sched_load_average;
+ 
++static int gSfaMode = 1;
++static unsigned gSfaBand = 3;
++static uint64_t gSfaAcSince = 0, gSfaAcLast = 0;
++
++static uint64_t sfaAgeMs(uint64_t now, uint64_t then)
++{
++    if (!then || now < then) return ~0ULL;
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(now - then, &ns);
++    return ns / 1000000ULL;
++}
++
++static bool sfaProfileOn()
++{
++    return __atomic_load_n(&gX1ESfa14Detected, __ATOMIC_ACQUIRE) &&
++           __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) == 3;
++}
++
++static sfa::Policy sfaCurrent(uint64_t now)
++{
++    const uint64_t since = __atomic_load_n(&gSfaAcSince, __ATOMIC_ACQUIRE);
++    const uint64_t last = __atomic_load_n(&gSfaAcLast, __ATOMIC_ACQUIRE);
++    const bool ac = since && now >= since &&
++        sfa::acStable(sfaAgeMs(now, since), sfaAgeMs(now, last), true);
++    auto policy = sfa::modes[__atomic_load_n(&gSfaMode, __ATOMIC_ACQUIRE)][ac];
++    const unsigned band = __atomic_load_n(&gSfaBand, __ATOMIC_ACQUIRE);
++    sfa::applyBand(policy, band);
++    return policy;
++}
++
+ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+ {
+     if (!gX1ETsensLock)
+@@ -2229,6 +2260,7 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+     }
+ 
+     x1e_tsens::Snapshot snap = x1e_tsens::sampleAll(gX1ETsensBases);
++    static int32_t sGpuThermalOpp = 13;
+     if (snap.valid) {
+         gX1ETsensLastSnap = snap;
+         int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
+@@ -2261,7 +2293,7 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+         //   >=86 C             -> OPP 11 (1250 MHz stock ceiling)
+         //   >=80 C             -> OPP 12 (1375 MHz)
+         //   <76 C              -> OPP 13 (1500 MHz)
+-        static int32_t sGpuThermalOpp = 13;
++
+         int32_t gpuThermalOpp = sGpuThermalOpp;
+         if (next == 2) {
+             gpuThermalOpp = 2;
+@@ -2285,8 +2317,22 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+             }
+             sGpuThermalOpp = gpuThermalOpp;
+         }
+-        __atomic_store_n(&x1e_gpu_thermal_max_opp, gpuThermalOpp, __ATOMIC_RELEASE);
+     }
++    // Keep the existing GPU hard cap independent of profile changes.
++    int32_t cap = sGpuThermalOpp;
++    if (sfaProfileOn()) {
++        static sfa::State state;
++        static uint64_t previous = 0;
++        const uint64_t now = mach_absolute_time();
++        const uint64_t elapsed = sfaAgeMs(now, previous);
++        previous = now;
++        sfa::step(state, 1, false, snap.valid ? snap.overallMaxMc : 0, snap.valid,
++                  elapsed > 900 ? 901u : static_cast<unsigned>(elapsed), 12, 13);
++        __atomic_store_n(&gSfaBand, state.band, __ATOMIC_RELEASE);
++        const int32_t soft = static_cast<int32_t>(sfaCurrent(now).gpu);
++        if (soft < cap) cap = soft;
++    }
++    __atomic_store_n(&x1e_gpu_thermal_max_opp, cap, __ATOMIC_RELEASE);
+ 
+     x1e_tsens::Snapshot copy = gX1ETsensLastSnap;
+     if (gX1ETsensLock)
+@@ -2304,7 +2350,7 @@ static void x1eWakeCpuGovAsync(void)
+ 
+ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const uint32_t sumU[3],
+                                       uint32_t totalBusyPct, uint32_t busiestCluster, bool uiActive,
+-                                      bool inputBoost, bool animBoost, uint32_t top1Cluster, uint32_t top2Cluster)
++                                      bool inputBoost, bool animBoost, uint32_t top1Cluster, uint32_t top2Cluster, const sfa::Policy *policy)
+ {
+     uint32_t lvl = 0u;
+     const bool uiBoost = inputBoost || animBoost;
+@@ -2328,7 +2374,11 @@ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const ui
+     }
+     if (uiBoost) {
+         const uint32_t busyThr = inputBoost ? 60u : 50u;
+-        if (totalBusyPct >= busyThr) {
++        if (policy) {
++            const unsigned floor = sfa::floorLevel(*policy, d == top1Cluster || d == top2Cluster,
++                                                   totalBusyPct >= busyThr);
++            if (lvl < floor) lvl = floor;
++        } else if (totalBusyPct >= busyThr) {
+             // 5.26 / 5.36: Under concurrent CPU load during active HID interaction or sustained UI animation
+             // (e.g. cold-starting Maps/Photos while dragging Safari or scrolling), hold top-2 clusters at 3.42 GHz
+             // and 3rd cluster at 2.98 GHz to prevent WindowServer CPU encode jitter; drops when idle.
+@@ -2347,6 +2397,20 @@ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const ui
+     return lvl;
+ }
+ 
++static int sfaPowerSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
++{
++    if (!sfaProfileOn()) return ENODEV;
++    int v = __atomic_load_n(&gSfaMode, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(oid, &v, 0, req);
++    if (err || !req->newptr) return err;
++    if (v < 0 || v > 2) return EINVAL;
++    __atomic_store_n(&gSfaMode, v, __ATOMIC_RELEASE);
++    x1eWakeCpuGovAsync();
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, sfaPowerSysctl, "I", "SFA14 gov3 0 quiet 1 balanced 2 performance");
++
+ static int x1eInputBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1; (void)arg2;
+@@ -2375,6 +2439,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+         return;
+ 
+     X1EPlatformShared *shared = x1ePlatformShared();
++    const bool useProfile = gov == 3 && sfaProfileOn();
+     const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
+     bool inputBoost = false;
+     if (gov == 3 && shared && boostEnabled) {
+@@ -2383,7 +2448,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+         if (lastIn != 0ULL && nowAbs >= lastIn) {
+             uint64_t dtNs = 0ULL;
+             absolutetime_to_nanoseconds(nowAbs - lastIn, &dtNs);
+-            if (dtNs <= 550000000ULL)
++            if (dtNs <= (useProfile ? sfaCurrent(nowAbs).boostMs * 1000000ULL : 550000000ULL))
+                 inputBoost = true;
+         }
+     }
+@@ -2398,6 +2463,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+         (void)x1eTsensSampleAndUpdate();
+     }
+     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
++    const auto policy = sfaCurrent(mach_absolute_time());
++    if (useProfile && policy.cpu < thermalMaxLvl) thermalMaxLvl = policy.cpu;
+     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
+ 
+     uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
+@@ -2467,16 +2534,18 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+             }
+ 
+             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
++            static uint64_t raised[3] = {};
+             bool anyChange = false;
+             for (uint32_t d = 0; d < 3u; ++d) {
+                 uint32_t curL = gX1EClusterHwLvl[d];
+                 uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
+-                                                     inputBoost, animBoost, top1Cluster, top2Cluster);
++                                                     inputBoost, animBoost, top1Cluster, top2Cluster, useProfile ? &policy : nullptr);
+                 if (wantL > thermalMaxLvl)
+                     wantL = thermalMaxLvl;
+ 
+                 if (wantL > curL) {
+                     nextL[d] = wantL;
++                    raised[d] = useProfile ? sampleTime : 0;
+                     gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
+                     gX1EClusterDownDiv[d] = 0u;
+                 } else if (curL > thermalMaxLvl) {
+@@ -2484,7 +2553,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+                     gX1EClusterHoldTicks[d] = 0u;
+                     gX1EClusterDownDiv[d] = 0u;
+                 } else if (wantL < curL) {
+-                    if (gX1EClusterHoldTicks[d] > 0u) {
++                    if (useProfile && sfaAgeMs(sampleTime, raised[d]) < policy.holdMs) {
++                        nextL[d] = curL;
++                    } else if (!useProfile && gX1EClusterHoldTicks[d] > 0u) {
+                         gX1EClusterHoldTicks[d]--;
+                         nextL[d] = curL;
+                     } else if ((++gX1EClusterDownDiv[d] & 1u) != 0u) {
+@@ -3519,6 +3590,11 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         }
+         const bool changedSource = gX1EBattSnap.external != ext || gX1EBattSnap.charging != chg;
+         gX1EBattSnap.percent = pct;
++        const uint64_t acNow = mach_absolute_time();
++        if (!ext || !gX1EBattSnap.external ||
++            sfaAgeMs(acNow, __atomic_load_n(&gSfaAcLast, __ATOMIC_ACQUIRE)) > 15000)
++            __atomic_store_n(&gSfaAcSince, ext ? acNow : 0ULL, __ATOMIC_RELEASE);
++        __atomic_store_n(&gSfaAcLast, acNow, __ATOMIC_RELEASE);
+         gX1EBattSnap.external = ext;
+         gX1EBattSnap.charging = chg;
+         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
+@@ -5134,6 +5210,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
+     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
+     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
++    sysctl_register_oid(&sysctl__debug_x1e_power_profile);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
+@@ -5409,7 +5486,7 @@ bool XnuDisplay::start(IOService *provider)
+         fVideo.v_height = 1600u;
+         fVideo.v_rowBytes = 2560u * 4u;
+         fSfa14Native2560 = true;
+-        gX1ESfa14Detected = true;
++        __atomic_store_n(&gX1ESfa14Detected, true, __ATOMIC_RELEASE);
+         IOLog("XnuDisplay: SFA14 native 2560x1600 framebuffer enabled (base %#lx row %lu)\n",
+               fVideo.v_baseAddr, fVideo.v_rowBytes);
+     }
+@@ -5645,6 +5722,7 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
+             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
+             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
++            sysctl_unregister_oid(&sysctl__debug_x1e_power_profile);
+             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
+             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index f75ad87..b34dfe8 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -908,6 +908,7 @@ struct LinkTrainResult {
+     uint32_t failAddr = 0;
+     int      auxRc = 0;
+     uint32_t auxIntr = 0;
++    bool     auxFallback = false; /* true if a multi-byte DPCD read fell back to 1-byte reads */
+ };
+ 
+ static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
+@@ -915,11 +916,6 @@ static inline bool dpcdW(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t
+     return dpAuxTransfer(dp, kAuxNativeWr, addr, b, len, false) == 0;
+ }
+ 
+-static inline bool dpcdR(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
+-{
+-    return dpAuxTransfer(dp, kAuxNativeRd, addr, b, len, false) == 0;
+-}
+-
+ static inline bool dpcdWEx(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len,
+                            int *outRc, uint32_t *outIntr)
+ {
+@@ -931,15 +927,33 @@ static inline bool dpcdWEx(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_
+     return true;
+ }
+ 
++/* Mirrors drm_dp_dpcd_read_data(): some USB-C hubs/adapters (including the
++ * PS8830/SKY-style DP Alt Mode path) fail multi-byte native AUX reads while
++ * 1-byte reads work.  On failure of a >1-byte read, retry byte-by-byte. */
+ static inline bool dpcdREx(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len,
+-                           int *outRc, uint32_t *outIntr)
++                           int *outRc, uint32_t *outIntr, bool *usedFallback = nullptr)
+ {
+     const int rc = dpAuxTransfer(dp, kAuxNativeRd, addr, b, len, false, outIntr);
+-    if (rc != 0) {
+-        if (outRc) *outRc = rc;
+-        return false;
++    if (rc == 0) return true;
++    if (len > 1u) {
++        if (usedFallback) *usedFallback = true;
++        for (uint32_t i = 0; i < len; ++i) {
++            const int brc = dpAuxTransfer(dp, kAuxNativeRd, addr + i, &b[i], 1u, false, outIntr);
++            if (brc != 0) {
++                if (outRc) *outRc = brc;
++                return false;
++            }
++        }
++        if (outRc) *outRc = 0;
++        return true;
+     }
+-    return true;
++    if (outRc) *outRc = rc;
++    return false;
++}
++
++static inline bool dpcdR(const MmioOps &dp, uint32_t addr, uint8_t *b, uint32_t len)
++{
++    return dpcdREx(dp, addr, b, len, nullptr, nullptr);
+ }
+ 
+ static inline bool validSinkCaps(const uint8_t caps[16])
+@@ -1000,17 +1014,20 @@ static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t m
+                                uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
+                                int *outRc = nullptr, uint32_t *outIntr = nullptr)
+ {
++    /* Linux msm_dp_ctrl_link_train_1: writeb(0x102, pattern) -> phy swing -> write(0x103.., lane_cnt) */
++    if (withPattern) {
++        if (!dpcdWEx(dp, 0x102u, &pattern, 1u, outRc, outIntr)) return false;
++    }
+     (void)qmpDpSetSwing(phy, mbps, v, p);
+-    uint8_t b[5] = {};
+-    uint32_t off = 0;
+-    if (withPattern) b[off++] = pattern;
++    uint8_t b[4] = {};
+     for (uint8_t l = 0; l < 4u; ++l) {
+         uint8_t lv = static_cast<uint8_t>(v | (p << 3));
+         if (v == 3u) lv |= 0x04u;        /* MAX_SWING_REACHED */
+         if (v + p >= 3u) lv |= 0x20u;    /* MAX_PRE_EMPHASIS_REACHED */
+-        b[off++] = (l < lanes) ? lv : 0u;
++        b[l] = (l < lanes) ? lv : 0u;
+     }
+-    return dpcdWEx(dp, withPattern ? 0x102u : 0x103u, b, off, outRc, outIntr);
++    const uint32_t n = lanes > 4u ? 4u : lanes;
++    return dpcdWEx(dp, 0x103u, b, n, outRc, outIntr);
+ }
+ 
+ static inline bool dpSetPatternState(const MmioOps &dp, uint32_t stateBit, uint32_t *readyOut,
+@@ -1065,10 +1082,12 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     dp.wr32(dp.ctx, kDpLaneMapping, 0xE4u);
+     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
+ 
+-    /* Sink: rate, lane count, downspread + 8b/10b */
+-    uint8_t bw[2] = { r.bwCode, static_cast<uint8_t>(lanes | (enh ? 0x80u : 0u)) };
++    /* Sink: lane count, rate, downspread + 8b/10b (Linux msm_dp_aux_link_configure order) */
++    uint8_t laneCount = static_cast<uint8_t>(lanes | (enh ? 0x80u : 0u));
++    uint8_t bwCode = r.bwCode;
+     uint8_t enc[2] = { static_cast<uint8_t>(ssc ? 0x10u : 0u), 0x01u };
+-    if (!dpcdWEx(dp, 0x100u, bw, 2u, &res.auxRc, &res.auxIntr) ||
++    if (!dpcdWEx(dp, 0x101u, &laneCount, 1u, &res.auxRc, &res.auxIntr) ||
++        !dpcdWEx(dp, 0x100u, &bwCode, 1u, &res.auxRc, &res.auxIntr) ||
+         !dpcdWEx(dp, 0x107u, enc, 2u, &res.auxRc, &res.auxIntr)) { res.rc = -5; return res; }
+ 
+     /* ---- Clock recovery (TPS1, scrambling disabled) ---- */
+@@ -1079,7 +1098,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     bool crOk = false;
+     for (res.crLoops = 1; res.crLoops <= 10u; ++res.crLoops) {
+         dp.delayUs(dp.ctx, crDelay);
+-        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x202u; res.rc = -5; break; }
++        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr, &res.auxFallback)) { res.failAddr = 0x202u; res.rc = -5; break; }
+         if (dpLaneCrOk(res.status, lanes)) { crOk = true; break; }
+         uint8_t nv, np;
+         dpMaxAdjust(res.status, lanes, nv, np);
+@@ -1103,7 +1122,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     bool eqOk = false;
+     for (res.eqLoops = 1; res.eqLoops <= 6u; ++res.eqLoops) {
+         dp.delayUs(dp.ctx, eqDelay);
+-        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x202u; res.rc = -5; break; }
++        if (!dpcdREx(dp, 0x202u, res.status, 6u, &res.auxRc, &res.auxIntr, &res.auxFallback)) { res.failAddr = 0x202u; res.rc = -5; break; }
+         if (!dpLaneCrOk(res.status, lanes)) { res.rc = -72; break; }
+         if (dpLaneEqOk(res.status, lanes)) { eqOk = true; break; }
+         dpMaxAdjust(res.status, lanes, v, p);
+@@ -1133,7 +1152,7 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
+     if (isDp0 && result.stage == 1 && result.rc == -110) {
+         int preRc = 0;
+         uint32_t preIntr = 0u;
+-        if (!dpcdREx(dp, 0x202u, result.preCleanSt, 6u, &preRc, &preIntr))
++        if (!dpcdREx(dp, 0x202u, result.preCleanSt, 6u, &preRc, &preIntr, &result.auxFallback))
+             result.preCleanRc = preRc;
+     }
+     uint8_t disable = 0u;
+@@ -2703,24 +2722,43 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+         return EIO;
+     }
+ 
+-    uint32_t uGdsc = 0u;
++    uint32_t uGdsc = 0u, phyGdsc = 0u;
+     const DpHardware &hw = st->hardware();
+     const bool uGdscOk = ensureGdscOn(gcc, hw.usbBase + 0x04u, &uGdsc);
++    /* DP0 only: the QMP PHY power-domain is GCC_USB_0_PHY_GDSC at phyReset+0x24
++     * (Linux DT power-domains), not the USB30 controller GDSC at usbBase+4. */
++    const bool phyGdscOk = st->portIndex != 0u || ensureGdscOn(gcc, hw.phyReset + 0x24u, &phyGdsc);
+     uint32_t pRst0 = mmioRd32(gcc, hw.phyReset);
+     uint32_t pRst1 = mmioRd32(gcc, hw.phyReset + 0x10u);
+-    if (st->hdmiFixedPort && st->portIndex == 2u && ((pRst0 & 1u) != 0u || (pRst1 & 1u) != 0u)) {
++    if (st->portIndex == 0u) {
++        /* DP0 only: Linux qmp_combo_com_init() asserts then deasserts both QMP resets
++         * (GCC_USB3_PHY_PRIM_BCR / GCC_USB4_0_DP0_PHY_PRIM_BCR) before COM init. */
++        mmioWr32(gcc, hw.phyReset, (pRst0 & ~1u) | 1u);
++        mmioWr32(gcc, hw.phyReset + 0x10u, (pRst1 & ~1u) | 1u);
++        IODelay(200u);
++        mmioWr32(gcc, hw.phyReset, pRst0 & ~1u);
++        mmioWr32(gcc, hw.phyReset + 0x10u, pRst1 & ~1u);
++        IODelay(200u);
++        pRst0 = mmioRd32(gcc, hw.phyReset);
++        pRst1 = mmioRd32(gcc, hw.phyReset + 0x10u);
++    } else if (st->hdmiFixedPort && st->portIndex == 2u && ((pRst0 & 1u) != 0u || (pRst1 & 1u) != 0u)) {
+         if (pRst0 & 1u) mmioWr32(gcc, hw.phyReset, pRst0 & ~1u);
+         if (pRst1 & 1u) mmioWr32(gcc, hw.phyReset + 0x10u, pRst1 & ~1u);
+         IODelay(200u);
+         pRst0 = mmioRd32(gcc, hw.phyReset);
+         pRst1 = mmioRd32(gcc, hw.phyReset + 0x10u);
+     }
+-    if (!uGdscOk || (pRst0 & 1u) != 0u || (pRst1 & 1u) != 0u) {
++    if (!uGdscOk || !phyGdscOk || (pRst0 & 1u) != 0u || (pRst1 & 1u) != 0u) {
+         mDisp->release();
+         mGcc->release();
+-        snprintf(st->status, sizeof(st->status),
+-                 "ctrl=3 err=phy_pwr_or_rst uGdsc=0x%x(ok=%d) r0=0x%x r1=0x%x",
+-                 uGdsc, uGdscOk ? 1 : 0, pRst0, pRst1);
++        if (st->portIndex == 0u)
++            snprintf(st->status, sizeof(st->status),
++                     "ctrl=3 err=phy_pwr_or_rst uGdsc=0x%x(ok=%d) phyGdsc=0x%x(ok=%d) r0=0x%x r1=0x%x",
++                     uGdsc, uGdscOk ? 1 : 0, phyGdsc, phyGdscOk ? 1 : 0, pRst0, pRst1);
++        else
++            snprintf(st->status, sizeof(st->status),
++                     "ctrl=3 err=phy_pwr_or_rst uGdsc=0x%x(ok=%d) r0=0x%x r1=0x%x",
++                     uGdsc, uGdscOk ? 1 : 0, pRst0, pRst1);
+         return EIO;
+     }
+ 
+@@ -2898,16 +2936,24 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+         return EINVAL;
+     }
+     volatile uint8_t *gcc = nullptr, *dispcc = nullptr, *phy0 = nullptr, *dp0 = nullptr;
++    const DpHardware &hw = st->hardware();
+     IOMemoryMap *mGcc = mapPhys(kGccPhysBase, kGccPhysSize, &gcc);
+     if (!mGcc) return ENOMEM;
+     const uint32_t gDispAhb = mmioRd32(gcc, kGccDispAhbCbcr);
++    uint32_t d0GccAux = 0u, d0GccCom = 0u, d0GccPipe = 0u, d0GccUsbGdsc = 0u, d0GccPhyGdsc = 0u;
++    if (st->portIndex == 0u) {
++        d0GccAux     = mmioRd32(gcc, hw.usbBase + 0x60u);
++        d0GccCom     = mmioRd32(gcc, hw.usbBase + 0x64u);
++        d0GccPipe    = mmioRd32(gcc, hw.usbBase + 0x68u);
++        d0GccUsbGdsc = mmioRd32(gcc, hw.usbBase + 0x04u);
++        d0GccPhyGdsc = mmioRd32(gcc, hw.phyReset + 0x24u);
++    }
+     mGcc->release();
+     if ((gDispAhb & kClkOffBit) != 0u) {
+         snprintf(st->status, sizeof(st->status), "ctrl=lt err=gcc_disp_ahb_off(0x%x)", gDispAhb);
+         return EIO;
+     }
+     IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+-    const DpHardware &hw = st->hardware();
+     IOMemoryMap *mPhy0 = mapPhys(hw.phyBase, kQmpPhysSize, &phy0);
+     IOMemoryMap *mDp0  = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
+     auto unmapAll = [&]() {
+@@ -2916,6 +2962,15 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+         if (mDisp) mDisp->release();
+     };
+     if (!mDisp || !mPhy0 || !mDp0) { unmapAll(); return ENOMEM; }
++    uint32_t d0ComBefore = 0u, d0ComPd = 0u, d0ComReset = 0u, d0PhyPdBefore = 0u;
++    uint32_t d0ComAfter = 0u, d0PhyPdAfter = 0u, d0DispAux = 0u;
++    if (st->portIndex == 0u) {
++        d0ComBefore   = mmioRd32(phy0, kQmpComPhyModeCtrl);
++        d0ComPd       = mmioRd32(phy0, kQmpComPowerDownCtrl);
++        d0ComReset    = mmioRd32(phy0, kQmpComResetOvrdCtrl);
++        d0PhyPdBefore = mmioRd32(phy0, kQmpDpPhyOff + 0x18u);
++        d0DispAux     = mmioRd32(dispcc, hw.auxCbcr);
++    }
+     const uint32_t mdssGdsc = mmioRd32(dispcc, kDispCcMdssGdscr);
+     const uint32_t dAux = mmioRd32(dispcc, hw.auxCbcr);
+     const uint32_t dIntf = mmioRd32(dispcc, hw.intfCbcr);
+@@ -2954,7 +3009,23 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+     if (lanes == 3u) lanes = 2u;
+     const bool flipped = (p0.orientation == 1u);
+ 
++    if (st->portIndex == 0u) {
++        /* DP0 only: Linux runs phy_init (COM init + DP AUX init) on every HPD attach;
++         * re-assert it here in case the USB stack reconfigured PHY0's combo block
++         * between ctrl=3 and ctrl=4 (DP2/HDMI has no USB contention and stays untouched). */
++        const uint8_t orient = p0.valid ? p0.orientation : 0u;
++        const bool comboUsb3 = (p0.pinAssign == 4u || p0.pinAssign == 6u);
++        (void)qmpComInitDp(pio, orient, comboUsb3);
++        IODelay(50u);
++        qmpPhy0InitDpAux(phy0);
++        IODelay(100u);
++    }
++
+     const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped);
++    if (st->portIndex == 0u) {
++        d0ComAfter   = mmioRd32(phy0, kQmpComPhyModeCtrl);
++        d0PhyPdAfter = mmioRd32(phy0, kQmpDpPhyOff + 0x18u);
++    }
+     if (pb.err != kPhyErrNone) {
+         unmapAll();
+         snprintf(st->status, sizeof(st->status),
+@@ -3007,13 +3078,25 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+     st->pixN = n;
+ 
+     snprintf(st->status, sizeof(st->status),
+-             "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x pre=0x%x or=0x%x stc=0x%x pre202=(%d)%02x.%02x.%02x aux=(%d,0x%x) failAddr=0x%x "
++             "lt %u.%ux%u%s rc=%d fb=%u stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x pre=0x%x or=0x%x stc=0x%x pre202=(%d)%02x.%02x.%02x aux=(%d,0x%x) failAddr=0x%x "
+              "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x lCfg=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
+-             r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.stage, lt.crLoops, lt.eqLoops,
++             r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.auxFallback ? 1u : 0u, lt.stage, lt.crLoops, lt.eqLoops,
+              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
+              lt.readyFail, lt.readyPre, lt.readyOr, lt.stateCtrl, lt.preCleanRc, lt.preCleanSt[0], lt.preCleanSt[1], lt.preCleanSt[2],
+              lt.auxRc, lt.auxIntr, lt.failAddr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv, linkCfg,
+              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14]);
++    if (st->portIndex == 0u) {
++        const size_t used = strlen(st->status);
++        snprintf(st->status + used, sizeof(st->status) - used,
++                 " dbg(com=%x.%x.%x>%x.%x py=%x>%x g=%x.%x.%x.%x.%x a=%x)",
++                 d0ComBefore, d0ComPd, d0ComReset, d0ComAfter, d0PhyPdAfter,
++                 d0PhyPdBefore, d0PhyPdAfter, d0GccAux, d0GccCom, d0GccPipe,
++                 d0GccUsbGdsc, d0GccPhyGdsc, d0DispAux);
++        IOLog("X1EDp0: pretrain com=0x%x.%x.%x>0x%x.%x phyPd=0x%x>0x%x gcc(aux=0x%x com=0x%x pipe=0x%x usbGdsc=0x%x phyGdsc=0x%x) dispAux=0x%x linkCfg=0x%x div=0x%x\n",
++              d0ComBefore, d0ComPd, d0ComReset, d0ComAfter, d0PhyPdAfter,
++              d0PhyPdBefore, d0PhyPdAfter, d0GccAux, d0GccCom, d0GccPipe,
++              d0GccUsbGdsc, d0GccPhyGdsc, d0DispAux, linkCfg, linkDiv);
++    }
+     return st->linkTrained ? 0 : EIO;
+ }
+ 
+diff --git a/tools/stage1-kc/native-display/test_sfa_power.cpp b/tools/stage1-kc/native-display/test_sfa_power.cpp
+new file mode 100644
+index 0000000..53952ed
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_sfa_power.cpp
+@@ -0,0 +1,38 @@
++#include "SfaPowerProfile.h"
++#include <cassert>
++#include <cstdio>
++#include <initializer_list>
++using namespace sfa;
++int main() {
++    for (unsigned m = 0; m < 3; m++)
++        for (int a = 0; a < 2; a++) {
++            State s;
++            unsigned x = 12, y = 11;
++            for (int t = 20000; t <= 105000; t += 100) {
++                auto p = step(s, m, a, t, true, 100, 12, 13);
++                assert(p.cpu <= x && p.gpu <= y && p.top <= p.cpu && p.other <= p.cpu);
++                x = p.cpu;
++                y = p.gpu;
++            }
++            auto p = step(s, m, a, 100000, true, 100, 1, 2);
++            assert(p.cpu == 1 && p.gpu == 2);
++            for (int i = 0; i < 9; i++)
++                step(s, m, a, 84000, true, 500, 12, 13);
++            assert(s.band == 3);
++            step(s, m, a, 84000, true, 500, 12, 13);
++            assert(s.band == 2);
++            step(s, m, a, 0, false, 500, 12, 11);
++            assert(s.band == 3);
++            step(s, m, a, 20000, true, 9000, 12, 11);
++            assert(s.band == 3 && s.coolMs == 0);
++        }
++    assert(!acStable(2999, 0, true) && acStable(3000, 0, true));
++    assert(!acStable(4000, 0, false) && !acStable(20000, 15001, true));
++    assert(floorLevel(modes[1][0], true, true) == 9 && floorLevel(modes[0][0], false, false) == 2);
++    State h;
++    for (int t : {75000, 82000, 88000}) {
++        step(h, 1, true, t, true, 450, 12, 13);
++        assert(h.band == (t == 75000 ? 1u : t == 82000 ? 2u : 3u));
++    }
++    puts("PASS 6 profiles, ramp, hard limits, hysteresis, invalid and gap");
++}
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 880d3d1..5a1692d 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -308,6 +308,10 @@ struct MockSink {
+     uint32_t w102Count = 0u;        /* number of DPCD 0x102 writes */
+     uint8_t  sawPat0x21 = 0u;       /* 1 if TRAINING_PATTERN_1 was ever written */
+     bool     freezeStatus = false;  /* keep pre-seeded 0x202..0x207 for a pre-cleanup read test */
++    bool     deferMultiByteReads = false; /* simulate adapters that NACK multi-byte AUX reads */
++    bool     deferSingleByteReads = false;/* negative case: 1-byte fallback also NACKs */
++    uint32_t multiByteDeferCount = 0u;
++    uint32_t singleByteDeferCount = 0u;
+ };
+ void sinkEval(MockSink &m)
+ {
+@@ -354,6 +358,16 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
+         const uint32_t len = uint32_t(m->fifo[3]) + 1u;
+         assert(addr + len <= sizeof(m->dpcd));
+         if (m->fifo[0] & 0x10u) {
++            if (len > 1u && m->deferMultiByteReads) {
++                ++m->multiByteDeferCount;
++                m->intr |= kDpIntrNackDefer;
++                return;
++            }
++            if (len == 1u && m->deferSingleByteReads) {
++                ++m->singleByteDeferCount;
++                m->intr |= kDpIntrNackDefer;
++                return;
++            }
+             m->reply[0] = 0u;
+             for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->dpcd[addr + i];
+         } else {
+@@ -1249,6 +1263,47 @@ void testAuxDeferRetries()
+     assert(lt.rc == -5 && lt.stage == 1 && lt.auxRc == -5 && (lt.auxIntr & kDpIntrTimeout) != 0u);
+ }
+ 
++void testDp0AuxByteFallback()
++{
++    using namespace x1e_typec_dp;
++    MockPhy pioPh{};
++    MmioOps pio{&pioPh, phyRd, phyWr, auxDelay};
++    DpRate r{};
++    assert(dpRateFor(5400u, r));
++    const uint8_t caps[16] = {0x12u, 0x14u, 0xC4u, 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04u, 0};
++
++    /* Positive: 6-byte native AUX read of 0x202 gets NACK_DEFER every time, but 1-byte
++     * reads succeed (drm_dp_dpcd_read_data() USB-C hub/adapter workaround). Training must
++     * pass via the byte-wise fallback and report auxFallback=true. */
++    MockSink fb{};
++    fb.deferMultiByteReads = true;
++    MmioOps cio{&fb, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(cio);
++    LinkTrainResult ltf = dpLinkTrain(cio, pio, r, 4u, caps, true);
++    assert(ltf.rc == 0 && ltf.stage == 3 && ltf.tps == 3u);
++    assert(ltf.auxFallback);
++    assert(ltf.failAddr == 0u && ltf.auxRc == 0 && (ltf.auxIntr & kDpIntrAuxDone) != 0u);
++    assert(ltf.status[0] == 0x77u && ltf.status[1] == 0x77u && (ltf.status[2] & 1u));
++    assert(ltf.crLoops == 2u && ltf.eqLoops == 2u);
++    assert(fb.multiByteDeferCount > 0u);
++    assert(fb.dpcd[0x102] == 0x00u && fb.dpcd[0x100] == 0x14u && fb.dpcd[0x101] == 0x84u);
++
++    /* Negative: multi-byte AND 1-byte reads all NACK_DEFER -> still fails on 0x202, with
++     * auxFallback=true showing the fallback was attempted. */
++    MockSink ff{};
++    ff.deferMultiByteReads = true;
++    ff.deferSingleByteReads = true;
++    MmioOps fio{&ff, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(fio);
++    LinkTrainResult lff = dpLinkTrain(fio, pio, r, 4u, caps, true);
++    assert(lff.rc == -5 && lff.stage == 1 && lff.failAddr == 0x202u);
++    assert(lff.auxRc == -11 && (lff.auxIntr & kDpIntrNackDefer) != 0u);
++    assert(lff.auxFallback);
++    assert(ff.multiByteDeferCount == 32u);   /* 32 retries of the failed multi-byte read */
++    assert(ff.singleByteDeferCount == 32u);  /* fallback stops at the first failing byte */
++    assert(ff.dpcd[0x102] == 0x00u);         /* cleanup still disables the pattern */
++}
++
+ void testSelectBestFitEdidMode()
+ {
+     using namespace x1e_typec_dp;
+@@ -1386,6 +1441,7 @@ int main()
+     testAuxHeaders();
+     testAuxEdidMock();
+     testAuxDeferRetries();
++    testDp0AuxByteFallback();
+     testPortRouting();
+     testPhyAndLinkTrain();
+     testVideoStreamMath();

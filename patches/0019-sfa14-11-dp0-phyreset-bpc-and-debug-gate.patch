@@ -1,0 +1,286 @@
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index 325a5ed..9183d31 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -722,6 +722,13 @@ static constexpr uint32_t kDpStateCtrl            = 0x404u;
+ static constexpr uint32_t kDpConfigurationCtrl    = 0x408u;
+ static constexpr uint32_t kDpLaneMapping          = 0x438u;
+ static constexpr uint32_t kDpMainlinkReady        = 0x440u;
++/* AHB block (offsets from dp base): Linux msm dp_reg.h REG_DP_SW_RESET / REG_DP_PHY_CTRL */
++static constexpr uint32_t kDpSwReset              = 0x10u;
++static constexpr uint32_t kDpPhyCtrl              = 0x14u;
++static constexpr uint32_t kDpPhyCtrlSwReset       = 0x04u;  /* DP_PHY_CTRL_SW_RESET */
++static constexpr uint32_t kDpPhyCtrlSwResetPll    = 0x01u;  /* DP_PHY_CTRL_SW_RESET_PLL */
++/* TRAINING CONFIGURATION_CTRL: BPC=2 (10 bpc, 30 bpp) like Linux config_ctrl_streams */
++static constexpr uint32_t kDpCfgBpc10             = 0x200u;
+ 
+ static constexpr uint32_t kPhyErrNone = 0, kPhyErrCReady = 1, kPhyErrCmn = 2, kPhyErrStatus0 = 3,
+                           kPhyErrStatus1 = 4, kPhyErrFinal = 5, kPhyErrRate = 6;
+@@ -892,6 +899,11 @@ struct LinkTrainResult {
+     uint8_t  v = 0, p = 0;
+     uint8_t  status[6] = {};   /* DPCD 0x202..0x207 at the end */
+     uint32_t readyFail = 0;    /* MAINLINK_READY value when a pattern never became ready */
++    uint32_t readyPre = 0;     /* MAINLINK_READY before the last STATE_CTRL pattern write */
++    uint32_t readyOr = 0;      /* bitwise OR of every MAINLINK_READY sample during the poll */
++    uint32_t stateCtrl = 0;    /* STATE_CTRL readback after the last pattern write */
++    uint8_t  preCleanSt[6] = {}; /* DP0 only: DPCD 0x202..0x207 read before the 0x102=0 cleanup */
++    int      preCleanRc = 0;   /* DP0 only: AUX rc of the pre-cleanup 0x202 read */
+     uint8_t  tps = 0;
+     uint32_t failAddr = 0;
+     int      auxRc = 0;
+@@ -1001,24 +1013,35 @@ static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t m
+     return dpcdWEx(dp, withPattern ? 0x102u : 0x103u, b, off, outRc, outIntr);
+ }
+ 
+-static inline bool dpSetPatternState(const MmioOps &dp, uint32_t stateBit, uint32_t *readyOut)
++static inline bool dpSetPatternState(const MmioOps &dp, uint32_t stateBit, uint32_t *readyOut,
++                                     uint32_t *readyPreOut = nullptr, uint32_t *stcAfterOut = nullptr,
++                                     uint32_t *readyOrOut = nullptr)
+ {
++    const uint32_t pre = dp.rd32(dp.ctx, kDpMainlinkReady);
+     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
+     dp.wr32(dp.ctx, kDpStateCtrl, stateBit);
+-    uint32_t v = 0u;
++    const uint32_t stc = dp.rd32(dp.ctx, kDpStateCtrl);
++    if (readyPreOut) *readyPreOut = pre;
++    if (stcAfterOut) *stcAfterOut = stc;
++    uint32_t v = 0u, orAll = 0u;
+     for (uint32_t e = 0; e <= 10000u; e += 200u) {
+         v = dp.rd32(dp.ctx, kDpMainlinkReady);
+-        if (v & (stateBit << 3)) return true;
++        orAll |= v;
++        if (v & (stateBit << 3)) {
++            if (readyOrOut) *readyOrOut = orAll;
++            return true;
++        }
+         dp.delayUs(dp.ctx, 200u);
+     }
+     if (readyOut) *readyOut = v;
++    if (readyOrOut) *readyOrOut = orAll;
+     return false;
+ }
+ 
+ /* DPCD-side + controller-side link training (TPS1 CR, then TPS3/TPS2 EQ),
+  * the same order as msm_dp_ctrl_link_train_1_2. Assumes PHY and link clocks are up. */
+ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &phy, const DpRate &r,
+-                                          uint8_t lanes, const uint8_t caps[16])
++                                          uint8_t lanes, const uint8_t caps[16], bool isDp0 = false)
+ {
+     LinkTrainResult res{};
+     const bool enh  = (caps[0] >= 0x11u) && (caps[2] & 0x80u);
+@@ -1034,8 +1057,11 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     dp.wr32(dp.ctx, kDpMainlinkCtrl, ml | 0x2u);
+     dp.wr32(dp.ctx, kDpMainlinkCtrl, ml);
+     dp.wr32(dp.ctx, kDpMainlinkCtrl, ml | kDpMainlinkFbBoundarySel | 0x1u);
++    /* Linux config_ctrl_link (0x4077) + config_ctrl_streams (BPC 10bpc 0x200) = 0x4277,
++     * the exact Ubuntu DP0 working value; opt-in for DP0 only so HDMI DP2 keeps 0x4077. */
+     dp.wr32(dp.ctx, kDpConfigurationCtrl,
+-            0x4000u | 0x7u | (uint32_t(lanes - 1u) << 4) | (enh ? 0x40u : 0u));
++            0x4000u | 0x7u | (uint32_t(lanes - 1u) << 4) | (enh ? 0x40u : 0u) |
++                (isDp0 ? kDpCfgBpc10 : 0u));
+     dp.wr32(dp.ctx, kDpLaneMapping, 0xE4u);
+     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
+ 
+@@ -1047,7 +1073,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+ 
+     /* ---- Clock recovery (TPS1, scrambling disabled) ---- */
+     res.stage = 1;
+-    if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; return res; }
++    if (!dpSetPatternState(dp, 0x1u, &res.readyFail, &res.readyPre, &res.stateCtrl, &res.readyOr)) { res.rc = -110; return res; }
+     uint8_t v = 0, p = 0, sameV = 0, lastV = 0xFF;
+     if (!dpApplyVxPx(dp, phy, r.mbps, lanes, 0x21u, v, p, true, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
+     bool crOk = false;
+@@ -1072,7 +1098,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+     res.tps = tps3 ? 3u : 2u;
+     const uint32_t stBit = tps3 ? 0x4u : 0x2u;
+     const uint8_t pat = static_cast<uint8_t>((tps3 ? 0x03u : 0x02u) | 0x20u);
+-    if (!dpSetPatternState(dp, stBit, &res.readyFail)) { res.rc = -110; return res; }
++    if (!dpSetPatternState(dp, stBit, &res.readyFail, &res.readyPre, &res.stateCtrl, &res.readyOr)) { res.rc = -110; return res; }
+     if (!dpApplyVxPx(dp, phy, r.mbps, lanes, pat, v, p, true, &res.auxRc, &res.auxIntr)) { res.failAddr = 0x102u; res.rc = -5; return res; }
+     bool eqOk = false;
+     for (res.eqLoops = 1; res.eqLoops <= 6u; ++res.eqLoops) {
+@@ -1092,7 +1118,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
+ }
+ 
+ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy, const DpRate &rate,
+-                                          uint8_t lanes, const uint8_t caps[16])
++                                          uint8_t lanes, const uint8_t caps[16], bool isDp0 = false)
+ {
+     if (!validSinkCaps(caps) || (lanes != 1u && lanes != 2u && lanes != 4u) ||
+         lanes > (caps[2] & 0x1fu) || rate.bwCode > caps[1]) {
+@@ -1100,7 +1126,16 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
+         invalid.rc = -22;
+         return invalid;
+     }
+-    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps);
++    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, isDp0);
++    /* DP0 diagnostic: read sink link status once BEFORE the 0x102=0 cleanup so a TPS1
++     * ready-timeout can still show whether the sink saw anything. Separate buffer/rc,
++     * never overwrites the training failure rc/auxRc. */
++    if (isDp0 && result.stage == 1 && result.rc == -110) {
++        int preRc = 0;
++        uint32_t preIntr = 0u;
++        if (!dpcdREx(dp, 0x202u, result.preCleanSt, 6u, &preRc, &preIntr))
++            result.preCleanRc = preRc;
++    }
+     uint8_t disable = 0u;
+     int endRc = 0;
+     uint32_t endIntr = 0u;
+@@ -2730,10 +2765,20 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+ 
+     KernMmioCtx dc{dp0};
+     MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
+-    const uint32_t reset = mmioRd32(dp0, 0x10u) & ~1u;
+-    mmioWr32(dp0, 0x10u, reset | 1u);
++    /* Linux host_init: DP_SW_RESET (AHB +0x10) with the 1 ms hardware delay */
++    const uint32_t reset = mmioRd32(dp0, kDpSwReset) & ~1u;
++    mmioWr32(dp0, kDpSwReset, reset | 1u);
+     IOSleep(1);
+-    mmioWr32(dp0, 0x10u, reset);
++    mmioWr32(dp0, kDpSwReset, reset);
++    /* Linux ctrl_phy_init: DP_PHY_CTRL (AHB +0x14) SW_RESET | SW_RESET_PLL, 1 ms, release.
++     * DP0 only (portIndex 0): HDMI DP2 keeps its original 0018 MMIO sequence untouched.
++     * Without this reset DP0's MAINLINK_READY sat at 0x8001 (bit3 clear) and STATE_CTRL=1
++     * (TPS1) was never acknowledged even though AUX/EDID read fine. */
++    if (st->portIndex == 0u) {
++        mmioWr32(dp0, kDpPhyCtrl, kDpPhyCtrlSwReset | kDpPhyCtrlSwResetPll);
++        IOSleep(1);
++        mmioWr32(dp0, kDpPhyCtrl, 0u);
++    }
+     dpAuxInit(dio);
+     uint8_t dpcd[16] = {};
+     uint32_t dpcdIntr = 0u;
+@@ -2939,12 +2984,13 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+         pixRcgOk = rcgUpdate(dispcc, hw.pixelRcg);
+     }
+     const uint32_t linkDiv = mmioRd32(dispcc, hw.linkRcg + 0x18u);
++    const uint32_t linkCfg = mmioRd32(dispcc, hw.linkRcg + 4u);   /* RCG source select */
+     const uint32_t cLink = branchOn(dispcc, hw.linkCbcr);
+     const uint32_t cIntf = mmioRd32(dispcc, hw.intfCbcr);
+     const uint32_t cPix = pixRcgOk ? branchOn(dispcc, hw.pixelCbcr) : mmioRd32(dispcc, hw.pixelCbcr);
+ 
+     LinkTrainResult lt{};
+-    if (linkRcgOk && (cLink & kClkOffBit) == 0u) lt = dpLinkTrain(dio, pio, r, lanes, caps);
++    if (linkRcgOk && (cLink & kClkOffBit) == 0u) lt = dpLinkTrain(dio, pio, r, lanes, caps, st->portIndex == 0u);
+     else lt.rc = -19;
+     const uint32_t ml = mmioRd32(dp0, kDpMainlinkCtrl);
+     const uint32_t cfg = mmioRd32(dp0, kDpConfigurationCtrl);
+@@ -2957,11 +3003,12 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
+     st->pixN = n;
+ 
+     snprintf(st->status, sizeof(st->status),
+-             "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x aux=(%d,0x%x) failAddr=0x%x "
+-             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
++             "lt %u.%ux%u%s rc=%d stage=%u cr=%u eq=%u tps%u v=%u p=%u st=%02x.%02x.%02x.%02x.%02x.%02x rdy=0x%x pre=0x%x or=0x%x stc=0x%x pre202=(%d)%02x.%02x.%02x aux=(%d,0x%x) failAddr=0x%x "
++             "phy(cr=0x%x cmn=0x%x st=0x%x) rcg(l=%d p=%d m=%u n=%u div=0x%x lCfg=0x%x) cbcr(l=0x%x i=0x%x p=0x%x) ml=0x%x cfg=0x%x pwr=%d caps=%02x.%02x.%02x.%02x.%02x",
+              r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, flipped ? "F" : "", lt.rc, lt.stage, lt.crLoops, lt.eqLoops,
+              lt.tps, lt.v, lt.p, lt.status[0], lt.status[1], lt.status[2], lt.status[3], lt.status[4], lt.status[5],
+-             lt.readyFail, lt.auxRc, lt.auxIntr, lt.failAddr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv,
++             lt.readyFail, lt.readyPre, lt.readyOr, lt.stateCtrl, lt.preCleanRc, lt.preCleanSt[0], lt.preCleanSt[1], lt.preCleanSt[2],
++             lt.auxRc, lt.auxIntr, lt.failAddr, pb.cReady, pb.cmn, pb.status, linkRcgOk ? 1 : 0, pixRcgOk ? 1 : 0, m, n, linkDiv, linkCfg,
+              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14]);
+     return st->linkTrained ? 0 : EIO;
+ }
+@@ -3359,6 +3406,14 @@ static inline int dp0DebugCmdExec(const char *in, char *out, size_t cap)
+     Dp0State *st = dp0State();
+     if (!st) return ENOMEM;
+     if (st->lock) IOLockLock(st->lock);
++    /* Fail closed: before ctrl=20 -> 2 -> 3 the DP0 controller/AUX clocks are not up, and
++     * dpAuxTransfer would call dpAuxInit() (writes AUX MMIO) on an unpowered block, which
++     * hung the bus and tripped the hardware watchdog (0018 live test). */
++    if (!st->auxReady) {
++        snprintf(out, cap, "not ready: run ctrl=20, ctrl=2, ctrl=3 first");
++        if (st->lock) IOLockUnlock(st->lock);
++        return ENODEV;
++    }
+     const DpHardware &hw = st->hardware();
+     volatile uint8_t *dp0 = nullptr;
+     IOMemoryMap *m = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index af21638..880d3d1 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -304,9 +304,14 @@ struct MockSink {
+     uint32_t intr = 0u;
+     int      eqAdjustsNeeded = 1;
+     bool     neverReady = false;
++    uint32_t readyStuck = 0u;       /* nonzero: MAINLINK_READY always returns this */
++    uint32_t w102Count = 0u;        /* number of DPCD 0x102 writes */
++    uint8_t  sawPat0x21 = 0u;       /* 1 if TRAINING_PATTERN_1 was ever written */
++    bool     freezeStatus = false;  /* keep pre-seeded 0x202..0x207 for a pre-cleanup read test */
+ };
+ void sinkEval(MockSink &m)
+ {
++    if (m.freezeStatus) return;
+     const uint8_t pat = m.dpcd[0x102] & 0x0Fu;
+     const uint8_t v = m.dpcd[0x103] & 3u;
+     uint8_t laneSt = 0u, adj = 0u;
+@@ -328,7 +333,7 @@ uint32_t sinkRd(void *c, uint32_t off)
+     using namespace x1e_typec_dp;
+     if (off == kDpAhbIntrStatus) return m->intr;
+     if (off == kDpAuxData) return uint32_t(m->reply[m->rdIdx < 17u ? m->rdIdx++ : 16u]) << 8;
+-    if (off == kDpMainlinkReady) return m->neverReady ? 0u : (m->regs[kDpStateCtrl >> 2] << 3);
++    if (off == kDpMainlinkReady) return m->neverReady ? 0u : (m->readyStuck ? m->readyStuck : (m->regs[kDpStateCtrl >> 2] << 3));
+     return (off < 0x800u) ? m->regs[off >> 2] : 0u;
+ }
+ void sinkWr(void *c, uint32_t off, uint32_t v)
+@@ -354,6 +359,10 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
+         } else {
+             assert(m->fifoLen == 4u + len);
+             for (uint32_t i = 0; i < len; ++i) m->dpcd[addr + i] = m->fifo[4u + i];
++            if (addr <= 0x102u && addr + len > 0x102u) {
++                ++m->w102Count;
++                if ((m->dpcd[0x102] & 0x0Fu) == 1u) m->sawPat0x21 = 1u;
++            }
+             if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
+                 (m->dpcd[0x103] & 0x18u))
+                 --m->eqAdjustsNeeded; /* host applied the requested pre-emphasis */
+@@ -443,12 +452,39 @@ void testPhyAndLinkTrain()
+     assert(lt.crLoops == 2u && lt.eqLoops == 2u && lt.tps == 3u);
+     assert(sk.dpcd[0x100] == 0x14u && sk.dpcd[0x101] == 0x84u && sk.dpcd[0x107] == 0x10u && sk.dpcd[0x108] == 0x01u);
+     assert(sk.dpcd[0x102] == 0x00u);
+-    assert(sk.regs[kDpConfigurationCtrl >> 2] == 0x4077u);
++    assert(sk.regs[kDpConfigurationCtrl >> 2] == 0x4077u);   /* default (DP2/HDMI) keeps the original 0018 value */
+     assert(sk.regs[kDpLaneMapping >> 2] == 0xE4u);
+     assert((sk.regs[kDpMainlinkCtrl >> 2] & 3u) == 1u);
+     assert(sk.regs[kDpMainlinkCtrl >> 2] & (1u << 25));
+     assert(sk.regs[kDpStateCtrl >> 2] == 0u);
+     assert(lt.status[0] == 0x77u && lt.status[1] == 0x77u && (lt.status[2] & 1u));
++    /* diagnostics: EQ pattern state readback and pre-write MAINLINK_READY (TPS1 bit3) */
++    assert(lt.stateCtrl == 0x4u && lt.readyPre == (0x1u << 3));
++    assert(lt.preCleanRc == 0 && lt.preCleanSt[0] == 0x00u);   /* no pre-cleanup read for DP2 */
++
++    /* DP0 opt-in path: CONFIGURATION_CTRL 0x4277 (BPC 10bpc) */
++    MockSink sk0{};
++    MmioOps dio0{&sk0, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(dio0);
++    LinkTrainResult lt0 = dpLinkTrain(dio0, pio, r, 4u, caps, true);
++    assert(lt0.rc == 0 && lt0.stage == 3);
++    assert(sk0.regs[kDpConfigurationCtrl >> 2] == 0x4277u);
++    assert(sk0.sawPat0x21 == 1u);
++
++    /* DP0 TPS1 ready stuck at 0x8001: timeout, no 0x21 pattern, 0x102=0 cleanup still runs,
++     * and the pre-cleanup DPCD 0x202..0x207 sample is captured without touching the failure rc */
++    MockSink st{};
++    st.readyStuck = 0x8001u;
++    st.freezeStatus = true;
++    st.dpcd[0x202] = 0x07u; st.dpcd[0x204] = 0x81u;
++    MmioOps sio{&st, sinkRd, sinkWr, auxDelay};
++    dpAuxInit(sio);
++    LinkTrainResult lts = dpLinkTrain(sio, pio, r, 4u, caps, true);
++    assert(lts.rc == -110 && lts.stage == 1);
++    assert(lts.readyFail == 0x8001u && lts.readyPre == 0x8001u && lts.readyOr == 0x8001u && lts.stateCtrl == 0x1u);
++    assert(st.sawPat0x21 == 0u && st.w102Count == 1u && st.dpcd[0x102] == 0x00u);
++    assert(lts.preCleanRc == 0 && lts.preCleanSt[0] == 0x07u && lts.preCleanSt[2] == 0x81u);
++    assert(st.regs[kDpStateCtrl >> 2] == 0u);
+ 
+     /* Controller never reports pattern ready -> -110 at CR stage */
+     MockSink nr{}; nr.neverReady = true;
+@@ -457,6 +493,7 @@ void testPhyAndLinkTrain()
+     lt = dpLinkTrain(nio, pio, r, 4u, caps);
+     assert(lt.rc == -110 && lt.stage == 1);
+     assert(nr.regs[kDpStateCtrl >> 2] == 0u && nr.dpcd[0x102] == 0u);
++    assert(lt.readyPre == 0u && lt.stateCtrl == 0x1u && lt.readyOr == 0x0u);   /* STATE_CTRL=1 took, bit3 never rose */
+     uint8_t invalidCaps[16] = {0, 0, 0, 1};
+     assert(!validSinkCaps(invalidCaps));
+     assert(dpLinkTrain(nio, pio, r, 4u, invalidCaps).rc == -22);

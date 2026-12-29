@@ -3,7 +3,7 @@
 Base: `sqlsec/Snapdragon-Hackintosh` @ `c0d3d9870e02ab16f64d8cd9a497426002b2ec89` (2026-12-21).
 All patches below were applied and verified on the Acer Swift 14 AI (`SFA14-11`, `X1E-78-100`, 32 GB) running native macOS 27.3 (`26C62`), `X1E_MACOS_BUILD=custom X1E_KC_PROFILE=26C60`.
 
-Apply order: `scripts/apply-patches.sh <Snapdragon-Hackintosh checkout>` (tested from a clean `c0d3d98`: all 15 KC patches apply cleanly, idempotent re-run also verified).
+Apply order: `scripts/apply-patches.sh <Snapdragon-Hackintosh checkout>` (tested from a clean `c0d3d98`: all 19 KC patches `0001`–`0021` apply cleanly, idempotent re-run verified).
 
 ## Patch table
 
@@ -28,6 +28,10 @@ Apply order: `scripts/apply-patches.sh <Snapdragon-Hackintosh checkout>` (tested
 | `0015b-sfa14-11-camera-trace.patch` | `X1EUsbXhci.cpp` | `debug.x1e_usb_cam_trace`: enq/enqTds/enqTrbs, cc buckets, rc buckets, 16-event ring | pinpointed "no callbacks at all" |
 | `0016-sfa14-11-isoch-workloop-signal.patch` | `X1EUsbXhci.cpp` | **Webcam fix**: after `pollLoop()` runs interrupt sources, if an isoch `transferEvent()` returned 0, call `OSDynamicCast(IOFilterInterruptEventSource, fIrq[2].target)->signalInterrupt()`. Adds `isoSig/isoSigFail` | Photo Booth shows the picture |
 | `0017-sfa14-11-upstream-sync-wifi-batt-dcvs-usb-rx.patch` | `compact_menubar.py` (+ test), `native-wifi/*` (+2 tests), `native-display/{X1EEthernet,X1EBattery,X1EBatteryPolicy,X1EGopDisplay}*`, `native-gpu/{X1EAdrenoGmu,X1EGpuDcvsPolicy,test_gpu_route2}`, `native-usb/{X1EUsbPoll.h,X1EUsbRx.h,X1EUsbXhci.cpp,test_usb_poll,test_usb_rx}`, `config/unixnu.toml` | Sync of upstream `33100d75` (compact menubar 26C62), `eaa3489d` (Wi-Fi scan-cache notify), `d5b284ad` (en0 link quality for apsd/Apple ID), `03c89d32`+`2a97348f` (battery signed rates / stale time), `36ca554c` (DCVS downCount clamp), `9c90cd18` (USB DWC3.1 bulk-IN `GRXTHRCFG.PKTCNTSEL` quirk + adaptive 250 µs IR1 polling; `X1EUsbXhci.cpp` hand-merged preserving 0008/0010/0016 cam-virt path), and `config/unixnu.toml` `k27-deny-exec` drops `/usr/libexec/dasd` (boot-args 964 → 946/1023). Upstream `docs/*` edits are intentionally omitted from the patch (not needed for build). | 9/9 host tests PASS; `debug.x1e_usb_rx` `state=8 post=f30000`; en0 LQM Good(100) |
+| `0018-sfa14-11-120hz-display-dp0-diag-cdsp-wifi-xnu0046.patch` | `X1EDpuTiming.h`, `X1EGopDisplay.cpp`, `X1ETypecDp.h`, `test_dpu_timing.cpp`, `native-cdsp/*`, `native-wifi/*`, `stage5-wifi/*`, `patches/xnu-x1e/0046-*`, `build-kc-x1e.sh` | **Native 120 Hz internal display** (`BOE0a92` real timings `{0x00223da0, 0x000109f0, 0x00223d9f, 0x06720aa0, 0x002f0070}`, panel profile dispatch, 60↔120 Hz hot-switch); CDSP MXC (`8fc4b0a`); Wi-Fi (`a8c95a6`); XNU `0046` reboot watchdog intent (`429ac5e`); display/AUX sync (`9007373`, `049a950`, adapted `d26a3e9`); experimental `debug.x1e_dp0_dpcd` (`X1E_DP_DEBUG=1`) | 11/11 host tests PASS; live 120 Hz auto & hot-switch (`ur=0`); `kern.uuid` → `d9e6c738…` |
+| `0019-sfa14-11-dp0-phyreset-bpc-and-debug-gate.patch` | `X1ETypecDp.h`, `test_typec_dp.cpp` | DP0-only `DP_PHY_CTRL` (`+0x14`) reset, DP0 10-bpc `CONFIGURATION_CTRL` (`0x4277`), link-training `readyPre`/`readyOr`/`stateCtrl`/`preCleanSt` diagnostics, and **`!auxReady → ENODEV` guard** on `debug.x1e_dp0_dpcd` | `auxReady` guard PASS; WindowServer `@120.00Hz` persisted (`Hz=120`) |
+| `0020-sfa14-11-dp0-order-hp-passive-wifi-smb-trackpad-xnu.patch` | `X1ETypecDp.h`, `X1EHpJack.h`, `X1EUsbXhci.cpp`, `native-wifi/*`, `native-input/*`, `kc-keep-x1e.txt`, `patches/xnu-x1e/{0047,0049,0050}-*` | `0019b` moves `DP_PHY_CTRL` reset before `qmpComInitDp` (restores DP0 EDID/DPCD); `0020A` passive `debug.x1e_hp_jack`; `0x0A400000` `mp_ro` readback; Wi-Fi PR `#162`+`#176`+`#158`; trackpad PR `#146`; SMB/NFS PR `#152`; XNU PR `#150`/`#151`/`#155` | 15/15 host tests PASS; boot-time `@120.00Hz`, DP0 `SKY 28U1` EDID/DPCD OK, `strict-set=1`, SMB/NFS OK; `kern.uuid` → `7c2be27e…` |
+| `0021-sfa14-11-soc-thermal-profiles-and-dp0-bcr-aux-fallback.patch` | `X1ESfaPowerProfile.h`, `X1EGopDisplay.cpp`, `X1ETypecDp.h`, `test_sfa_power.cpp`, `test_typec_dp.cpp` | **SFA14-11 SoC 3-profile thermal scheduler** (`debug.x1e_power_profile` 0/1/2, AC/battery aware, 75/82/88°C ramp, zero EC writes); DP0 QMP PHY0 BCR (`0x50000`/`0x50010`) reset pulse + GDSC check + COM re-init; `0021b` 1-byte DPCD AUX fallback (`fb=`) + Linux split writes | 16/16 host tests PASS; quiet `2.19`/bal `3.21`/perf `3.42 GHz`, `51–58.5°C` / `0 RPM`; `flip=2` `1317` flips/`0` fallbacks; DP0 TPS1 ready unlocked |
 
 XNU patches (`patches/xnu/*`) modify the XNU source tree (`build/xnu-x1e/xnu`), so building them requires a **full rebuild** (not `KC_ONLY=1`). The KC patches build with `KC_ONLY=1` (~28 s).
 
@@ -44,9 +48,14 @@ Test slot only (`macos-test`) during 0007–0016 work; the default `macos` slot 
 | 0014 | + xnu 0014 | `ec667881…` | audio workgroup fix verified (0 errors, `afplay` ok) |
 | 0015 | + 0015a/0015b | `837b7b43…` | Stats sensors verified; camera trace confirmed zero UVC completions |
 | 0016 | + 0016 | `5bec35f9…` | **webcam works** (see below) |
-| 0017 | + 0017 | `92672fae73a469f262c6669646fa66c3e1494fc88e62a21bc658be42bc20014a` | **Wi-Fi/apple services, battery, DCVS, USB Rx + dasd iCloud Photos**; 9/9 host tests PASS; all 4A/4B checks PASS (see below) |
+| 0017 | + 0017 | `92672fae73a469f262c6669646fa66c3e1494fc88e62a21bc658be42bc20014a` | **Wi-Fi/apple services, battery, DCVS, USB Rx + dasd iCloud Photos**; 9/9 host tests PASS; all 4A/4B checks PASS |
+| 0018 | + 0018 (full XNU `0046`) | `cfefe55f…` | **Native 120 Hz internal display** (auto + hot-switch, `ur=0`), CDSP/Wi-Fi/XNU `0046`, global Metal; `kern.uuid` `d9e6c738…` |
+| 0019 | + 0019 (`KC_ONLY`) | `4c756bde…` | **`@120.00Hz` persisted in WindowServer plist**, `auxReady` guard PASS; DP0 `ctrl=3` regression fixed in `0020` |
+| 0020 | + 0020 (full XNU `0047/0049/0050`) | `9469bf92ad5b1b566523f5ef0342ea0ee85f64c68f65c1697669b0d09e84acc2` | **Boot-time `@120.00Hz` + global Metal `0020` (`e2472811…`)**, DP0 EDID/DPCD restored (`SKY 28U1`), Wi-Fi `#162/#176/#158`, SMB/NFS `#152`, trackpad `#146`; `kern.uuid` `7c2be27e…` |
+| 0021 | + `01`/`02` of `0021` (`KC_ONLY`) | `5975d29c6ab15f6d40a519cbc97cc9285bdc7dfd98265d275bf24e4fb640c557` | **SoC 3-profile thermal scheduler** (`51–58.5°C` / `0 RPM` fan), **DPU `flip=2` PASS** (`1317` flips / `0` fallbacks), **DP0 TPS1 ready unlocked** (`pre=0x4, or=0x8`) |
+| 0021b | + `03` of `0021` (`KC_ONLY`) | `61e4de1e76b03760836058e0ed4607dc0a9611a4d1bc244ea928733affa9f4d4` | 16/16 host tests PASS; `fb=1` confirmed 1-byte `0x202` also gets `NACK_DEFER` during TPS1; baseline & Metal `0020` all PASS |
 
-`kern.uuid` was `648357a6-47d0-3ab3-93fd-be8881e5198d` from 0014 through 0016 (XNU unchanged after 0014).
+`kern.uuid` progression: `648357a6-47d0-3ab3-93fd-be8881e5198d` (`0014`–`0017`) → `d9e6c738-6de0-3af9-9ff3-1151c3e8b4b0` (`0018`–`0019`) → `7c2be27e-400b-3524-9d9a-bc56655ac2b0` (`0020`–`0021b`).
 
 ## 0016 webcam acceptance (2026-12-29, macOS 27.3 26C62, test slot)
 
@@ -80,7 +89,7 @@ Photo Booth opened once for ~15 s (no recording); `debug.x1e_usb_cam_limit=1`, `
 
 ## Other runtime components not in this patch series
 
-- **Metal bundle (PR #106 + upstream `287888c` fixes + #123 bicubic)**: `NativeAdrenoMetalV2.bundle` at `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`, exe SHA256 `72244fea56807dfb2d83066d12617fc38ea15d418c6f0d66fff73df1b6c96b5e`; previous PR #106 build (`7ae34c88…`) kept at `NativeAdrenoMetalV2.bundle.bak-pr106-20261229`, older bundle at `NativeAdrenoMetalV2.bundle.bak-20261229`. Verified with the probes listed above; Weather and HEIC/Preview work. `com.apple.MTLAssetUpgraderD` remains disabled in the user GUI domain (bundle lacks `targetDeviceArchitecture`, upstream PR #56).
+- **Metal bundle `0020` (PR #106 + upstream `287888c` fixes + `#123` bicubic + PR `#75` YCbCr + PR `#159` narrow-row copy)**: `NativeAdrenoMetalV2.bundle` at `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`, exe SHA256 `e2472811919f464b54195f14743ddcc423b92a833313bb6e0028c1d9089099d2` (15,653,408 B), globally mapped by `WindowServer`; previous `0017` build (`72244fea…`), PR #106 build (`7ae34c88…`), and older build (`250842b5…`) retained as `.bak-*` backups. All probes (`depth_stencil_mips`, `depth_mips_shader_read`, `depth_reuse`, `buffer_texture_rows` 0/200 wrong), Weather, and HEIC/Preview pass. `com.apple.MTLAssetUpgraderD` remains disabled (Ghidra audit confirmed `targetDeviceArchitecture` + dynamic-library `serializeToURL` requirements).
 - **`/usr/local/bin/sfa14-hdmi`** (`on|off|tpg|status`) and **`/usr/local/bin/sfa14-display`** (candidate DP0 tool) helper scripts.
 - **`org.sfa14.audio.plist`** auto-starts the audio graph on boot; `com.x1e.vt-encoderd`, `org.x1e.bluetool`, `org.x1e.wifi.supplicant`, `com.x1e.smc-enable` are the standard upstream LaunchDaemons from 0001/0004–0006.
 - **Ubuntu side (not macOS)**: sleep/suspend/hibernate/hybrid-sleep restored to `static`, `idle-delay=300` (was temporarily masked during overnight work).

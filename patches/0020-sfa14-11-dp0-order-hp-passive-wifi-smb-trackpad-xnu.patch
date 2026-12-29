@@ -1,0 +1,1799 @@
+diff --git a/docs/en/architecture.md b/docs/en/architecture.md
+index 4d72379..a0306a6 100644
+--- a/docs/en/architecture.md
++++ b/docs/en/architecture.md
+@@ -42,7 +42,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
+ | `native-gpu/` | X1EAdreno* | Adreno X1-85: GMU, CP ring, page tables, preemption, DCVS, slumber, UBWC scanout |
+ | `native-input/` | X1EI2CHID | GENI I²C + HID: keyboard, precision trackpad, Goodix touchscreen (based on Snapintosh SnapI2CHID, MIT) |
+ | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
+-| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi (GPL Ath12k built as a separate component), Apple80211 interface, AWDL (AirDrop) |
++| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi (GPL Ath12k built as a separate component), Apple80211 interface, AWDL (AirDrop) When a saved access point changes channels, the first short multi-network scan while disconnected also checks permitted non-DFS channels 36–48 and 149–165. This skips AWDL coexistence and preserves the requested frequencies and macOS network preference. |
+ | `native-bt/` | X1EBluetooth | GENI UART + QCA Bluetooth, `/dev/cu.BLTH`, H4 |
+ | `native-audio/` | X1EAudio | ADSP AudioReach, SoundWire, and the matching CoreAudio HAL plugin |
+ | `native-video/` | X1EVpu33 | Iris VPU 3.3 hardware encode/decode + VideoToolbox daemon |
+diff --git a/docs/zh-CN/architecture.md b/docs/zh-CN/architecture.md
+index ff132b6..5a19f69 100644
+--- a/docs/zh-CN/architecture.md
++++ b/docs/zh-CN/architecture.md
+@@ -42,7 +42,7 @@
+ | `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 环、页表、抢占、DCVS、slumber、UBWC 扫描输出 |
+ | `native-input/` | X1EI2CHID | GENI I²C + HID：键盘、精确式触控板、Goodix 触摸屏（基于 Snapintosh SnapI2CHID，MIT） |
+ | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
+-| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（独立构建的 GPL Ath12k 组件）、Apple80211 接口、AWDL（隔空投送） |
++| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（独立构建的 GPL Ath12k 组件）、Apple80211 接口、AWDL（隔空投送） 为找回换信道的已保存网络，未关联时的首次短多网络扫描会补查当前允许的非 DFS 信道 36–48 和 149–165。AWDL 共存期间跳过补查。保留原请求频率和 macOS 选网偏好。 |
+ | `native-bt/` | X1EBluetooth | GENI UART + QCA 蓝牙、`/dev/cu.BLTH`、H4 |
+ | `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire，以及配套的 CoreAudio HAL 插件 |
+ | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬件编解码 + VideoToolbox 守护进程 |
+diff --git a/docs/zh-TW/architecture.md b/docs/zh-TW/architecture.md
+index 987e89f..ed4583c 100644
+--- a/docs/zh-TW/architecture.md
++++ b/docs/zh-TW/architecture.md
+@@ -42,7 +42,7 @@
+ | `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 環、分頁表、搶占、DCVS、slumber、UBWC 掃描輸出 |
+ | `native-input/` | X1EI2CHID | GENI I²C + HID：鍵盤、精確式觸控板、Goodix 觸控螢幕（基於 Snapintosh SnapI2CHID，MIT） |
+ | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
+-| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） |
++| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） 為找回更換頻道的已儲存網路，未連線時首次短多網路掃描會補查目前允許的非 DFS 頻道 36–48 和 149–165。AWDL 共存期間略過補查。保留原請求頻率和 macOS 選網偏好。 |
+ | `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4 |
+ | `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire，以及配套的 CoreAudio HAL 外掛 |
+ | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬體編解碼 + VideoToolbox 常駐程式 |
+diff --git a/patches/xnu-x1e/0047-x1e-sleh-irq-null-guard.patch b/patches/xnu-x1e/0047-x1e-sleh-irq-null-guard.patch
+new file mode 100644
+index 0000000..ce7756f
+--- /dev/null
++++ b/patches/xnu-x1e/0047-x1e-sleh-irq-null-guard.patch
+@@ -0,0 +1,32 @@
++Subject: [PATCH] x1e: guard null interrupt_handler in sleh_irq to prevent PAC panic
++
++On X1P-64-100 (10-core) boot paths, an IRQ can fire before
++cdp->interrupt_handler is registered, causing an IA-key PAC branch fault
++with x8=0. Guard the indirect call and mask ICC_IGRPEN1_EL1 when SRE=1.
++
++diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
++--- a/osfmk/arm64/sleh.c
+++++ b/osfmk/arm64/sleh.c
++@@ -3332,10 +3332,18 @@ sleh_irq(arm_saved_state_t *state)
++ 	PE_handle_ext_interrupt();
++ #else
++ 	/* Run the registered interrupt handler. */
++-	cdp->interrupt_handler(cdp->interrupt_target,
++-	    cdp->interrupt_refCon,
++-	    cdp->interrupt_nub,
++-	    cdp->interrupt_source);
+++	if (__probable(cdp->interrupt_handler != NULL)) {
+++		cdp->interrupt_handler(cdp->interrupt_target,
+++		    cdp->interrupt_refCon,
+++		    cdp->interrupt_nub,
+++		    cdp->interrupt_source);
+++	} else {
+++		uint64_t sre = 0;
+++		__asm__ volatile ("mrs %0, S3_0_C12_C12_5" : "=r" (sre));
+++		if (sre & 1) {
+++			__asm__ volatile ("msr S3_0_C12_C12_7, xzr; isb" ::: "memory");
+++		}
+++	}
++ #endif
++ 
++ 	entropy_collect();
+diff --git a/patches/xnu-x1e/0049-x1e-fast-timebase-traps.patch b/patches/xnu-x1e/0049-x1e-fast-timebase-traps.patch
+new file mode 100644
+index 0000000..4f28314
+--- /dev/null
++++ b/patches/xnu-x1e/0049-x1e-fast-timebase-traps.patch
+@@ -0,0 +1,127 @@
++From: Snapdragon-Hackintosh contributors
++Subject: [PATCH] x1e: answer the timebase traps in the exception vector
++
++The 19.2 MHz counter is presented to userspace as Apple's 24 MHz timebase
++(droidvm-timebase-hz), so EL0 cannot read it and every mach_absolute_time
++is a trap. It took the full exception path: 298 ns on a Yoga Slim 7x,
++against 4.7 ns on an M4 Pro, which reads its counter at EL0. libmalloc
++takes one per allocation above 256 bytes (330 ns against 13 ns).
++
++Read the counter in the EL0 vector instead, with two registers saved, and
++return. Also scale by 5/4 with a shift, not with two divisions; every
++kernel read of the clock goes through that function.
++
++diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
++--- a/osfmk/arm64/machine_routines.c
+++++ b/osfmk/arm64/machine_routines.c
++@@ -2606,6 +2606,10 @@
++ 	if (__probable(num == den)) {
++ 		return counter;
++ 	}
+++	/* 24 MHz over 19.2 MHz, the only scale X1E uses: the same floor(counter * 5 / 4) without two divisions. */
+++	if (__probable(num == 5 && den == 4)) {
+++		return counter + (counter >> 2);
+++	}
++ 	return counter / den * num + counter % den * num / den;
++ }
++ 
++diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
++--- a/osfmk/arm64/genassym.c
+++++ b/osfmk/arm64/genassym.c
++@@ -330,6 +330,7 @@
++ #endif
++ 	DECLARE("CPU_NUMBER_GS", offsetof(cpu_data_t, cpu_number));
++ 	DECLARE("CPU_PENDING_AST", offsetof(cpu_data_t, cpu_pending_ast));
+++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
++ 	DECLARE("CPU_INT_STATE", offsetof(cpu_data_t, cpu_int_state));
++ 	DECLARE("CPU_USER_DEBUG", offsetof(cpu_data_t, cpu_user_debug));
++ 	DECLARE("CPU_STAT_IRQ", offsetof(cpu_data_t, cpu_stat.irq_ex_cnt));
++diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
++--- a/osfmk/arm64/locore.s
+++++ b/osfmk/arm64/locore.s
++@@ -34,6 +34,7 @@
++ #include <arm64/proc_reg.h>
++ #include <pexpert/arm64/board_config.h>
++ #include <mach/exception_types.h>
+++#include <mach/arm/traps.h>
++ #include <mach_kdp.h>
++ #include <config_dtrace.h>
++ #include "assym.s"
++@@ -1014,7 +1015,57 @@
++ 	mov		sp, x1
++ .endmacro
++ 
+++#if defined(BCM2837) && !__ARM_KERNEL_PROTECT__
+++/*
+++ * X1E: the mach_absolute_time and mach_continuous_time traps, answered in the vector.
+++ *
+++ * Under a scaled timebase (droidvm-timebase-hz) userspace cannot read the counter itself (user_timebase_type), so every
+++ * mach_absolute_time is one of these traps, and libsystem_malloc takes one per allocation above 256 bytes. The full exception
+++ * path (all general and NEON registers saved and restored, two time accounting updates, the PAC key switch of an arm64 thread)
+++ * costs about 300 ns for what is one register read. This path uses x0 and x1 only, saved on the exception stack as EL0_64_VECTOR
+++ * does, touches no other state, and returns with the ELR and SPSR of the entry. Exceptions are masked, so the thread stays on
+++ * this CPU between the two loads and the counter read. The exception entry is context synchronizing: the counter is not read
+++ * before the instructions ahead of the svc.
+++ *
+++ * x16 can hold the trap number at any synchronous exception, so the syndrome decides.
+++ */
+++	.align 6
+++Lel0_sync_timebase:
+++	stp		x0, x1, [sp, #-16]!
+++	mrs		x0, ESR_EL1
+++	lsr		x0, x0, #ESR_EC_SHIFT
+++	cmp		x0, #ESR_EC_SVC_64
+++	b.ne	Lel0_sync_timebase_slow
+++	adrp	x1, EXT(ml_timebase_fast_trap)@page
+++	ldr		w1, [x1, EXT(ml_timebase_fast_trap)@pageoff]
+++	cbz		w1, Lel0_sync_timebase_slow
+++	mrs		x1, TPIDR_EL1
+++	ldr		x1, [x1, ACT_CPUDATAP]
+++	ldr		x1, [x1, CPU_BASE_TIMEBASE]
+++	mrs		x0, CNTVCT_EL0
+++	add		x0, x0, x0, lsr #2					// timebase_from_counter: floor(counter * 5 / 4)
+++	add		x0, x0, x1
+++	cmn		w16, #-(MACH_ARM_TRAP_CONTTIME)
+++	b.ne	1f
+++	adrp	x1, EXT(mach_absolutetime_asleep)@page
+++	ldr		x1, [x1, EXT(mach_absolutetime_asleep)@pageoff]
+++	add		x0, x0, x1
+++1:
+++	ldr		x1, [sp, #8]
+++	add		sp, sp, #16
+++	ERET_NO_STRAIGHT_LINE_SPECULATION
+++Lel0_sync_timebase_slow:
+++	ldp		x0, x1, [sp], #16
+++	b		Lel0_sync_common
+++#endif /* defined(BCM2837) && !__ARM_KERNEL_PROTECT__ */
+++
++ el0_synchronous_vector_64_long:
+++#if defined(BCM2837) && !__ARM_KERNEL_PROTECT__
+++	cmn		w16, #-(MACH_ARM_TRAP_ABSTIME)
+++	ccmn	w16, #-(MACH_ARM_TRAP_CONTTIME), #4, ne
+++	b.eq	Lel0_sync_timebase
+++Lel0_sync_common:
+++#endif /* defined(BCM2837) && !__ARM_KERNEL_PROTECT__ */
++ 	EL0_64_VECTOR	sync
++ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
++ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
++diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
++--- a/pexpert/arm/pe_identify_machine.c
+++++ b/pexpert/arm/pe_identify_machine.c
++@@ -40,6 +40,8 @@
++  * counter read by target/hardware (machine_routines.c), converts decrementer values back, and reports the target frequency here.
++  */
++ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
+++/* Nonzero when the scale is 5/4, the one the EL0 vector's short timebase path (locore.s, Lel0_sync_timebase) computes. */
+++uint32_t ml_timebase_fast_trap = 0;
++ static void
++ droidvm_virtual_timebase(void)
++ {
++@@ -61,6 +63,7 @@
++ 	}
++ 	ml_timebase_scale_num = (uint32_t)(target / a);
++ 	ml_timebase_scale_den = (uint32_t)(hardware / a);
+++	ml_timebase_fast_trap = (ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4);
++ 	gPEClockFrequencyInfo.timebase_frequency_hz = target;
++ }
++ 
+diff --git a/patches/xnu-x1e/0050-x1e-batched-refmod-clear.patch b/patches/xnu-x1e/0050-x1e-batched-refmod-clear.patch
+new file mode 100644
+index 0000000..572f277
+--- /dev/null
++++ b/patches/xnu-x1e/0050-x1e-batched-refmod-clear.patch
+@@ -0,0 +1,110 @@
++From: Snapdragon-Hackintosh contributors
++Subject: [PATCH] x1e: clear a range's referenced and modified bits in one pass
++
++libmalloc returns memory with madvise(MADV_FREE_REUSABLE). XNU has a batched
++path for it, pmap_clear_refmod_range_options, which updates all the page table
++entries and flushes the TLB once, but it is only built with
++__ARM_RANGE_TLBI__. The BCM2837 configuration describes a Cortex-A53, which has
++no FEAT_TLBIRANGE, so every page took its own broadcast TLBI and DSB.
++
++Build the batched path. Do not use the range TLBIs for everything, though: on
++Oryon one of them costs 3.8 us (six cores busy) to 6.2 us (idle) whatever its
++length, against 0.5 to 0.6 us for four single-page ones, and the break-even is
++near 100 pages of 4 KiB. The batched path takes a range TLBI from 128 pages up
++(checked against ID_AA64ISAR0_EL1 at boot) and single-page ones below; every
++other caller, and the shared region switch in pmap_switch, flushes as before.
++
++Measured on a Yoga Slim 7x, idle, all pages resident, median us per call:
++pages of 4 KiB          1     4    16    64   256   512   4096
++before               1.56  3.75  11.7  44.4   188   382   3114
++this policy          1.46  2.19  5.10  16.8  55.0   105    856
++
++diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
++--- a/osfmk/arm/pmap/pmap.c
+++++ b/osfmk/arm/pmap/pmap.c
++@@ -1150,6 +1150,15 @@
++ 	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
++ 
++ #if __ARM_RANGE_TLBI__
+++#if defined(BCM2837)
+++/* Set by pmap_bootstrap from ID_AA64ISAR0_EL1.TLB: the CPU has the range TLBI instructions. */
+++static SECURITY_READ_ONLY_LATE(bool) x1e_range_tlbi_available = false;
+++/*
+++ * One broadcast range TLBI and its DSB take 3.8 us (cores busy) to 6.2 us (idle) on Oryon whatever the range; one page at a
+++ * time is 0.04 to 0.06 us per page. Measured break-even: about 100 pages of 4 KiB.
+++ */
+++#define X1E_RANGE_TLBI_MIN_PAGES 128
+++#endif /* defined(BCM2837) */
++ PMAP_SUPPORT_PROTOTYPES(
++ 	vm_map_address_t,
++ 	phys_attribute_clear_range, (pmap_t pmap,
++@@ -2262,6 +2271,9 @@
++ 
++ #if defined(__arm64__)
++ 	arm64_icache_check_cpu_ctr();
+++#if __ARM_RANGE_TLBI__ && defined(BCM2837)
+++	x1e_range_tlbi_available = ((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xf) >= 2;
+++#endif /* __ARM_RANGE_TLBI__ && defined(BCM2837) */
++ 	{
++ 		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++ 		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u icache_pipt_state=%d\n",
++@@ -4780,7 +4792,7 @@
++ 	 * and will not be protected by the ASID.  It should also be cheaper to flush the
++ 	 * entire local TLB rather than to do a broadcast MMU flush by VA region. */
++ 	if (__improbable(do_shared_region_flush)) {
++-#if __ARM_RANGE_TLBI__
+++#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* the overlap described below is only known to be acceptable on Apple SoCs */
++ 		uint64_t page_shift_prev = pt_attr_leaf_shift(last_nested_pmap_attr);
++ 		vm_map_offset_t npages_prev = last_nested_region_size >> page_shift_prev;
++ 
++@@ -7524,6 +7536,17 @@
++ 	}
++ 	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++ 	if (flush_range.ptfr_flush_needed) {
+++#if defined(BCM2837)
+++		const uint64_t page_shift = pt_attr_leaf_shift(pt_attr);
+++		const uint64_t npages = (end - start) >> page_shift;
+++
+++		if (x1e_range_tlbi_available && (pmap->type != PMAP_TYPE_NESTED) &&
+++		    (npages >= X1E_RANGE_TLBI_MIN_PAGES) && (npages <= ARM64_TLB_RANGE_MAX_PAGES)) {
+++			flush_mmu_tlb_range_async(generate_rtlbi_param((ppnum_t)npages, pmap->hw_asid, start, page_shift), true, false);
+++			sync_tlb_flush();
+++			return va;
+++		}
+++#endif /* defined(BCM2837) */
++ 		pmap_get_pt_ops(pmap)->flush_tlb_region_async(
++ 			flush_range.ptfr_start,
++ 			flush_range.ptfr_end - flush_range.ptfr_start,
++@@ -10621,7 +10644,7 @@
++  * an ARM small page (4K).
++  */
++ 
++-#if __ARM_RANGE_TLBI__
+++#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* X1E_RANGE_TLBI_MIN_PAGES */
++ #define ARM64_RANGE_TLB_FLUSH_THRESHOLD (ARM64_TLB_RANGE_MIN_PAGES - 1)
++ #define ARM64_FULL_TLB_FLUSH_THRESHOLD  ARM64_TLB_RANGE_MAX_PAGES
++ #else
++@@ -10659,7 +10682,7 @@
++ 		}
++ 		return;
++ 	}
++-#if __ARM_RANGE_TLBI__
+++#if __ARM_RANGE_TLBI__ && !defined(BCM2837) /* X1E_RANGE_TLBI_MIN_PAGES */
++ 	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++ 		/**
++ 		 * Note that casting npages to 32 bits here is always safe thanks to
++diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
++--- a/pexpert/pexpert/arm64/BCM2837.h
+++++ b/pexpert/pexpert/arm64/BCM2837.h
++@@ -23,6 +23,11 @@
++ #define __ARM_COHERENT_CACHE__    1
++ #define __ARM_DEBUG__             7
++ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+++/*
+++ * X1E (Oryon): builds the batched refmod clear, pmap_clear_refmod_range_options. The range TLBIs that come with it are
+++ * slow on this CPU, so pmap.c keeps the per-page and per-ASID ones everywhere else.
+++ */
+++#define __ARM_RANGE_TLBI__        1
++ 
++ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
++ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
+diff --git a/patches/xnu-x1e/series b/patches/xnu-x1e/series
+index 61f2376..d4b5019 100644
+--- a/patches/xnu-x1e/series
++++ b/patches/xnu-x1e/series
+@@ -43,3 +43,6 @@
+ 0043-x1e-dev-no-assertions.patch
+ 0044-x1e-mockfs-small-typenum.patch
+ 0046-x1e-reboot-watchdog-intent.patch
++0047-x1e-sleh-irq-null-guard.patch
++0049-x1e-fast-timebase-traps.patch
++0050-x1e-batched-refmod-clear.patch
+diff --git a/tools/stage1-kc/kc-keep-x1e.txt b/tools/stage1-kc/kc-keep-x1e.txt
+index f2999a4..624f285 100644
+--- a/tools/stage1-kc/kc-keep-x1e.txt
++++ b/tools/stage1-kc/kc-keep-x1e.txt
+@@ -58,3 +58,7 @@ com.apple.driver.AppleHIDKeyboard
+ com.apple.driver.FairPlayIOKit
+ # USB UVC 摄像头内核桥接（供 UVCAssistant 枚举内置/外置 UVC 摄像头）
+ com.apple.UVCService
++
++# SMB and NFS shares (Finder to a NAS or another computer); their dependencies come in through the closure
++com.apple.filesystems.smbfs
++com.apple.filesystems.nfs
+diff --git a/tools/stage1-kc/native-audio/X1EHpJack.h b/tools/stage1-kc/native-audio/X1EHpJack.h
+new file mode 100644
+index 0000000..0c1adaf
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/X1EHpJack.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <stdint.h>
++namespace x1e_hp {
++// Immutable snapshot from an existing powered bus owner only. No MMIO here.
++struct Bus {
++    bool valid;
++    uint32_t generation, status, id1[12], id2[12];
++};
++struct Sample {
++    Bus rx, tx;
++    uint32_t generation;
++    bool fresh, classified, inserted;
++};
++inline unsigned match(const Bus &b, unsigned uid, uint32_t gen) {
++    if (!b.valid || !gen || b.generation != gen) return 0;
++    unsigned found = 0;
++    for (unsigned i=1; i<=11; ++i) {
++        const unsigned s = (b.status >> (2*i)) & 3;
++        if (s != 1 && s != 2) continue;
++        // Qualcomm little-endian DEVID words, bytes [version:uid,02,17,01,0d,00].
++        if ((b.id1[i] & 0xffffff0fu) != (0x01170200u | uid) ||
++            (b.id2[i] & 0xffffu) != 0x000du) continue;
++        if (found) return 0;
++        found = i;
++    }
++    return found;
++}
++struct Result { unsigned rx, tx; int jack; };
++inline Result decode(const Sample &s) {
++    if (!s.fresh) return {0,0,-1};
++    unsigned rx = match(s.rx,4,s.generation), tx = match(s.tx,3,s.generation);
++    // classified means a debounced MBHC event from the same snapshot, never raw Alert.
++    return {rx,tx,rx && tx && s.classified ? int(s.inserted) : -1};
++}
++inline const char *label(int value) {
++    return value == 1 ? "present" : value == 0 ? "absent" : "unknown";
++}
++}
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspPas.h b/tools/stage1-kc/native-cdsp/X1ECdspPas.h
+index ce7b63c..6f45643 100644
+--- a/tools/stage1-kc/native-cdsp/X1ECdspPas.h
++++ b/tools/stage1-kc/native-cdsp/X1ECdspPas.h
+@@ -156,6 +156,12 @@ struct ScmRet {
+     uint32_t resumes;
+ };
+ 
++// On the heap: the kernel collection has little room for a native kext's __DATA.
++struct GlinkMemory {
++    QcomGlink glink;
++    uint8_t rxStorage[1024 * 16] __attribute__((aligned(8))); // intent size * intents
++};
++
+ struct PasState {
+     volatile int32_t running = 0;
+     volatile int32_t stage = StIdle;
+@@ -182,9 +188,8 @@ struct PasState {
+     int64_t  pasSupX0[2] = {}; // {18, 37}
+     uint64_t pasSupX1[2] = {};
+ 
+-    QcomGlink glink{};
++    GlinkMemory *link = nullptr; // taken once at bring-up and kept; set before glinkChanUp
+     QcomGlinkChannel *frpcChan = nullptr;
+-    uint8_t rxStorage[16384] __attribute__((aligned(8)));
+     volatile bool glinkChanUp = false;
+     volatile uint32_t nspBoostRefs = 0;
+ };
+@@ -871,9 +876,14 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+     volatile uint32_t *desc = reinterpret_cast<volatile uint32_t *>(gDesc);
+     QcomGlinkFifo txFifo = { &desc[1], &desc[0], gTx, txSz };
+     QcomGlinkFifo rxFifo = { &desc[3], &desc[2], gRx, gRx ? rxSz : 0u };
+-    qcom_glink_init(&gPas.glink, txFifo, rxFifo, kickCdspGlink, nullptr);
+-    gPas.frpcChan = qcom_glink_channel(&gPas.glink, "fastrpcglink-apps-dsp", 1024u, 16u,
+-                                       gPas.rxStorage, glinkClient, clientCtx, 1);
++    if (!gPas.link) gPas.link = static_cast<GlinkMemory *>(IOMallocZero(sizeof(GlinkMemory)));
++    if (!gPas.link) {
++        setFail(StGlinkUp, -12, "GLINK_NO_MEM", "link state");
++        return ENOMEM;
++    }
++    qcom_glink_init(&gPas.link->glink, txFifo, rxFifo, kickCdspGlink, nullptr);
++    gPas.frpcChan = qcom_glink_channel(&gPas.link->glink, "fastrpcglink-apps-dsp", 1024u, 16u,
++                                       gPas.link->rxStorage, glinkClient, clientCtx, 1);
+     if (!gPas.frpcChan) {
+         setFail(StGlinkUp, -12, "GLINK_CHAN_FAIL", "fastrpcglink-apps-dsp");
+         return ENOMEM;
+@@ -882,9 +892,9 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+     for (unsigned t = 0; t < 300u; ++t) {
+         if (!gRx) {
+             gRx = findSmemItem(&smem, &part, kItemGlinkRx, &rxSz);
+-            if (gRx) qcom_glink_set_rx(&gPas.glink, gRx, rxSz);
++            if (gRx) qcom_glink_set_rx(&gPas.link->glink, gRx, rxSz);
+         }
+-        while (qcom_glink_poll(&gPas.glink) > 0) {}
++        while (qcom_glink_poll(&gPas.link->glink) > 0) {}
+         if (gPas.glinkChanUp) break;
+         IOSleep(10);
+     }
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+index 5c7f2c2..5184fe0 100644
+--- a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
++++ b/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+@@ -246,7 +246,7 @@ struct ListenerState {
+     char              lastPath[96]{};
+     char              firstMiss[96]{};
+ 
+-    x1e_cdsp_smmu::CdspSmmuContext smmu{};
++    x1e_cdsp_smmu::CdspSmmuContext *smmu = nullptr; // heap: too large for this kext's __DATA
+     IOBufferMemoryDescriptor *ctrlMd = nullptr;
+     uint8_t          *ctrlVa = nullptr;
+     uint64_t          ctrlIova = 0ULL;
+@@ -376,7 +376,7 @@ static void glinkPollerThread(void *, wait_result_t)
+             IOLockLock(gMux.lock);
+             int did = 0;
+             for (int i = 0; i < 16; ++i) {
+-                int r = qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
++                int r = qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
+                 if (r <= 0) break;
+                 did += r;
+             }
+@@ -516,11 +516,11 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+ 
+     int sendRc = QcomGlinkAgain;
+     for (unsigned attempt = 0; attempt < 200u; ++attempt) {
+-        sendRc = qcom_glink_send(&x1e_cdsp_pas::gPas.glink, x1e_cdsp_pas::gPas.frpcChan,
++        sendRc = qcom_glink_send(&x1e_cdsp_pas::gPas.link->glink, x1e_cdsp_pas::gPas.frpcChan,
+                                  &msg, sizeof(msg));
+         if (sendRc != QcomGlinkAgain)
+             break;
+-        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
++        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
+         IOLockUnlock(gMux.lock);
+         IOSleep(2);
+         if (!x1e_cdsp_pas::gPas.glinkChanUp) {
+@@ -531,7 +531,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+     }
+     if (sendRc == QcomGlinkOk) {
+         __atomic_fetch_add(&gMux.txCount, 1ULL, __ATOMIC_RELAXED);
+-        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
++        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
+     }
+     IOLockUnlock(gMux.lock);
+ 
+@@ -789,14 +789,15 @@ static void rootPdListenerThread(void *, wait_result_t)
+     if (!gListener.inWire)  gListener.inWire  = static_cast<uint8_t *>(IOMallocZero(kListenerInWireCap));
+     if (!gListener.outWire) gListener.outWire = static_cast<uint8_t *>(IOMallocZero(kListenerOutWireCap));
+     if (!gListener.fds)     gListener.fds     = static_cast<ListenerOpenFd *>(IOMallocZero(sizeof(ListenerOpenFd) * kListenerMaxFds));
+-    if (!gListener.inWire || !gListener.outWire || !gListener.fds) {
++    if (!gListener.smmu)    gListener.smmu    = x1e_cdsp_smmu::CdspSmmuContext::create();
++    if (!gListener.inWire || !gListener.outWire || !gListener.fds || !gListener.smmu) {
+         gListener.lastErr = -ENOMEM;
+         gListener.running = false;
+         gListener.started = false;
+         return;
+     }
+ 
+-    if (!gListener.smmu.setup(0)) { // compute-cb@1 dedicated to Root PD
++    if (!gListener.smmu->setup(0)) { // compute-cb@1 dedicated to Root PD
+         gListener.lastErr = -ENODEV;
+         gListener.running = false;
+         gListener.started = false;
+@@ -825,7 +826,7 @@ static void rootPdListenerThread(void *, wait_result_t)
+         bzero(gListener.ctrlVa, kListenerDmaBytes);
+         x1e_cdsp_smmu::cleanDcache(gListener.ctrlVa, kListenerDmaBytes);
+         uint64_t aligned = 0;
+-        if (gListener.smmu.mapDescriptor(gListener.ctrlMd, kListenerDmaBytes, 4096u, &gListener.ctrlIova, &aligned) != 0) {
++        if (gListener.smmu->mapDescriptor(gListener.ctrlMd, kListenerDmaBytes, 4096u, &gListener.ctrlIova, &aligned) != 0) {
+             gListener.lastErr = -EIO;
+             gListener.running = false;
+             gListener.started = false;
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h b/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
+index c674b95..4e11c44 100644
+--- a/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
++++ b/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
+@@ -104,6 +104,14 @@ public:
+     IOBufferMemoryDescriptor *ptPages[kMaxPtPages]{};
+     uint32_t ptPageCount = 0u;
+ 
++    // Class-local placement new: no C++ runtime allocator.
++    static void *operator new(size_t, void *p) noexcept { return p; }
++    static CdspSmmuContext *create()
++    {
++        void *storage = IOMallocZero(sizeof(CdspSmmuContext));
++        return storage ? new (storage) CdspSmmuContext : nullptr;
++    }
++
+     static int ptAllocPageCb(void *ctx, uint64_t **outVa, uint64_t *outPa)
+     {
+         return static_cast<CdspSmmuContext *>(ctx)->allocPtPage(outVa, outPa);
+diff --git a/tools/stage1-kc/native-display/X1EEthernet.cpp b/tools/stage1-kc/native-display/X1EEthernet.cpp
+index e0d7f3f..0651500 100644
+--- a/tools/stage1-kc/native-display/X1EEthernet.cpp
++++ b/tools/stage1-kc/native-display/X1EEthernet.cpp
+@@ -51,6 +51,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include "../native-wifi/X1EWifiEthernet.h"
++#include "../native-wifi/X1EWifiIoctlPolicy.h"
+ #include "../native-wifi/X1EWifiQuality.h"
+ #include "../native-wifi/WifiAwdlIoucRing.h"
+ 
+@@ -366,10 +367,7 @@ public:
+             const bool set = code == X1E_SIOCSA80211;
+             const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
+             if (!length) {
+-                if (set)
+-                    length = sent;
+-                else if (room > 4)
+-                    length = room < dataMax ? room : dataMax;
++                length = x1e_wifi_ioctl::resolveIoucRequestLength(set, length, sent, room, dataMax);
+                 memcpy(input + requestAt + 24, &length, 4);
+             }
+             if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 848d423..b909c12 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -56,6 +56,7 @@
+ #include "X1EPlatformShared.h"
+ #include "X1EIomfbSwapCompat.h"
+ #include "../native-audio/X1EAudioEngine.h"
++#include "../native-audio/X1EHpJack.h"
+ #include "../native-video/X1EVpu33Engine.h"
+ #include "../native-video/X1EVideoParavirt.h"
+ 
+@@ -4355,6 +4356,19 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_status, CTLTYPE_STRING | CTLFLAG_RD
+             nullptr, 0, x1eAlsStatusSysctl, "A",
+             "X1E 5.16: AMS TCS3701 HID Ambient Light Sensor status");
+ 
++static int x1eHpJackSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    // No RX/TX owner in this tree. Never attempt an MMIO read to discover power.
++    const x1e_hp::Sample snapshot{};
++    const auto r = x1e_hp::decode(snapshot);
++    char out[128];
++    snprintf(out, sizeof(out), "jack=%s rxSlot=%u txSlot=%u source=none reason=no_owner",
++             x1e_hp::label(r.jack), r.rx, r.tx);
++    return SYSCTL_OUT(req, out, strlen(out) + 1u);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hp_jack, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eHpJackSysctl, "A", "WCD9385 passive jack snapshot");
++
+ static int x1eAudioStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)oidp; (void)arg1; (void)arg2;
+@@ -5159,6 +5173,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_sns_status);
+     sysctl_register_oid(&sysctl__debug_x1e_als_status);
+     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
++    sysctl_register_oid(&sysctl__debug_x1e_hp_jack);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+     x1e_audio::startIfEnabled();
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index 9183d31..f75ad87 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -2755,14 +2755,10 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
+     const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
+     if (desktopPort(p0) && !(st->hdmiFixedPort && st->portIndex == 2u)) savePortRouting(pio, st->route);
+-    (void)qmpComInitDp(pio, orient, comboUsb3);
+-    IODelay(50u);
+-    qmpPhy0InitDpAux(phy0);
+-    IODelay(100u);
+-
+-    const uint32_t comModeAfter = mmioRd32(phy0, kQmpComPhyModeCtrl);
+-    const uint32_t phyPdAfter   = mmioRd32(phy0, kQmpDpPhyOff + 0x18u);
+ 
++    /* Linux order: clks on (above) -> ctrl_reset (DP_SW_RESET) -> phy_reset (DP_PHY_CTRL) ->
++     * qmp_phy_init -> aux_init. 0019 ran the two resets AFTER qmp init, which wiped the
++     * freshly configured DP PHY/AUX path and made ctrl=3 fail (dpcdRc=-110, intr=0x0). */
+     KernMmioCtx dc{dp0};
+     MmioOps dio{&dc, kernRd32, kernWr32, kernDelayUs};
+     /* Linux host_init: DP_SW_RESET (AHB +0x10) with the 1 ms hardware delay */
+@@ -2772,13 +2768,21 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
+     mmioWr32(dp0, kDpSwReset, reset);
+     /* Linux ctrl_phy_init: DP_PHY_CTRL (AHB +0x14) SW_RESET | SW_RESET_PLL, 1 ms, release.
+      * DP0 only (portIndex 0): HDMI DP2 keeps its original 0018 MMIO sequence untouched.
+-     * Without this reset DP0's MAINLINK_READY sat at 0x8001 (bit3 clear) and STATE_CTRL=1
+-     * (TPS1) was never acknowledged even though AUX/EDID read fine. */
++     * Runs BEFORE qmpComInitDp/qmpPhy0InitDpAux (Linux phy_reset -> phy_init). */
+     if (st->portIndex == 0u) {
+         mmioWr32(dp0, kDpPhyCtrl, kDpPhyCtrlSwReset | kDpPhyCtrlSwResetPll);
+         IOSleep(1);
+         mmioWr32(dp0, kDpPhyCtrl, 0u);
+     }
++
++    (void)qmpComInitDp(pio, orient, comboUsb3);
++    IODelay(50u);
++    qmpPhy0InitDpAux(phy0);
++    IODelay(100u);
++
++    const uint32_t comModeAfter = mmioRd32(phy0, kQmpComPhyModeCtrl);
++    const uint32_t phyPdAfter   = mmioRd32(phy0, kQmpDpPhyOff + 0x18u);
++
+     dpAuxInit(dio);
+     uint8_t dpcd[16] = {};
+     uint32_t dpcdIntr = 0u;
+diff --git a/tools/stage1-kc/native-input/hid-mt2.c b/tools/stage1-kc/native-input/hid-mt2.c
+index 9600004..36030e0 100644
+--- a/tools/stage1-kc/native-input/hid-mt2.c
++++ b/tools/stage1-kc/native-input/hid-mt2.c
+@@ -230,17 +230,19 @@ static uint32_t travel_um(const struct hid_mt2 *m, const struct hid_mt2_track *t
+ 
+ /* M11: every frame at least 1 ms after the previous one, on the device's clock when it has one.
+  * device: a touchpad report (scan time valid if has_scan): its time is the previous report's plus
+- * the Scan Time delta (0.1..100 ms), else the host's delta clamped to 1..100 ms; a tick (device 0)
++ * the Scan Time delta (0.1..100 ms) while reports keep coming, else the host's delta since the last
++ * frame, 1 ms..HID_MT2_PAUSE_MAX_US, so a pause between touches keeps its length; a tick (device 0)
+  * advances by the host's delta. Returns the frame's 21-bit millisecond field. */
+ static uint32_t stamp(struct hid_mt2 *m, int device, uint32_t scan, int has_scan, uint64_t now)
+ {
+     uint64_t host = now > m->last_host_us ? now - m->last_host_us : 0, t, ms;
+-    uint64_t host_dt = host < 1000u ? 1000u : host > 100000u ? 100000u : host;
++    uint64_t host_dt = host < 1000u ? 1000u : host > HID_MT2_PAUSE_MAX_US ? HID_MT2_PAUSE_MAX_US : host;
+     uint32_t d = (scan - m->last_scan) & 0xffffu;
+     if (!m->have_time) {
+         m->have_time = 1;
+         t = 1000000u;
+-    } else if (device && has_scan && m->have_scan && d >= 1u && d <= 1000u) {
++    } else if (device && has_scan && m->have_scan && d >= 1u && d <= 1000u &&
++               now - m->report_host_us < HID_MT2_SCAN_TRUST_US) {
+         t = m->frame_us + (uint64_t)d * 100u;
+     } else {
+         if (device && has_scan && m->have_scan)
+@@ -259,6 +261,7 @@ static uint32_t stamp(struct hid_mt2 *m, int device, uint32_t scan, int has_scan
+     m->last_host_us = now;
+     if (device) {
+         m->frame_us = t;
++        m->report_host_us = now;
+         m->last_scan = scan;
+         m->have_scan = (uint8_t)(has_scan != 0);
+     }
+diff --git a/tools/stage1-kc/native-input/hid-mt2.h b/tools/stage1-kc/native-input/hid-mt2.h
+index a3bc123..9fd07f5 100644
+--- a/tools/stage1-kc/native-input/hid-mt2.h
++++ b/tools/stage1-kc/native-input/hid-mt2.h
+@@ -92,6 +92,11 @@ extern "C" {
+ #define HID_MT2_Y_CENTRE        5000      /* the parsers add it to 2y */
+ #define HID_MT2_JUMP_UM         20000u    /* one frame's travel above this is a new touch (F6) */
+ #define HID_MT2_TICK_US         8000u     /* trailing frames at most this often (one poll) */
++/* The gesture engine times double taps, tap-drags and edge gestures by the frames' own clock, so a
++ * pause between touches must last as long there as it did. Longer pauses count as this much, far
++ * past any gesture's window and far below the 21-bit field's wrap (2097 s). */
++#define HID_MT2_PAUSE_MAX_US    10000000u
++#define HID_MT2_SCAN_TRUST_US   1000000u  /* Scan Time wraps every 6.55 s: past this, use the host's clock */
+ 
+ enum hid_mt2_init_result {
+     HID_MT2_OK = 0,
+@@ -123,6 +128,7 @@ struct hid_mt2 {
+     uint8_t button, idle_pending, have_time, have_scan;
+     uint32_t last_scan;
+     uint64_t dev_us, frame_us, last_host_us, last_ms;   /* device clock: now, at the last report */
++    uint64_t report_host_us;                  /* host clock at the last report */
+     struct hid_mt2_stats stats;
+ };
+ 
+diff --git a/tools/stage1-kc/native-input/test_trackpad.cpp b/tools/stage1-kc/native-input/test_trackpad.cpp
+index 88cacd9..0709ec5 100644
+--- a/tools/stage1-kc/native-input/test_trackpad.cpp
++++ b/tools/stage1-kc/native-input/test_trackpad.cpp
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <initializer_list>
+ #include <stdio.h>
+ 
+ #define X1E_TRACKPAD_TEST 1
+@@ -192,12 +193,63 @@ static void testFourFingerSwipe(bool interrupt)
+     assert(!X1ETrackpadSwipe::compatible(layout));
+ }
+ 
++static uint32_t frameMs(const uint8_t *report)
++{
++    const uint8_t *frame = report + HID_MT2_HEADER_BYTES;
++    return (frame[1] >> 3) | uint32_t(frame[2]) << 5 | uint32_t(frame[3]) << 13;
++}
++
++// One finger touches for 5 reports, lifts, and touches again after pauseUs: the frames' clock must
++// show that pause, or the gesture engine takes unrelated touches for a double tap.
++static void testPause(uint64_t pauseUs, uint32_t minMs, uint32_t maxMs, bool hasScan)
++{
++    struct hid_mt2 sensor = {};
++    auto layout = makeLayout();
++    assert(hid_mt2_init(&sensor, &layout) == HID_MT2_OK);
++    uint8_t report[HID_MT2_MAX_REPORT] = {};
++    uint64_t nowUs = 5000000u;
++    struct hid_ptp_contact contact = {};
++    contact.x = contact.y = 1000;
++    contact.confident = 1;
++    auto send = [&](bool tip) {
++        contact.tip = tip;
++        assert(hid_mt2_frame(&sensor, &contact, 1, 0, uint32_t(nowUs / 100u) & 0xffffu, hasScan, nowUs,
++                             report, sizeof(report)));
++        return frameMs(report);
++    };
++    uint32_t last = 0;
++    for (int touch = 0; touch < 2; ++touch) {
++        for (int i = 0; i < 5; ++i, nowUs += 7000u) {
++            const uint32_t ms = send(true);
++            if (i)
++                assert(ms - last == 7);
++            else if (touch)
++                assert(ms - last >= minMs && ms - last <= maxMs);
++            last = ms;
++        }
++        last = send(false);
++        const uint64_t liftUs = nowUs;
++        for (int i = 0; i < 4; ++i) {
++            nowUs += 8000u;
++            (void)hid_mt2_tick(&sensor, nowUs, report, sizeof(report));
++        }
++        assert(!hid_mt2_busy(&sensor));
++        nowUs = liftUs + pauseUs;
++    }
++}
++
+ int main()
+ {
++    for (bool hasScan : { true, false }) { // 6.6 s: Scan Time has wrapped to a short delta
++        for (uint64_t pauseUs : { 60000u, 150000u, 400000u, 2000000u, 6553600u, 6600000u })
++            testPause(pauseUs, uint32_t(pauseUs / 1000u) - 2, uint32_t(pauseUs / 1000u) + 2, hasScan);
++        // The cap counts from the trailing frames after the lift, up to 32 ms later.
++        testPause(3600000000u, HID_MT2_PAUSE_MAX_US / 1000u, HID_MT2_PAUSE_MAX_US / 1000u + 34, hasScan);
++    }
+     testSchedule();
+     testVendorFeature(0xc6, 1280); // Unrelated oversized feature
+     testVendorFeature(0xc5, 4);    // Same usage as the blob, outside Touch Pad
+     testFourFingerSwipe(false);
+     testFourFingerSwipe(true);
+-    puts("trackpad PASS: idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
++    puts("trackpad PASS: pauses between touches, idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
+ }
+diff --git a/tools/stage1-kc/native-usb/X1EUsbRx.h b/tools/stage1-kc/native-usb/X1EUsbRx.h
+index 7893261..f44900a 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbRx.h
++++ b/tools/stage1-kc/native-usb/X1EUsbRx.h
+@@ -16,6 +16,40 @@ static_assert((oldRx ^ newRx) == 0x04000000u);
+ struct Trace {
+     uint32_t state, snps, cmd, sts, p1, p2, pre, post, live, version, kind, guctl1, guctl2, cold, guard;
+ };
++// Independent diagnostic cache. Must never enter lookup()/attempt() or poll tuning.
++struct MpSample {
++    uint32_t state, snps, cap, hcs, version, kind, ctl1, ctl2, pre, g100, g140, g15c;
++};
++static MpSample mp{};
++template<class Read>
++inline void observeMp(MpSample &o, unsigned bus, uint64_t phys, unsigned sid,
++                      uint32_t snps, uint32_t cap, uint32_t hcs, uint32_t dir, Read read)
++{
++    if (bus != 3u || phys != 0x0a400000ULL || sid != 0x1400u || dir != 1u)
++        return;
++    unsigned empty = 0;
++    if (!__atomic_compare_exchange_n(&o.state, &empty, 99u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++        return;
++    o.snps = snps;
++    o.cap = cap;
++    o.hcs = hcs;
++    unsigned state = 1u; // unknown IP: existing identification only
++    if (snps == 0x33313130u) {
++        o.version = read(0xc1a0u);
++        o.kind = read(0xc1a4u);
++        o.ctl1 = read(0xc11cu);
++        o.ctl2 = read(0xc19cu);
++        o.pre = read(0xc10cu);
++        o.g100 = read(0xc100u);
++        o.g140 = read(0xc140u);
++        o.g15c = read(0xc15cu);
++        state = 2u;
++        const uint32_t values[] = {o.version, o.kind, o.ctl1, o.ctl2, o.pre, o.g100, o.g140, o.g15c};
++        for (uint32_t v : values)
++            if (v == UINT32_MAX) state = 3u;
++    }
++    __atomic_store_n(&o.state, state, __ATOMIC_RELEASE);
++}
+ static Trace traces[2]{};
+ inline Trace *lookup(unsigned bus, uint64_t phys)
+ {
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index b62627b..7a03565 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -2158,6 +2158,18 @@ static int x1eUsbRxStatus(struct sysctl_oid *, void *, int, struct sysctl_req *r
+             return ENOMEM;
+         off += size_t(n);
+     }
++    const auto &m = usbRx::mp;
++    const unsigned ms = __atomic_load_n(&m.state, __ATOMIC_ACQUIRE);
++    if (ms && ms != 99u) {
++        int n = snprintf(text + off, sizeof(text) - off,
++                         "b3 mp_ro=%u phys=a400000 snps=%x cap=%x hcs=%x ver=%x kind=%x ctl=%x/%x "
++                         "pre=%x c100=%x c140=%x c15c=%x\n",
++                         ms, m.snps, m.cap, m.hcs, m.version, m.kind, m.ctl1, m.ctl2,
++                         m.pre, m.g100, m.g140, m.g15c);
++        if (n < 0 || size_t(n) >= sizeof(text) - off)
++            return ENOMEM;
++        off += size_t(n);
++    }
+     text[off] = 0;
+     return SYSCTL_OUT(req, text, off + 1u);
+ }
+@@ -2303,6 +2315,9 @@ bool X1EUsbManager::start(IOService *provider)
+             // Never stop a running host for this quirk. Run once before the
+             // SMMU handoff, device publication or any AppleUSBXHCI traffic.
+             static_assert(0xc1a4u + 4u <= kDwc3ProbeBytes);
++            if (!excluded)
++                usbRx::observeMp(usbRx::mp, desc.busNum, desc.phys, desc.smmuSid, snpsid, capVer, hcs1,
++                                 prtCapDir, [&](uint32_t off) { return mmioRead32(base, off); });
+             auto *rx = usbRx::lookup(desc.busNum, desc.phys);
+             if (rx && !excluded && usbcmd == 0u && (usbsts == 1u || usbsts == 0x11u) && prtCapDir == 1u) {
+                 unsigned empty = 0;
+diff --git a/tools/stage1-kc/native-usb/test_usb_rx.cpp b/tools/stage1-kc/native-usb/test_usb_rx.cpp
+index d64f4dc..b244541 100644
+--- a/tools/stage1-kc/native-usb/test_usb_rx.cpp
++++ b/tools/stage1-kc/native-usb/test_usb_rx.cpp
+@@ -64,8 +64,40 @@ static void check(unsigned bus = 2, unsigned phys = 0x0a600000u, unsigned sid =
+     assert(rc == unsigned(expected));
+     assert(writes == unsigned(expected == 8 || expected == 7));
+ }
++static void testMp()
++{
++    auto &m = usbRx::mp;
++    unsigned reads = 0;
++    auto read = [&](uint32_t off) {
++        const unsigned order[] = {0xc1a0,0xc1a4,0xc11c,0xc19c,0xc10c,0xc100,0xc140,0xc15c};
++        assert(reads < 8 && off == order[reads]);
++        ++reads;
++        return off;
++    };
++    auto probe = [&](unsigned bus, unsigned phys, unsigned sid, unsigned dir, unsigned snps) {
++        usbRx::observeMp(m,bus,phys,sid,snps,0x1100020,0x4000040,dir,read);
++    };
++    probe(2,0xa400000,0x1400,1,0x33313130);
++    probe(3,0xa800000,0x1400,1,0x33313130);
++    probe(3,0xa400000,0x1460,1,0x33313130);
++    probe(3,0xa400000,0x1400,3,0x33313130);
++    assert(!m.state && !reads);
++    probe(3,0xa400000,0x1400,1,123);
++    assert(m.state==1 && m.snps==123 && !reads);
++    m={};
++    probe(3,0xa400000,0x1400,1,0x33313130);
++    probe(3,0xa400000,0x1400,1,0x33313130);
++    assert(m.state==2 && reads==8 && m.pre==0xc10c && m.g15c==0xc15c);
++    assert(m.cap==0x1100020 && m.hcs==0x4000040 && !usbRx::lookup(3,0xa400000));
++    check(3,0xa400000,0x1400,0x1100020,0x4000040,0,0,0,1);
++    m={};
++    usbRx::observeMp(m,3,0xa400000,0x1400,0x33313130,0x1100020,0x4000040,1,
++                     [](unsigned){return UINT32_MAX;});
++    assert(m.state==3);
++}
+ int main()
+ {
++    testMp();
+     check();
+     check(3, 0xa800000, 0x1460);
+     check(3, 0xa800000, 0x1420, 0x1100020, 0x2000040, 0, 0, 0, 1);
+diff --git a/tools/stage1-kc/native-wifi/WifiJoinCoverage.h b/tools/stage1-kc/native-wifi/WifiJoinCoverage.h
+new file mode 100644
+index 0000000..8866560
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/WifiJoinCoverage.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++// A known network can move to another primary channel after a router restart.
++// Keep requested channels last, with fresh timestamps. Only extend an idle, unassociated short
++// multi-network scan. Use the current regulatory snapshot, never an invented
++// list of available channels. No extra scan or changes to the connected path.
++static inline bool joinCoverageEligible(bool multiple, unsigned type, bool idle, unsigned coexistence,
++    bool busy, unsigned count, bool alreadyCovered)
++{
++    return multiple && type == 1u && idle && !coexistence && !busy && !alreadyCovered && count && count <= 8u;
++}
++template <class Channel, size_t Size>
++static inline uint32_t joinCoverage(
++    uint32_t (&mhz)[Size], uint32_t count, const Channel* channels, int n, uint32_t excludedFlags)
++{
++    if (!channels || n <= 0 || !count || count > 8u || count >= Size)
++        return count;
++    // NO_IR forbids initiating radiation, not listening. Pass only center
++    // frequencies to the same regulatory-aware scan path as the OS. Never
++    // clear a channel flag or synthesize an active probe on a passive channel.
++    const uint32_t before = count;
++    for (int i = 0; i < n && count < Size && count - before < 9u; ++i) {
++        const auto& ch = channels[i];
++        const uint32_t f = ch.freq_mhz;
++        // Bound join latency. Cover the two common non-DFS 5 GHz blocks.
++        const bool low = f >= 5180u && f <= 5240u && (f - 5180u) % 20u == 0;
++        const bool high = f >= 5745u && f <= 5825u && (f - 5745u) % 20u == 0;
++        if ((!low && !high) || (ch.flags & excludedFlags))
++            continue;
++        bool seen = false;
++        for (uint32_t j = 0; j < count; ++j)
++            if (mhz[j] == f) {
++                seen = true;
++                break;
++            }
++        if (!seen)
++            mhz[count++] = f;
++    }
++    // Preserve the order in each group without enlarging the kernel stack.
++    // With no change, leave the original request byte-for-byte intact.
++    if (count > before) {
++        for (unsigned i = before; i < count; ++i) {
++            const uint32_t channel = mhz[i];
++            for (unsigned j = i; j > i - before; --j)
++                mhz[j] = mhz[j - 1u];
++            mhz[i - before] = channel;
++        }
++    }
++    return count;
++}
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+index a09e094..9ab42b6 100644
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -23,6 +23,7 @@
+ //      over that link. A join from the menu takes over.
+ // In both, switching Wi-Fi off only pauses the board's join (4.33: airportd power-cycles the radio on its own).
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <libkern/libkern.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/thread_call.h>
+@@ -39,9 +40,11 @@ extern "C" {
+ }
+ #include "WifiScan.h"
+ #include "WifiScanResult.h"
++#include "WifiJoinCoverage.h"
+ #include "WifiScanPolicy.h"
+ #include "WifiScanCacheNotify.h"
+ #include "X1EWifiEthernet.h"
++#include "X1EWifiIoctlPolicy.h"
+ #include "X1EWifiAwdl.h"
+ 
+ static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
+@@ -71,7 +74,11 @@ enum {
+     kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29,
+     kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90,
+     kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254, kAbortScan = 382,
+-    kAfterJoin450 = 450, kAfterLeave560 = 560,   // names unknown (4.33b kernel log)
++    kColocatedNetworkScopeId = 387,   // 0x183 GET: char[37] colocated scope UUID; ENOENT when non-colocated
++    kAfterJoin450 = 450,              // gateway addr / post-join (4.33b kernel log)
++    kDeviceTypeInDhcpAllow = 552,     // 0x228 GET: req_val (NOT req_data!) 1 = allow device type in DHCP
++    kProtocolCleanupComplete = 560,   // 0x230 SET: req_data uint32_t (4B) ackedConnId from IPConfiguration
++    kConnectionId = 563,              // 0x233 GET: req_data uint32_t (4B) monotonic connection session ID
+ };
+ enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
+ enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
+@@ -121,6 +128,7 @@ static_assert(sizeof(channels_list) == 4824, "channel list layout");
+ static_assert(sizeof(link_event) == 32, "link event layout");
+ 
+ uint32_t gMode = 2;              // x1e-wifi-aj
++uint32_t gStrictSetIoctl = 1;    // x1e-wifi-strict-set (default 1 = EOPNOTSUPP on unknown SET; 0 = fallback accept)
+ unsigned gPowerCycles;
+ bool gPower = true;              // the radio as the framework set it
+ bool gLinkSuppressed;            // hide the station while an explicit leave drains
+@@ -131,6 +139,34 @@ uint32_t gAuthUpper;             // upper auth selector of the active/pending jo
+ bool gUsedPassphrase;            // true when the active/pending join used cipher 10 (passphrase)
+ int gAssocResult = kAssocPending;
+ 
++// The current link's SSID/BSSID as seen by airportd. The Ath12kWifi status is the primary source; these
++// values are kept from the join request and refreshed on link-up so kSsid, kBssid and kCurrentNetwork
++// still answer while the module snapshot or the scan cache has not caught up.
++uint8_t gLinkSsid[32];
++uint8_t gLinkSsidLen;
++uint8_t gLinkBssid[6];
++bool bssid_valid(const uint8_t bssid[6])
++{
++    return (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0;
++}
++void forget_link_identity()
++{
++    gLinkSsidLen = 0;
++    memset(gLinkSsid, 0, sizeof gLinkSsid);
++    memset(gLinkBssid, 0, sizeof gLinkBssid);
++}
++void remember_link_identity(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *bssid)
++{
++    if (ssid && ssid_len && ssid_len <= sizeof gLinkSsid) {
++        gLinkSsidLen = ssid_len;
++        memset(gLinkSsid, 0, sizeof gLinkSsid);
++        memcpy(gLinkSsid, ssid, ssid_len);
++    }
++    if (bssid && bssid_valid(bssid)) {
++        memcpy(gLinkBssid, bssid, 6);
++    }
++}
++
+ constexpr uint32_t kCardCapsBytes = 23;
+ constexpr uint32_t kAuthUpperWpa2Psk = 0x10;
+ constexpr uint32_t kAuthUpperWpa3Sae = 0x1000;
+@@ -149,12 +185,17 @@ bool gAssocModern;
+ bool gJoinPending;
+ bool gDriverAvailablePosted;
+ unsigned gScanCursor, gScanning, gResultsShown;
++// An unrelated background scan can populate the cache without the known
++// network. Track the initial multi-network attempt, not the BSS count.
++static unsigned gJoinCoverageDone;
+ sheng_wifi_air gAir;
+ uint64_t gLinkUpMs;
+ thread_call_t gCachedScan;
+ thread_call_t gScanCacheEv;
+ IOSimpleLock *gScanCacheLock;
+ x1e_wifi_scan_cache_notify_state gScanCacheNotify;
++IOLock *gConnStateLock;
++x1e_wifi_ioctl::IpConfigConnectionTracker gConnTracker;
+ uint32_t gLogged[256 / 32];
+ unsigned gRequests;
+ 
+@@ -247,12 +288,15 @@ int post_event(uint32_t code, const void *payload, size_t length)
+ }
+ void post_link(bool up)
+ {
++    if (up)
++        __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
+     gLinkUpMs = up ? continuous_ms() : 0;
+     x1e_wifi_en0_link(up);   // X1EEthernet: the family posts the BSD link events and sets the interface flags
+ }
+ void post_link_down(bool involuntary, int reason)
+ {
+     post_link(false);
++    forget_link_identity();
+     link_event ev{};
+     ev.down = 1;
+     ev.involuntary = involuntary;
+@@ -296,6 +340,13 @@ void leave()
+     }
+     if (gMode == 1)
+         gUserActed = true;
++    if (gConnStateLock) {
++        IOLockLock(gConnStateLock);
++        gConnTracker.onDisconnected();
++        IOLockUnlock(gConnStateLock);
++    } else {
++        gConnTracker.onDisconnected();
++    }
+     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+     gLinkSuppressed = true;
+     gBoardJoin = false;
+@@ -322,6 +373,9 @@ int drain_leave()
+     log("a80211: leave did not drain within 2000 ms\n");
+     return ETIMEDOUT;
+ }
++bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out);
++bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out);
++
+ void visible_status(nw_wifi_status &st)
+ {
+     nw_wifi_status_get(&st);
+@@ -332,6 +386,33 @@ void visible_status(nw_wifi_status &st)
+         memset(st.bssid, 0, sizeof st.bssid);
+         st.freq_mhz = 0;
+         st.signal_dbm = 0;
++        return;
++    }
++    if (st.state >= NW_STA_ASSOC) {
++        if (!st.ssid_len && gLinkSsidLen) {
++            st.ssid_len = gLinkSsidLen;
++            memcpy(st.ssid, gLinkSsid, gLinkSsidLen);
++        }
++        if (!bssid_valid(st.bssid)) {
++            if (bssid_valid(gLinkBssid)) {
++                memcpy(st.bssid, gLinkBssid, 6);
++            } else if (st.ssid_len) {
++                nw_bss_info b;
++                if (find_bss_by_ssid(st.ssid, st.ssid_len, b))
++                    memcpy(st.bssid, b.bssid, 6);
++            }
++        }
++        nw_bss_info b;
++        if (bssid_valid(st.bssid) && find_bss_by_bssid(st.bssid, b)) {
++            if (!st.ssid_len && b.ssid_len) {
++                st.ssid_len = b.ssid_len;
++                memcpy(st.ssid, b.ssid, b.ssid_len);
++            }
++            if (!st.freq_mhz)
++                st.freq_mhz = b.freq_mhz;
++            if (!st.signal_dbm)
++                st.signal_dbm = b.signal_dbm;
++        }
+     }
+ }
+ 
+@@ -498,6 +579,25 @@ bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out)
+     return false;
+ }
+ 
++bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out)
++{
++    bool found = false;
++    int best = -200;
++    if (!ssid || !len || len > 32)
++        return false;
++    for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
++        nw_bss_info b;
++        if (nw_wifi_bss_get(i, &b) || b.ssid_len != len || memcmp(b.ssid, ssid, len))
++            continue;
++        if (!found || b.signal_dbm > best) {
++            out = b;
++            best = b.signal_dbm;
++            found = true;
++        }
++    }
++    return found;
++}
++
+ void fill_channel(channel &c, uint32_t mhz, uint32_t width_flag = kChanWidth20, uint32_t extra_flags = 0)
+ {
+     c.version = 1;
+@@ -861,6 +961,17 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+             }
+         }
+     }
++    const bool cover = hw_chans && joinCoverageEligible(type == kScanReqMultiple, scanType,
++            link == ShengWifiLinkNone, awdlCoex,
++            __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0, frequencies,
++            __atomic_load_n(&gJoinCoverageDone, __ATOMIC_ACQUIRE) != 0);
++    bool checkedChannels = false;
++    if (cover) {
++        const int n = nw_wifi_channels_get(hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
++        checkedChannels = n > 0;
++        frequencies = joinCoverage(mhz, frequencies, hw_chans, n,
++                                   NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ | NW_CHAN_RADAR);
++    }
+     const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
+     gScanning = 1;
+     gScanCursor = 0;
+@@ -873,6 +984,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+         return ENETDOWN;
+     }
+     if (!merged) {
++        if (checkedChannels)
++            __atomic_store_n(&gJoinCoverageDone, 1u, __ATOMIC_RELEASE);
+         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+         if (link == ShengWifiLinkNone)
+             __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
+@@ -930,6 +1043,12 @@ int associate(apple80211req &rq)
+     gAssocModern = rq.req_len == sizeof(assoc_request27);
+     gLinkSuppressed = false;
+     gBoardJoin = false;
++    remember_link_identity(a.ssid, static_cast<uint8_t>(a.ssid_length), hasBssid ? a.bssid : nullptr);
++    if (!hasBssid) {
++        nw_bss_info b;
++        if (find_bss_by_ssid(a.ssid, static_cast<uint8_t>(a.ssid_length), b))
++            remember_link_identity(nullptr, 0, b.bssid);
++    }
+     __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+     log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u\n", rq.req_len,
+         a.ssid_length, hasBssid, a.key_length, a.key_cipher);
+@@ -985,6 +1104,13 @@ int apple80211(bool set, apple80211req &rq)
+                 gUsedPassphrase = false;
+                 gAssocResult = kAssocFailed;
+                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
++                if (gConnStateLock) {
++                    IOLockLock(gConnStateLock);
++                    gConnTracker.onDisconnected();
++                    IOLockUnlock(gConnStateLock);
++                } else {
++                    gConnTracker.onDisconnected();
++                }
+                 nw_wifi_disconnect();
+                 post_link_down(false, 0);
+                 cancel_scan_cache_updated();
+@@ -992,6 +1118,8 @@ int apple80211(bool set, apple80211req &rq)
+             } else {
+                 gLinkSuppressed = false;
+             }
++            if (!on)
++                __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
+             gPower = on;
+             nw_wifi_power(on);
+             x1e_wifi_awdl_radio_power(on ? 1 : 0);
+@@ -1007,10 +1135,9 @@ int apple80211(bool set, apple80211req &rq)
+             return 0;
+         case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
+             return 0;
+-        case kAfterJoin450: case kAfterLeave560: {
++        case kAfterJoin450: {
+             // 4.33b: airportd sends 450 (56 bytes, ioctl) ~4 s after every association and gives up the join when it is
+-            // refused ("Failed to associate ... -3903" on the WPA/WPA2 networks); 560 (4 bytes) follows a leave. Their meaning
+-            // is not known: accepted and logged (the first 64 bytes) so that the join completes.
++            // refused ("Failed to associate ... -3903" on the WPA/WPA2 networks). Accepted and logged so join completes.
+             uint8_t b[64];
+             const uint32_t n = rq.req_len < sizeof b ? rq.req_len : static_cast<uint32_t>(sizeof b);
+             if (n && !copy_in(rq, b, n)) {
+@@ -1023,12 +1150,53 @@ int apple80211(bool set, apple80211req &rq)
+             }
+             return 0;
+         }
+-        default:
+-            // 4.33c: airportd abandons a WPA/WPA2 join 15 ms after it starts with -3903 (our EOPNOTSUPP to some set; which
+-            // one was lost when the kernel log wrapped). A set we do not know is accepted and ignored (logged by handle());
+-            // a get we do not know is still refused.
++        case kProtocolCleanupComplete: {
++            // 26C62 IPConfiguration _WiFiAcknowledgeConnectionID -> Apple80211Set(560, &conn_id, 4).
++            uint32_t ackedConnId = 0u;
++            if (rq.req_len < sizeof(ackedConnId) || !rq.req_data)
++                return EINVAL;
++            if (copy_in(rq, &ackedConnId, sizeof(ackedConnId)))
++                return EFAULT;
++            uint32_t count = 0u;
++            if (gConnStateLock) {
++                IOLockLock(gConnStateLock);
++                gConnTracker.onProtocolCleanupComplete(ackedConnId);
++                count = gConnTracker.cleanupAckCount;
++                IOLockUnlock(gConnStateLock);
++            } else {
++                gConnTracker.onProtocolCleanupComplete(ackedConnId);
++                count = gConnTracker.cleanupAckCount;
++            }
++            if (count <= 16u)
++                log("a80211: protocol cleanup complete ack conn_id=%u (count=%u)\n", ackedConnId, count);
+             return 0;
+         }
++        default: {
++            if (x1e_wifi_ioctl::isKnownBenignSetIoctl(type))
++                return 0;
++            // Never silently swallow genuinely unknown SET IOCTLs in strict mode;
++            // return EOPNOTSUPP (overridable via x1e-wifi-strict-set=0) with rate-limited debug stats.
++            static x1e_wifi_ioctl::UnknownSetIoctlStats sUnknownSetStats{};
++            bool shouldLog = false;
++            uint64_t totalRej = 0ULL;
++            if (gConnStateLock) {
++                IOLockLock(gConnStateLock);
++                shouldLog = sUnknownSetStats.recordAndShouldLog(type);
++                totalRej = sUnknownSetStats.totalRejected;
++                IOLockUnlock(gConnStateLock);
++            } else {
++                shouldLog = sUnknownSetStats.recordAndShouldLog(type);
++                totalRej = sUnknownSetStats.totalRejected;
++            }
++            const bool strict = (__atomic_load_n(&gStrictSetIoctl, __ATOMIC_RELAXED) != 0u);
++            const int rc = x1e_wifi_ioctl::resolveUnknownSetErrno(strict, EOPNOTSUPP);
++            if (shouldLog)
++                log("a80211: unknown set type %d len %u val %d -> %s (strict=%u rejected=%llu)\n",
++                    type, rq.req_len, rq.req_val, rc ? "EOPNOTSUPP" : "0",
++                    strict ? 1u : 0u, static_cast<unsigned long long>(totalRej));
++            return rc;
++        }
++        }
+     }
+     switch (type) {
+     case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
+@@ -1149,16 +1317,62 @@ int apple80211(bool set, apple80211req &rq)
+     }
+     case kCurrentNetwork: {
+         if (st.state < NW_STA_ASSOC) return ENOENT;
+-        nw_bss_info b;
+-        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++)
++        nw_bss_info b{};
++        bool found = false;
++        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++) {
+             if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
+-                const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+-                fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
+-                out.res.rssi = st.signal_dbm;
+-                out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
+-                return copy_out(rq, &out.res, sizeof out.res);
++                found = true;
++                break;
+             }
++        }
++        if (!found && st.ssid_len)
++            found = find_bss_by_ssid(st.ssid, st.ssid_len, b);
++        if (!found) {
++            memset(&b, 0, sizeof b);
++            if (bssid_valid(st.bssid))
++                memcpy(b.bssid, st.bssid, 6);
++            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
++            memcpy(b.ssid, st.ssid, b.ssid_len);
++            b.freq_mhz = st.freq_mhz;
++            b.signal_dbm = st.signal_dbm;
++            log("a80211: current network not in scan cache; built from link state (ssid len %u, freq %u)\n",
++                b.ssid_len, b.freq_mhz);
++        } else if (st.ssid_len) {
++            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
++            memcpy(b.ssid, st.ssid, b.ssid_len);
++        }
++        const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
++        fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
++        out.res.rssi = st.signal_dbm;
++        out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
++        return copy_out(rq, &out.res, sizeof out.res);
++    }
++    case kColocatedNetworkScopeId:
++        // 26C62 IPConfiguration WiFiInfoCreate: normal non-colocated APs MUST return ENOENT.
+         return ENOENT;
++    case kDeviceTypeInDhcpAllow:
++        // 26C62 IO80211.framework reads rq.req_val (NOT req_data!); allow DHCP device type reporting.
++        rq.req_val = 1;
++        rq.req_len = 0;
++        return 0;
++    case kConnectionId: {
++        // 26C62 IO80211.framework expects req_data + req_len == 4 (uint32_t monotonic session ID).
++        if (!rq.req_data || rq.req_len < sizeof(uint32_t))
++            return EINVAL;
++        uint32_t connId = 0u;
++        const bool visibleAssoc = (st.state >= NW_STA_ASSOC);
++        if (gConnStateLock) {
++            IOLockLock(gConnStateLock);
++            if (st.state == NW_STA_UP && !gConnTracker.associated)
++                (void)gConnTracker.onAssociated(st.bssid);
++            connId = gConnTracker.currentConnectionId(visibleAssoc);
++            IOLockUnlock(gConnStateLock);
++        } else {
++            if (st.state == NW_STA_UP && !gConnTracker.associated)
++                (void)gConnTracker.onAssociated(st.bssid);
++            connId = gConnTracker.currentConnectionId(visibleAssoc);
++        }
++        return answer_bytes(rq, &connId, sizeof(connId));
+     }
+     default: return EOPNOTSUPP;
+     }
+@@ -1218,9 +1432,12 @@ extern "C" void x1e_a80211_init(void)
+     x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
+     gScanCacheLock = IOSimpleLockAlloc();
+     gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
++    gConnStateLock = IOLockAlloc();
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
+     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
+-    log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
++    PE_parse_boot_argn("x1e-wifi-strict-set", &gStrictSetIoctl, sizeof gStrictSetIoctl);
++    log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u strict-set=%u\n",
++        gMode, gStrictSetIoctl);
+ }
+ 
+ // The ioctl on en0: the 40-byte request is a kernel copy, its data is in the caller's address space.
+@@ -1287,6 +1504,33 @@ extern "C" void x1e_a80211_connect_done(int result)
+     }
+     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
++    if (result == NW_RES_OK) {
++        if (gConnStateLock) {
++            IOLockLock(gConnStateLock);
++            (void)gConnTracker.onAssociated(snapshot.bssid);
++            IOLockUnlock(gConnStateLock);
++        } else {
++            (void)gConnTracker.onAssociated(snapshot.bssid);
++        }
++    }
++    if (result == NW_RES_OK) {
++        if (snapshot.ssid_len && snapshot.ssid_len <= sizeof gLinkSsid)
++            remember_link_identity(snapshot.ssid, snapshot.ssid_len, nullptr);
++        if (bssid_valid(snapshot.bssid))
++            memcpy(gLinkBssid, snapshot.bssid, 6);
++        nw_bss_info b;
++        if (bssid_valid(gLinkBssid) && find_bss_by_bssid(gLinkBssid, b)) {
++            if (!gLinkSsidLen && b.ssid_len)
++                remember_link_identity(b.ssid, b.ssid_len, nullptr);
++        } else if (!bssid_valid(gLinkBssid) && gLinkSsidLen && find_bss_by_ssid(gLinkSsid, gLinkSsidLen, b)) {
++            memcpy(gLinkBssid, b.bssid, 6);
++        }
++        log("a80211: link up ssid \"%.*s\" length %u, bssid %02x:%02x:%02x:%02x:%02x:%02x, freq %u\n",
++            static_cast<int>(gLinkSsidLen), reinterpret_cast<const char *>(gLinkSsid), gLinkSsidLen,
++            gLinkBssid[0], gLinkBssid[1], gLinkBssid[2], gLinkBssid[3], gLinkBssid[4], gLinkBssid[5], snapshot.freq_mhz);
++    } else {
++        forget_link_identity();
++    }
+     post_link(result == NW_RES_OK);
+     if (pending)
+         post_association_result();
+@@ -1299,6 +1543,13 @@ extern "C" void x1e_a80211_connect_done(int result)
+ 
+ extern "C" void x1e_a80211_link_lost(int reason)
+ {
++    if (gConnStateLock) {
++        IOLockLock(gConnStateLock);
++        gConnTracker.onDisconnected();
++        IOLockUnlock(gConnStateLock);
++    } else {
++        gConnTracker.onDisconnected();
++    }
+     gAssocResult = kAssocFailed;
+     gBoardJoin = false;
+     gAuthUpper = 0;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiIoctlPolicy.h b/tools/stage1-kc/native-wifi/X1EWifiIoctlPolicy.h
+new file mode 100644
+index 0000000..8465bfb
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiIoctlPolicy.h
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EWifiIoctlPolicy.h: Pure host-testable Apple80211 IOCTL policy shared by
++// X1EEthernet.cpp (IOUserClient request length resolution) and X1EApple80211.cpp
++// (macOS 26C62 IPConfiguration ConnectionID / protocol cleanup tracking, explicit
++// SET IOCTL allowlist, and rate-limited EOPNOTSUPP rejection for unknown SETs).
++#pragma once
++
++#include <stdint.h>
++#include <string.h>
++
++namespace x1e_wifi_ioctl {
++
++// Monotonic session ID tracker for Apple80211 IOCTL 563 (CONNECTION_ID) and
++// IOCTL 560 (PROTOCOL_CLEANUP_COMPLETE) used by macOS 26C62 IPConfiguration.
++struct IpConfigConnectionTracker {
++    uint32_t monotonicId     = 0u;
++    uint32_t lastAckedConnId = 0u;
++    uint32_t cleanupAckCount = 0u;
++    bool     associated      = false;
++    uint8_t  activeBssid[6]  = {};
++
++    uint32_t onAssociated(const uint8_t bssid[6]) noexcept
++    {
++        const bool bssidChanged = bssid && memcmp(activeBssid, bssid, 6u) != 0;
++        if (!associated || bssidChanged) {
++            if (++monotonicId == 0u)
++                monotonicId = 1u;
++            associated = true;
++            if (bssid)
++                memcpy(activeBssid, bssid, 6u);
++            else
++                memset(activeBssid, 0, sizeof(activeBssid));
++        }
++        return monotonicId;
++    }
++
++    void onDisconnected() noexcept
++    {
++        associated = false;
++        memset(activeBssid, 0, sizeof(activeBssid));
++    }
++
++    uint32_t currentConnectionId(bool visibleAssociated) const noexcept
++    {
++        return (associated && visibleAssociated) ? monotonicId : 0u;
++    }
++
++    void onProtocolCleanupComplete(uint32_t ackedConnId) noexcept
++    {
++        lastAckedConnId = ackedConnId;
++        cleanupAckCount++;
++    }
++};
++
++// Resolve effective req_len for an Apple80211 IOUserClient struct method request
++// when IO80211.framework's Apple80211IOCTLGetWrapper leaves embedded req.req_len == 0:
++// - If reqLen != 0, preserve it unchanged (caller validates length <= dataMax).
++// - On SET: length = sent.
++// - On GET with room > 4 (large >4B req_data GETs, including small-in/large-out
++//   GETs where 0 < sent < room): length = min(room, dataMax).
++// - On GET with sent > 0 and room <= 4 (<=4B req_data GETs, e.g. IOCTL 563
++//   CONNECTION_ID where sent == 4 and room == 4): length = min(sent, min(room, dataMax)).
++// - On GET with sent == 0 and room <= 4 (scalar req_val GETs, e.g. IOCTL 552
++//   DEVICE_TYPE_IN_DHCP_ALLOW where sent == 0 and room == 4): length = 0.
++static inline uint32_t resolveIoucRequestLength(bool set, uint32_t reqLen, uint32_t sent,
++                                                uint32_t room, uint32_t dataMax) noexcept
++{
++    if (reqLen != 0u)
++        return reqLen;
++    if (set)
++        return sent;
++    const uint32_t cap = room < dataMax ? room : dataMax;
++    if (room > 4u)
++        return cap;
++    if (sent > 0u)
++        return sent < cap ? sent : cap;
++    return 0u;
++}
++
++// Benign configuration/telemetry SET IOCTLs accepted as no-ops by X1EApple80211
++// when macOS 26C62 airportd/CoreWLAN issues them during boot, join, wake, or
++// AWDL bringup. Includes the 9 legacy benign SETs plus 11 empirically verified
++// 26C62 active SET IOCTLs (85, 256, 363, 381, 389, 469, 490, 512, 562, 566, 575).
++// Genuinely unknown SET IOCTLs return EOPNOTSUPP in strict mode (default) so
++// upper daemons observe real driver boundaries without -3903 join-failure spam.
++static inline bool isKnownBenignSetIoctl(int32_t reqType) noexcept
++{
++    switch (reqType) {
++    case 1:   // kSsid
++    case 2:   // kAuthType
++    case 3:   // kCipherKey
++    case 4:   // kChannel
++    case 5:   // kPowerSave
++    case 7:   // kTxPower
++    case 9:   // kBssid
++    case 28:  // kLocale
++    case 85:  // APPLE80211_IOC_IE (Apple device IE on boot/wake)
++    case 90:  // kScanCacheClear
++    case 256: // UCMProfileIndices (setUCMProfileIndices:error:)
++    case 363: // USB Host Notification
++    case 381: // APPLE80211_IOC_SET_RANGING_FOLLOW_MODE (required by startAWDL:error:)
++    case 389: // APPLE80211_IOC_USERSPACE_P2P_OPTIONS
++    case 469: // applyDeviceFeatureFlag
++    case 490: // APPLE80211_REGKEY_PRODUCT_INFO
++    case 512: // Locale manager notification
++    case 562: // 26C62 init-phase config
++    case 566: // APPLE80211_IOC_HAS_BATTERY
++    case 575: // 26C62 post-kPower(1) setup
++        return true;
++    default:
++        return false;
++    }
++}
++
++// Escape hatch for x1e-wifi-strict-set=0 (default 1 = strict EOPNOTSUPP).
++static inline int resolveUnknownSetErrno(bool strictMode, int eopnotsuppErrno) noexcept
++{
++    return strictMode ? eopnotsuppErrno : 0;
++}
++
++struct UnknownSetIoctlStats {
++    static constexpr uint32_t kTrackedTypes = 8u;
++    static constexpr uint32_t kMaxLogs      = 16u;
++
++    uint64_t totalRejected            = 0ULL;
++    uint32_t logCount                 = 0u;
++    uint32_t uniqueCount              = 0u;
++    int32_t  seenTypes[kTrackedTypes] = {};
++
++    void reset() noexcept { *this = UnknownSetIoctlStats{}; }
++
++    // Records an unknown SET IOCTL rejection and returns true if this rejection
++    // should emit a rate-limited diagnostic log line (first time seeing reqType,
++    // capped at kMaxLogs total).
++    bool recordAndShouldLog(int32_t reqType) noexcept
++    {
++        totalRejected++;
++        bool alreadySeen = false;
++        for (uint32_t i = 0u; i < uniqueCount; ++i) {
++            if (seenTypes[i] == reqType) {
++                alreadySeen = true;
++                break;
++            }
++        }
++        if (!alreadySeen && uniqueCount < kTrackedTypes)
++            seenTypes[uniqueCount++] = reqType;
++        if (!alreadySeen && logCount < kMaxLogs) {
++            logCount++;
++            return true;
++        }
++        return false;
++    }
++};
++
++} // namespace x1e_wifi_ioctl
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp b/tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp
+new file mode 100644
+index 0000000..046de12
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_join_coverage.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "WifiJoinCoverage.h"
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <random>
++
++struct nw_wifi_channel {
++    uint32_t freq_mhz, flags;
++};
++constexpr unsigned excluded = 1u | 4u | 128u; // disabled, DFS, no 20 MHz in this fixture
++
++int main()
++{
++
++    // All moves between the two common 5 GHz blocks. Include passive-only
++    // channels, preserve their flags, and leave the caller's list at the tail.
++    nw_wifi_channel common[11] = { { 5180, 2 }, { 5200, 2 }, { 5220, 2 }, { 5240, 2 }, { 5745, 2 }, { 5765, 2 },
++        { 5785, 2 }, { 5805, 2 }, { 5825, 2 }, { 5260, 4 }, { 5975, 2 } };
++    unsigned transitions = 0;
++    for (unsigned i = 0; i < 9; i++)
++        for (unsigned j = 0; j < 9; j++)
++            if (i != j) {
++                unsigned f[64] = { common[i].freq_mhz, 2437 };
++                unsigned n = joinCoverage(f, 2, common, 11, excluded);
++                assert(n == 10 && f[8] == common[i].freq_mhz && f[9] == 2437);
++                assert(std::count(f, f + n, common[j].freq_mhz) == 1);
++                assert(common[j].flags == 2);
++                for (auto bad : { 5260u, 5975u })
++                    assert(std::count(f, f + n, bad) == 0);
++                transitions++;
++            }
++    assert(!joinCoverageEligible(true, 3, true, 0, false, 2, false));
++    assert(!joinCoverageEligible(true, 1, true, 1, false, 2, false));
++    assert(!joinCoverageEligible(true, 1, true, 0, false, 2, true));
++    assert(!joinCoverageEligible(true, 1, false, 0, false, 2, false));
++    printf(
++        "PASS %u 5GHz channel moves, regulatory flags unchanged, cached/linked/busy excluded\n", transitions);
++
++    for (int i = 0; i < 16; i++)
++        for (unsigned c = 0; c <= 65; c++)
++            assert(
++                joinCoverageEligible(i & 1, 1, i & 2, i & 4, i & 8, c, false) == (i == 3 && c > 0 && c <= 8));
++    unsigned m[64] = { 5180, 2437 };
++    nw_wifi_channel hw[] = { { 5180, 0 }, { 5200, 0 }, { 5220, 1 }, { 5240, 128 }, { 5260, 4 }, { 5700, 2 },
++        { 5745, 0 }, { 5955, 0 }, { 5200, 0 } };
++    assert(joinCoverage(m, 2, hw, 9, excluded) == 4 && m[0] == 5200 && m[1] == 5745 && m[2] == 5180
++        && m[3] == 2437);
++    unsigned small[3] = { 2412, 5180 };
++    assert(joinCoverage(small, 2, common, 11, excluded) == 3);
++    assert(small[0] == 5200 && small[1] == 2412 && small[2] == 5180);
++    assert(joinCoverage(m, 2, static_cast<const nw_wifi_channel*>(nullptr), 9, excluded) == 2);
++    std::mt19937 rng(163);
++    for (int i = 0; i < 5000; i++) {
++        nw_wifi_channel c[100];
++        unsigned f[64] = { 2437, 5180 };
++        for (auto& a : c)
++            a = { 5000u + unsigned(rng() % 210) * 5u, unsigned(rng() % 3 == 0 ? rng() % 256 : 0) };
++        auto n = joinCoverage(f, 2, c, 100, excluded);
++        assert(n >= 2 && n <= 11 && f[n - 2] == 2437 && f[n - 1] == 5180);
++        for (unsigned j = 0; j + 2 < n; j++) {
++            assert(f[j] >= 5180 && f[j] <= 5825 && std::find(f, f + j, f[j]) == f + j);
++            assert(
++                std::any_of(c, c + 100, [&](auto a) { return a.freq_mhz == f[j] && !(a.flags & excluded); }));
++        }
++    }
++    printf("PASS join coverage, 36+6 -> 40,149, 5000 randomized regulatory sets\n");
++}
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_sleep_fast_connect.cpp b/tools/stage1-kc/native-wifi/test_wifi_sleep_fast_connect.cpp
+new file mode 100644
+index 0000000..b7c76b2
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_sleep_fast_connect.cpp
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan+UBSan regression tests for Apple80211 IOCTL 563 (CONNECTION_ID),
++// IOUserClient request length resolution, 26C62 SET IOCTL allowlist, and
++// x1e-wifi-strict-set EOPNOTSUPP fallback policy.
++
++#include "X1EWifiIoctlPolicy.h"
++
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++
++namespace {
++
++using namespace x1e_wifi_ioctl;
++
++void testConnectionIdMonotonic1To4()
++{
++    IpConfigConnectionTracker tr{};
++    const uint8_t bssidA[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
++    const uint8_t bssidB[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
++
++    // Disconnected -> 0
++    assert(tr.currentConnectionId(false) == 0u);
++    assert(tr.currentConnectionId(true) == 0u);
++
++    // Session 1: initial association
++    assert(tr.onAssociated(bssidA) == 1u);
++    assert(tr.currentConnectionId(true) == 1u);
++    assert(tr.currentConnectionId(false) == 0u);
++    // Repeated callback on same BSSID stays at 1
++    assert(tr.onAssociated(bssidA) == 1u);
++
++    // Session 2: roam to BSSID B without disconnect
++    assert(tr.onAssociated(bssidB) == 2u);
++    assert(tr.currentConnectionId(true) == 2u);
++
++    // Disconnect + protocol cleanup ack (IOCTL 560)
++    tr.onDisconnected();
++    assert(tr.currentConnectionId(true) == 0u);
++    tr.onProtocolCleanupComplete(2u);
++    assert(tr.lastAckedConnId == 2u && tr.cleanupAckCount == 1u);
++
++    // Session 3: reconnect to same BSSID B increments to 3
++    assert(tr.onAssociated(bssidB) == 3u);
++    assert(tr.currentConnectionId(true) == 3u);
++
++    // Session 4: disconnect + reconnect to BSSID A increments to 4 (ConnectionID 1->4)
++    tr.onDisconnected();
++    tr.onProtocolCleanupComplete(3u);
++    assert(tr.onAssociated(bssidA) == 4u);
++    assert(tr.currentConnectionId(true) == 4u);
++    assert(tr.lastAckedConnId == 3u && tr.cleanupAckCount == 2u);
++
++    // Wraparound guard: 0xFFFFFFFF -> skips 0, wraps to 1
++    tr.monotonicId = 0xFFFFFFFFu;
++    tr.onDisconnected();
++    assert(tr.onAssociated(bssidA) == 1u);
++}
++
++void testIoucRequestLengthResolution()
++{
++    // (a) IOCTL 563 CONNECTION_ID: GET with reqLen=0, sent=4, room=4 -> 4 (fixes -3900!)
++    assert(resolveIoucRequestLength(false, 0u, 4u, 4u, 4096u) == 4u);
++    // (b) IOCTL 552 DEVICE_TYPE_IN_DHCP_ALLOW: GET with sent=0, room=4 -> 0 (scalar req_val)
++    assert(resolveIoucRequestLength(false, 0u, 0u, 4u, 4096u) == 0u);
++    // (c) Small-input / large-output GET (room > 4 checked before sent > 0): preserves full room
++    assert(resolveIoucRequestLength(false, 0u, 4u, 37u, 4096u) == 37u);
++    assert(resolveIoucRequestLength(false, 0u, 4u, 8192u, 4096u) == 4096u);
++    // (d) Short output room clamp on <=4B GET: sent=4, room=2 -> 2; room=0 -> 0
++    assert(resolveIoucRequestLength(false, 0u, 4u, 2u, 4096u) == 2u);
++    assert(resolveIoucRequestLength(false, 0u, 4u, 0u, 4096u) == 0u);
++    // (e) IOCTL 387 COLOCATED_NETWORK_SCOPE_ID: GET with sent=0, room=37 -> 37 (and dataMax clamp)
++    assert(resolveIoucRequestLength(false, 0u, 0u, 37u, 4096u) == 37u);
++    assert(resolveIoucRequestLength(false, 0u, 0u, 8192u, 4096u) == 4096u);
++    // (f) IOCTL 560 PROTOCOL_CLEANUP_COMPLETE: SET with sent=4, room=0 -> 4
++    assert(resolveIoucRequestLength(true, 0u, 4u, 0u, 4096u) == 4u);
++    // (g) Explicit reqLen != 0 preserved unchanged (caller enforces length <= dataMax)
++    assert(resolveIoucRequestLength(false, 16u, 4u, 4u, 4096u) == 16u);
++    assert(resolveIoucRequestLength(true, 24u, 4u, 0u, 4096u) == 24u);
++    assert(resolveIoucRequestLength(false, 5000u, 4u, 4u, 4096u) == 5000u);
++}
++
++void test26c62SetIoctlAllowlistAndStrictFallback()
++{
++    // All 9 legacy + 11 empirically verified 26C62 active SET IOCTLs are accepted
++    static const int32_t kKnown[] = {
++        1, 2, 3, 4, 5, 7, 9, 28, 85, 90,
++        256, 363, 381, 389, 469, 490, 512, 562, 566, 575
++    };
++    for (int32_t known : kKnown)
++        assert(isKnownBenignSetIoctl(known));
++
++    // Genuinely unknown SET IOCTLs are NOT in the allowlist
++    static const int32_t kUnknown[] = { 0, 99, 123, 300, 380, 450, 560, 576, 999 };
++    for (int32_t unknown : kUnknown)
++        assert(!isKnownBenignSetIoctl(unknown));
++
++    // Strict mode (default x1e-wifi-strict-set=1) -> EOPNOTSUPP (45); escape hatch =0 -> 0
++    assert(resolveUnknownSetErrno(true, 45) == 45);
++    assert(resolveUnknownSetErrno(false, 45) == 0);
++
++    // Rate-limited unknown SET rejection telemetry
++    UnknownSetIoctlStats st{};
++    assert(st.recordAndShouldLog(777));
++    assert(!st.recordAndShouldLog(777));
++    assert(st.recordAndShouldLog(778));
++    assert(st.totalRejected == 3u && st.uniqueCount == 2u && st.logCount == 2u);
++
++    // Bounded log cap
++    for (int32_t t = 800; t < 830; ++t)
++        (void)st.recordAndShouldLog(t);
++    assert(st.logCount == UnknownSetIoctlStats::kMaxLogs);
++    assert(st.uniqueCount == UnknownSetIoctlStats::kTrackedTypes);
++}
++
++} // namespace
++
++int main()
++{
++    testConnectionIdMonotonic1To4();
++    testIoucRequestLengthResolution();
++    test26c62SetIoctlAllowlistAndStrictFallback();
++    puts("PASS test_wifi_sleep_fast_connect: IOCTL 563 ConnectionID 1->4, req_len, 26C62 SET allowlist, strict EOPNOTSUPP");
++    return 0;
++}
