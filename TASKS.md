@@ -18,16 +18,24 @@ Status as of **2026-12-29**; patch details and evidence: [docs/PATCHES.md](docs/
 - [x] Stats → Sensors via AppleSMC keys (`0015a`)
 - [x] Metal bundle PR #106 installed (Weather fixed, mip probes PASS); `MTLAssetUpgraderD` disabled
 - [x] SFA14Control v1.2.0 (zh-CN) installed; source synced to `apps/SFA14Control`
-- [x] `scripts/apply-patches.sh` applies the full series cleanly from `c0d3d98` (verified)
+- [x] `scripts/apply-patches.sh` applies the full series cleanly from `c0d3d98` (verified, including 0017; idempotent)
+- [x] 2026-12-29 14:50: 0016 promoted to default `macos` slot (user approved; backup `/root/sfa14-backup/pre-promote0016`)
+- [x] 2026-12-29: Ubuntu sleep masks restored (`static` ×4, `idle-delay=300`)
+- [x] 0017 upstream sync (`0017`: compact menubar 26C62, Wi-Fi scan-cache notify + en0 LQM, battery signed rates/stale time, DCVS clamp, `dasd` un-deny, USB `9c90cd18` Rx quirk + 250 µs IR1 polling) built, deployed to `macos-test`, accepted (9/9 host tests, PAC/verify OK, KC `92672fae…`)
+- [x] P1 Metal bundle sync: PR #106 + upstream `287888c` x1e-fixes + `#123` bicubic (`72244fea…`) built and installed; 6 probes PASS; Weather/HEIC/Preview OK; old PR #106 bundle kept as `.bak-pr106-20261229`
+- [x] 4C read-only macOS debug audit (no P0; 9 P1 items catalogued in `docs/PATCHES.md`)
+- [x] Upstream commits after `c0d3d98` partially picked: P0 sync + USB throughput + Metal fixes (`287888c`); remaining scope tracked below
 
 ## In progress / next
 
-- [ ] Promote the 0016 test KC to the default `macos` slot (user decision; needs Ubuntu/ESP write)
-- [ ] Restore Ubuntu temporary sleep masks (`unmask sleep.target suspend.target hibernate.target hybrid-sleep.target`, `idle-delay 300`)
-- [ ] Webcam frame rate: ~20 fps vs 30 fps nominal (`packetDropInvalidDataPayloadCount` ≈ 40%); diagnose
+- [ ] Reboot once into `macos-test` (0017) so WindowServer/all GUI processes load the new Metal bundle globally
+- [ ] Investigate `debug.x1e_memlat_status` (`fail=2/18 rc=-6`, boot-arg `x1e-memlat=1`)
+- [ ] `endpointsecurityd` 30 s retry loop (no ES kext; runs=22/exit 35) — evaluate disabling or accept
+- [ ] Apple ID / iCloud path (`akd` BAA XPC 4097, `cloudd` no backing account) and `mobileassetd` `CSSMERR_CSP_VERIFY_FAILED` (hackintosh root-of-trust limitations)
+- [ ] `networksetup -getairportnetwork en0` airport compat ioctl gap; `dasd` PerfPowerTelemetry startup noise (~10k lines/8 s)
+- [ ] Webcam remaining ~9.1% `packetDropInvalidDataPayloadCount` (frame decode 182/182, ~31.8 fps OK)
 - [ ] USB-C DP0 external display: merge upstream PR #60 / 2-lane docks + link-training fix
 - [ ] USB4 / Thunderbolt 3: port upstream USB4 commits (`f8f8f0b3`, etc.) + PRs #132/#133
-- [ ] Pick upstream commits after `c0d3d98` (76 commits to 2026-12-28): compact menu bar for 26C62, Wi-Fi/apsd/iCloud Photos, battery, USB throughput, Metal fixes (#136/#147/#123/#125/#103)
 - [ ] 3.5mm WCD9385 headphone jack (macOS driver) — [notes](docs/wcd9385-jack-notes.md)
 - [ ] macOS fingerprint reader (no driver), sleep/wake, 80% charge-limit LaunchDaemon (not installed)
 - [ ] Metal remaining gaps: `mtlFmt=543` YCbCr video surfaces (PR #75), ASTC unmapped, `MTLBinaryArchive` (`targetDeviceArchitecture`, PR #56)

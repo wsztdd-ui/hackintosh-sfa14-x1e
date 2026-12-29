@@ -1,0 +1,1974 @@
+--- a/config/unixnu.toml
++++ b/config/unixnu.toml
+@@ -22,7 +22,7 @@ id = "macos"
+ title = "macOS 27 (60 Hz, native GPU, GOP scanout)"
+ type = "xnu"
+ path = "Payloads/kc-x1e.macho"
+-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=0 x1e-dpu-10bit=0 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
++args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/sbin/spindump x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=0 x1e-dpu-10bit=0 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
+ enabled = true
+ 
+ [[entry]]
+@@ -30,7 +30,7 @@ id = "macos-flip"
+ title = "macOS 27 (60 Hz, native GPU, DPU zero-copy flip)"
+ type = "xnu"
+ path = "Payloads/kc-x1e.macho"
+-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=2 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=1 x1e-dpu-10bit=0 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
++args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/sbin/spindump x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=2 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=1 x1e-dpu-10bit=0 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
+ enabled = true
+ 
+ [[entry]]
+@@ -38,7 +38,7 @@ id = "macos-safe"
+ title = "macOS 27 (safe: CPU graphics, 60 Hz)"
+ type = "xnu"
+ path = "Payloads/kc-x1e.macho"
+-args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/usr/sbin/spindump x1e-fb-bgra=1 x1e-hid-irq=2 x1e-batt=1 x1e-backlight=1 x1e-cpufreq=3"
++args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/sbin/spindump x1e-fb-bgra=1 x1e-hid-irq=2 x1e-batt=1 x1e-backlight=1 x1e-cpufreq=3"
+ enabled = true
+ 
+ [[entry]]
+--- a/tools/macos/compact_menubar.py
++++ b/tools/macos/compact_menubar.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: MIT
+-"""Stage a compact-menu-bar SystemAppearance Assets.car for 26C60 (keeps the Dynamic Island).
++"""Stage a compact-menu-bar SystemAppearance Assets.car for 26C60/26C62 (keeps the Dynamic Island).
+ 
+ SkyLight takes the menu bar height from the display shape Eraserhead_<subtype>. The island
+ shape (1986) has no notch part, so SkyLight falls back to a fixed ~92 physical pixels (45 pt
+@@ -10,7 +10,7 @@ centres the CenterHUD in that bar. This script adds an island-sized notch group
+ active island (measured on a Yoga Slim 7x).
+ 
+ Reads the user's own System volume and writes only under build/. The target SVG must match
+-the pinned 26C60 original. The new block is written in place in a copy of the catalog and
++the pinned 26C60/26C62 original. The new block is written in place in a copy of the catalog and
+ the index length is updated. Nothing else changes and the file size stays the same. Needs
+ /usr/bin/compression_tool (macOS) or the lzfse CLI. See install.md §6.3.
+ """
+@@ -25,8 +25,9 @@ from pathlib import Path
+ 
+ OUTPUT = Path(__file__).resolve().parents[2] / 'build/compact-menubar'
+ CATALOG = Path('System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car')
+-# SHA-256 of the decompressed 26C60 Eraserhead_1986 vector rendition (Apple's K114-bezels SVG).
++# SHA-256 of the decompressed 26C60/26C62 Eraserhead_1986 vector rendition (Apple's K114-bezels SVG).
+ ORIGINAL_SVG = '45d4e796ce270210779885e7ad8ea55eb3f33b257f6e8134bb4793238b4d443b'
++SUPPORTED_BUILDS = ('26C60', '26C62')
+ # Shape parameters, in SVG user units (1/72 inch). Measured result: 35 pt bar, island 57x28 pt.
+ DEFAULTS = dict(depth=21.2, width=30.0, radius=3.85, island_scale=0.85, island_bottom=19.4)
+ 
+@@ -188,7 +189,7 @@ def hybrid_svg(svg, depth, width, radius, island_scale, island_bottom):
+ def patch_catalog(car, shape):
+     hits = find_svg(car, ORIGINAL_SVG)
+     if len(hits) != 1:
+-        raise ValueError(f'expected exactly one original 26C60 Eraserhead_1986 SVG, found {len(hits)}'
++        raise ValueError(f'expected exactly one original 26C60/26C62 Eraserhead_1986 SVG, found {len(hits)}'
+                          ' (already patched, or a different build)')
+     i, entry, addr, length = hits[0]
+     old = car[addr:addr + length]
+@@ -212,14 +213,14 @@ def patch_catalog(car, shape):
+ def prepare(system, check_only, shape, output=OUTPUT):
+     import plistlib
+     build = plistlib.loads((system / 'System/Library/CoreServices/SystemVersion.plist').read_bytes())['ProductBuildVersion']
+-    if build != '26C60':
+-        raise ValueError(f'unsupported system build {build}, expected 26C60')
++    if build not in SUPPORTED_BUILDS:
++        raise ValueError(f'unsupported system build {build}, expected {" / ".join(SUPPORTED_BUILDS)}')
+     src = system / CATALOG
+     if src.resolve() != src.absolute():
+         raise ValueError('Assets.car path must not contain symlinks')
+     car = src.read_bytes()
+     patched, svg, (index, old_len, new_len) = patch_catalog(car, shape)
+-    print(f'26C60 Eraserhead_1986 original found (BOM block #{index}); new block {old_len} -> {new_len} B')
++    print(f'{build} Eraserhead_1986 original found (BOM block #{index}); new block {old_len} -> {new_len} B')
+     if check_only:
+         return
+     if output.exists() or output.is_symlink():
+@@ -239,7 +240,7 @@ def prepare(system, check_only, shape, output=OUTPUT):
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    parser.add_argument('--system', required=True, type=Path, help='mounted 26C60 System volume root (or /)')
++    parser.add_argument('--system', required=True, type=Path, help='mounted 26C60/26C62 System volume root (or /)')
+     parser.add_argument('--check', action='store_true', help='only check the build and the original SVG')
+     for name, value in DEFAULTS.items():
+         parser.add_argument('--' + name.replace('_', '-'), type=float, default=value, help=f'default {value}')
+--- a/tools/macos/test_compact_menubar.py
++++ b/tools/macos/test_compact_menubar.py
+@@ -109,23 +109,24 @@ class CompactMenubarTests(unittest.TestCase):
+             self.assertAlmostEqual(a, b, places=3)
+ 
+     def test_prepare_writes_only_build_output(self):
+-        with tempfile.TemporaryDirectory() as tmp:
+-            root = Path(tmp)
+-            core = root / 'System/Library/CoreServices'
+-            (root / cm.CATALOG).parent.mkdir(parents=True)
+-            (root / cm.CATALOG).write_bytes(self.car)
+-            (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26C60'}))
+-            output = root / 'build/compact-menubar'
+-            cm.prepare(root, True, cm.DEFAULTS, output)
+-            self.assertFalse(output.exists())
+-            cm.prepare(root, False, cm.DEFAULTS, output)
+-            self.assertEqual((root / cm.CATALOG).read_bytes(), self.car)
+-            self.assertEqual(sorted(p.name for p in output.iterdir()), ['Assets.car', 'Eraserhead_1986.svg', 'SHA256SUMS'])
+-            with self.assertRaisesRegex(ValueError, 'move the previous output'):
+-                cm.prepare(root, False, cm.DEFAULTS, output)
+-            (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26D1'}))
+-            with self.assertRaisesRegex(ValueError, 'unsupported system build'):
++        for build in ('26C60', '26C62'):
++            with self.subTest(build=build), tempfile.TemporaryDirectory() as tmp:
++                root = Path(tmp).resolve()
++                core = root / 'System/Library/CoreServices'
++                (root / cm.CATALOG).parent.mkdir(parents=True)
++                (root / cm.CATALOG).write_bytes(self.car)
++                (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': build}))
++                output = root / 'build/compact-menubar'
+                 cm.prepare(root, True, cm.DEFAULTS, output)
++                self.assertFalse(output.exists())
++                cm.prepare(root, False, cm.DEFAULTS, output)
++                self.assertEqual((root / cm.CATALOG).read_bytes(), self.car)
++                self.assertEqual(sorted(p.name for p in output.iterdir()), ['Assets.car', 'Eraserhead_1986.svg', 'SHA256SUMS'])
++                with self.assertRaisesRegex(ValueError, 'move the previous output'):
++                    cm.prepare(root, False, cm.DEFAULTS, output)
++                (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26D1'}))
++                with self.assertRaisesRegex(ValueError, 'unsupported system build'):
++                    cm.prepare(root, True, cm.DEFAULTS, output)
+ 
+ 
+ if __name__ == '__main__':
+--- a/tools/stage1-kc/native-display/X1EBattery.h
++++ b/tools/stage1-kc/native-display/X1EBattery.h
+@@ -5,6 +5,7 @@
+ 
+ #include <stdint.h>
+ #include <stddef.h>
++#include "X1EBatteryPolicy.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+@@ -43,7 +44,6 @@ static constexpr uint32_t kOpChargeLimit    = 0x48u;
+ static constexpr uint32_t kNotifBatStatus   = 0x80u;
+ static constexpr uint32_t kNotifBatInfo     = 0x81u;
+ static constexpr uint32_t kNotifChargeState = 0x83u;
+-static constexpr uint32_t kUnknownTime      = 0xFFFFFFFFu;
+ static constexpr uint32_t kNominalVoltageMv = 7720u;
+ static constexpr uint32_t kOpUcsiRead       = 0x11u;
+ static constexpr uint32_t kOpUcsiWrite      = 0x12u;
+@@ -196,7 +196,7 @@ static_assert(sizeof(BattInfoPayload) == 724u, "X1E battery info payload must be
+ struct __attribute__((packed)) BattStatusPayload {
+     uint32_t battery_state;       // BIT(0)=discharging, BIT(1)=charging, BIT(2)=critical
+     uint32_t capacity;            // mWh or mAh
+-    uint32_t rate;                // mW or mA (unsigned magnitude)
++    uint32_t rate;                // signed mW or mA carried in a 32-bit wire field
+     uint32_t battery_voltage;     // mV
+     uint32_t power_state;         // BIT(0)=online, BIT(1)=discharging, BIT(2)=charging
+     uint32_t charging_source;     // 1=AC, 2=USB, 3=Wireless
+@@ -229,10 +229,7 @@ struct BattSnapshot {
+     uint8_t manufactureMonth;
+     uint16_t manufactureYear;
+     uint16_t manufactureDate;
+-    uint32_t timeToEmptySec;
+-    uint32_t timeToFullSec;
+-    bool timeToEmptyValid;
+-    bool timeToFullValid;
++    x1e_batt_policy::Estimate times;
+     int percent;
+     bool external;
+     bool charging;
+@@ -379,12 +376,12 @@ public:
+         if (s.tempDeciK > 2000u && s.tempDeciK < 4000u) {
+             setNum("Temperature", (int64_t)s.tempDeciK * 10);
+         }
+-        const uint32_t remaining = s.charging ? s.timeToFullSec : s.timeToEmptySec;
+-        const bool remainingValid = s.charging ? s.timeToFullValid : s.timeToEmptyValid;
+-        const int remainingMinutes = remainingValid ? static_cast<int>((remaining + 59u) / 60u) : 65535;
+-        setTimeRemaining(remainingMinutes);
+-        setNum("AvgTimeToEmpty", s.timeToEmptyValid ? (s.timeToEmptySec + 59u) / 60u : 65535u);
+-        setNum("AvgTimeToFull", s.timeToFullValid ? (s.timeToFullSec + 59u) / 60u : 65535u);
++        const uint32_t tteMinutes = x1e_batt_policy::secondsToMinutes(s.times.tteSec);
++        const uint32_t ttfMinutes = x1e_batt_policy::secondsToMinutes(s.times.ttfSec);
++        const bool wantFull = s.charging || (s.external && s.full);
++        setTimeRemaining(static_cast<int>(wantFull ? ttfMinutes : tteMinutes));
++        setNum("AvgTimeToEmpty", tteMinutes);
++        setNum("AvgTimeToFull", ttfMinutes);
+         setNum("DesignCycleCount9C", 1000);
+         setNum("PermanentFailureStatus", 0);
+         setNum("FeatureFlags", 1024);
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EBatteryPolicy.h
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: MIT
++// Pure battery rate/time policy for the X1E AppleSmartBattery publisher.
++// Host-tested without IOKit; X1EGopDisplay.cpp and X1EBattery.h consume it.
++#pragma once
++#include <stdint.h>
++
++namespace x1e_batt_policy {
++
++static constexpr uint32_t kUnknownTime = 0xFFFFFFFFu;
++static constexpr uint32_t kUnknownMinutes = 65535u;
++static constexpr uint32_t kMaxMinutes = 65534u;
++static constexpr uint32_t kMaxSeconds = kMaxMinutes * 60u;
++static constexpr uint32_t kMinValidVoltageMv = 3000u;
++static constexpr uint32_t kEmaWindow = 8u;
++
++struct RateSample {
++    bool valid = false;
++    bool negative = false;
++    int32_t milliamps = 0;
++};
++
++// Battmgr status.rate is a signed 32-bit value; 0xFFFFFFFF and INT32_MIN are
++// invalid sentinels, never currents. powerUnit 0 = mWh/mW (convert mW->mA via
++// pack voltage), 1 = mAh/mA. Sign is negative when discharging OR the
++// signed rate is negative, so negative discharge samples cannot flip positive.
++static inline RateSample decodeRate(uint32_t rawRate, uint32_t powerUnit,
++                                     uint32_t voltageMv, bool discharging)
++{
++    RateSample out;
++    if (rawRate == 0xFFFFFFFFu || rawRate == 0x80000000u || powerUnit > 1u) return out;
++    const int32_t signedRate = static_cast<int32_t>(rawRate);
++
++    if (signedRate == 0) {
++        out.valid = true;
++        return out;
++    }
++
++    const uint64_t magnitude = signedRate < 0
++        ? static_cast<uint64_t>(-static_cast<int64_t>(signedRate))
++        : static_cast<uint64_t>(signedRate);
++    uint64_t milliamps = magnitude;
++    if (powerUnit == 0u) {
++        if (voltageMv < kMinValidVoltageMv || voltageMv == 0xFFFFFFFFu) return out;
++        milliamps = (magnitude * 1000ULL) / voltageMv;
++    }
++
++    out.valid = true;
++    out.negative = (milliamps != 0ULL) && (discharging || signedRate < 0);
++    out.milliamps = out.negative
++        ? -static_cast<int32_t>(milliamps)
++        : static_cast<int32_t>(milliamps);
++    return out;
++}
++
++// Bounded EMA of recent nonzero current samples. A zero sample invalidates the
++// average (no divide-by-zero, no stale estimate), and a sign change resets it
++// immediately so charge/discharge transitions do not linger near 0 mA.
++struct Estimator {
++    int32_t avgMa = 0;
++    bool valid = false;
++    uint32_t samples = 0;
++};
++
++static inline void estimatorReset(Estimator &e)
++{
++    e.avgMa = 0;
++    e.valid = false;
++    e.samples = 0;
++}
++
++static inline void estimatorObserve(Estimator &e, int32_t amperageMa)
++{
++    if (amperageMa == 0) {
++        estimatorReset(e);
++        return;
++    }
++    if (!e.valid || ((amperageMa > 0) != (e.avgMa > 0))) {
++        e.avgMa = amperageMa;
++        e.valid = true;
++        e.samples = 1;
++        return;
++    }
++    const int64_t delta = static_cast<int64_t>(amperageMa) - e.avgMa;
++    e.avgMa += static_cast<int32_t>(delta / kEmaWindow);
++    if (e.samples != 0xFFFFFFFFu) ++e.samples;
++}
++
++// BAT_STATUS and the two time replies arrive independently. A late reply for
++// one direction must not extend the lifetime of the other.
++struct TimeReply {
++    uint32_t seconds = kUnknownTime;
++    uint64_t deadline = 0;
++
++    void update(uint32_t value, uint64_t expires) {
++        seconds = value == 0u ? kUnknownTime : value;
++        deadline = seconds == kUnknownTime ? 0u : expires;
++    }
++
++    bool expire(uint64_t now) {
++        if (!deadline || now < deadline) return false;
++        *this = {};
++        return true;
++    }
++};
++
++struct TimeState {
++    Estimator current;
++    TimeReply empty;
++    TimeReply full;
++    uint64_t statusDeadline = 0;
++
++    void observe(int32_t ma, uint64_t now, uint64_t expires, bool changedSource) {
++        if (changedSource) *this = {};
++        expire(now);
++        estimatorObserve(current, ma);
++        statusDeadline = expires;
++    }
++
++    bool expire(uint64_t now) {
++        if (statusDeadline && now >= statusDeadline) {
++            *this = {};
++            return true;
++        }
++        const bool expiredEmpty = empty.expire(now);
++        const bool expiredFull = full.expire(now);
++        return expiredEmpty || expiredFull;
++    }
++};
++
++struct Inputs {
++    bool external = false;
++    bool charging = false;
++    bool full = false;
++    uint32_t curCap = 0;
++    uint32_t fullCap = 0;
++    uint32_t powerUnit = 1; // 0 = mWh, 1 = mAh
++    uint32_t voltageMv = 0;
++};
++
++struct Estimate {
++    uint32_t tteSec = kUnknownTime;
++    uint32_t ttfSec = kUnknownTime;
++};
++
++static inline uint32_t secondsToMinutes(uint32_t seconds)
++{
++    if (seconds == kUnknownTime) return kUnknownMinutes;
++    uint64_t minutes = (static_cast<uint64_t>(seconds) + 59ULL) / 60ULL;
++    if (minutes > kMaxMinutes) minutes = kMaxMinutes;
++    return static_cast<uint32_t>(minutes);
++}
++
++// Clamp to kMaxSeconds so a valid estimate never collides with 65535 minutes.
++static inline uint32_t secondsForCapacity(uint32_t capacity, int32_t amperageMa,
++                                          uint32_t powerUnit, uint32_t voltageMv)
++{
++    if (!capacity || capacity == 0xFFFFFFFFu || amperageMa == 0 || powerUnit > 1u)
++        return kUnknownTime;
++    const uint64_t magnitude = amperageMa < 0
++        ? static_cast<uint64_t>(-static_cast<int64_t>(amperageMa))
++        : static_cast<uint64_t>(amperageMa);
++
++    uint64_t seconds = 0u;
++    if (powerUnit == 0u) {
++        if (voltageMv < kMinValidVoltageMv || voltageMv == 0xFFFFFFFFu) return kUnknownTime;
++        const uint64_t divisor = magnitude * static_cast<uint64_t>(voltageMv);
++        seconds = (static_cast<uint64_t>(capacity) * 3600000ULL) / divisor;
++    } else {
++        seconds = (static_cast<uint64_t>(capacity) * 3600ULL) / magnitude;
++    }
++    if (seconds == 0u) seconds = 1u;
++    if (seconds > kMaxSeconds) seconds = kMaxSeconds;
++    return static_cast<uint32_t>(seconds);
++}
++
++// Prefer a live firmware time. Keep 0 for a known endpoint (full on AC,
++// empty on battery). A charge limit can pause charging below full capacity.
++static inline Estimate computeEstimate(const Inputs &in, const TimeState &state)
++{
++    Estimate out;
++    if (!state.statusDeadline) return out;
++    if (in.external && in.full) {
++        out.ttfSec = 0u;
++        return out;
++    }
++    const int32_t ma = state.current.avgMa;
++    if (!in.external && !in.charging) {
++        out.tteSec = state.empty.seconds;
++        if (in.curCap == 0u) {
++            out.tteSec = 0u;
++        } else if (out.tteSec == kUnknownTime && ma < 0) {
++            out.tteSec = secondsForCapacity(in.curCap, ma, in.powerUnit, in.voltageMv);
++        }
++    } else if (in.external && in.charging) {
++        out.ttfSec = state.full.seconds;
++        if (out.ttfSec == kUnknownTime && ma > 0 && in.fullCap != 0u &&
++            in.fullCap != 0xFFFFFFFFu && in.curCap != 0xFFFFFFFFu) {
++            out.ttfSec = in.fullCap <= in.curCap ? 0u :
++                secondsForCapacity(in.fullCap - in.curCap, ma, in.powerUnit, in.voltageMv);
++        }
++    }
++    return out;
++}
++
++} // namespace x1e_batt_policy
+--- a/tools/stage1-kc/native-display/X1EEthernet.cpp
++++ b/tools/stage1-kc/native-display/X1EEthernet.cpp
+@@ -51,8 +51,12 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include "../native-wifi/X1EWifiEthernet.h"
++#include "../native-wifi/X1EWifiQuality.h"
+ #include "../native-wifi/WifiAwdlIoucRing.h"
+ 
++// kpi_interface.h's KERNEL_PRIVATE setter (Private.exports; com.apple.kpi.private is already a dependency).
++extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
++
+ namespace {
+ constexpr UInt64 kLinkSpeed = 1000 * 1000000ULL;
+ constexpr uint32_t kSubfamilyWifi = 3; // IFNET_SUBFAMILY_WIFI (bsd/net/kpi_interface.h, private)
+@@ -580,6 +584,9 @@ class X1EEthernet : public IOEthernetController {
+     static void wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader);
+     static void wifiInputFlush();
+     static void wifiLink(int up);
++    static void wifiQuality(bool stationUp, int dbm);
++    static IOReturn gatedQuality(OSObject *owner, void *sample, void *, void *, void *);
++    int fLastQuality = -3;
+     static void wifiAddress(const uint8_t mac[6]);
+     static void awdlLink(int up);
+     static ifnet_t awdlIfnet(void);
+@@ -900,6 +907,40 @@ IOReturn X1EEthernet::gatedLink(OSObject *owner, void *up, void *, void *, void
+     return kIOReturnSuccess;
+ }
+ 
++namespace {
++struct X1EWifiSample {
++    bool stationUp;
++    int dbm;
++};
++}
++
++// An active IONetwork link and an Apple80211 RSSI event do not publish
++// State:/Network/Interface/en0/LinkQuality. XNU sends the corresponding
++// KEV_DL notification on a changed metric and coalesces identical reports.
++IOReturn X1EEthernet::gatedQuality(OSObject *owner, void *sample, void *, void *, void *)
++{
++    auto *self = static_cast<X1EEthernet *>(owner);
++    const auto &s = *static_cast<const X1EWifiSample *>(sample);
++    ifnet_t ifp = self->bsdIfnet();
++    if (!ifp || self->fIsAwdl || !gWifiAttached)
++        return kIOReturnNotReady;
++    const int quality = x1eWifiQuality(self->fEnabled, gWifiLink, s.stationUp, s.dbm);
++    if (ifnet_set_link_quality(ifp, quality) != 0)
++        return kIOReturnNotReady;
++    if (quality != self->fLastQuality) {
++        IOLog("[x1e-net] en0 link quality %d\n", quality);
++        self->fLastQuality = quality;
++    }
++    return kIOReturnSuccess;
++}
++
++void X1EEthernet::wifiQuality(bool stationUp, int dbm)
++{
++    X1EWifiSample s{stationUp, dbm};
++    if (gEth && gEth->getCommandGate())
++        gEth->getCommandGate()->runAction(gatedQuality, &s);
++}
++
+ void X1EEthernet::wifiLink(int up)
+ {
+     gWifiLink = up != 0;
+@@ -985,6 +1026,7 @@ IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFun
+         ops->inputFlush = wifiInputFlush;
+         ops->link = wifiLink;
+         ops->address = wifiAddress;
++        ops->quality = wifiQuality;
+         gWifiRequest = ops->request;
+         gWifiKernelRequest = ops->kernelRequest;
+         gWifiOutput = ops->output;
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -3060,13 +3060,12 @@ void x1eAudioGlinkPoll()
+ static bool gX1EPmicUp = false;
+ static uint32_t gX1EBattPollTicks = 0u;
+ static x1e_batt::BattSnapshot gX1EBattSnap = {
+-    .timeToEmptySec = x1e_batt::kUnknownTime,
+-    .timeToFullSec = x1e_batt::kUnknownTime,
+     .desiredStop = 100u,
+     .desiredResume = 95u,
+     .appliedStop = 100u,
+     .appliedResume = 95u,
+ };
++static x1e_batt_policy::TimeState gX1EBattTime;
+ static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
+ static int32_t gX1ETypecPanEnable = 0;
+ static bool gX1EUcsiDeferred = false;
+@@ -3103,6 +3102,32 @@ static void x1eBattScheduleSeconds(uint64_t &deadline, uint32_t seconds)
+     clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+ }
+ 
++static void x1eBattObserveRateLocked(bool changedSource, uint64_t deadline)
++{
++    auto &snap = gX1EBattSnap;
++    const auto rate = x1e_batt_policy::decodeRate(snap.rate, snap.powerUnit, snap.voltageMv,
++                                                  (snap.batState & 1u) != 0u);
++    snap.amperageMa = rate.valid ? rate.milliamps : 0;
++    gX1EBattTime.observe(snap.amperageMa, mach_absolute_time(), deadline, changedSource);
++}
++
++static void x1eBattPublishServicesLocked();
++
++static void x1eBattInvalidateSamplesLocked()
++{
++    gX1EBattSnap.amperageMa = 0;
++    gX1EBattSnap.times = {};
++    gX1EBattTime = {};
++    // Withdraw live readings from existing services before the validity checks
++    // block publication. A closed PMIC channel may never send another packet.
++    if (gX1ESmartBattery) x1eBattPublishServicesLocked();
++    gX1EBattSnap.infoValid = false;
++    gX1EBattSnap.statusValid = false;
++    gX1EBattNeedInfo = true;
++    gX1EBattNeedStatus = true;
++    gX1EBattNeedTime = true;
++}
++
+ static void x1eBattInvalidateTelemetryLocked()
+ {
+     if (gX1EBattSnap.desiredStop < 55u || gX1EBattSnap.desiredStop > 100u) {
+@@ -3111,19 +3136,11 @@ static void x1eBattInvalidateTelemetryLocked()
+         gX1EBattSnap.appliedStop = 100u;
+         gX1EBattSnap.appliedResume = 95u;
+     }
+-    gX1EBattSnap.infoValid = false;
+-    gX1EBattSnap.statusValid = false;
+-    gX1EBattSnap.timeToEmptyValid = false;
+-    gX1EBattSnap.timeToFullValid = false;
+-    gX1EBattSnap.timeToEmptySec = x1e_batt::kUnknownTime;
+-    gX1EBattSnap.timeToFullSec = x1e_batt::kUnknownTime;
++    x1eBattInvalidateSamplesLocked();
+     gX1EBattSnap.appliedStop = 100u;
+     gX1EBattSnap.appliedResume = 95u;
+     gX1EBattSnap.limitHeld = false;
+     gX1EBattNotifSent = false;
+-    gX1EBattNeedInfo = true;
+-    gX1EBattNeedStatus = true;
+-    gX1EBattNeedTime = true;
+     gX1EBattNeedLimit = true;
+     gX1EBattNextInfo = 0;
+     gX1EBattNextStatus = 0;
+@@ -3254,6 +3271,9 @@ static void x1eBattPublishServicesLocked()
+ {
+     if (!gX1EBattSnap.infoValid || !gX1EBattSnap.statusValid || !gX1EDisplay)
+         return;
++    auto &s = gX1EBattSnap;
++    s.times = x1e_batt_policy::computeEstimate(
++        {s.external, s.charging, s.full, s.curCap, s.fullCap, s.powerUnit, s.voltageMv}, gX1EBattTime);
+     if (!gX1ESmartBattery) {
+         gX1ESmartBattery = OSTypeAlloc(AppleSmartBattery);
+         if (gX1ESmartBattery) {
+@@ -3421,12 +3441,9 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         notification &= 0xFFu;
+         gX1EBattSnap.notificationCount++;
+         if (notification == x1e_batt::kNotifBatInfo) {
+-            gX1EBattSnap.infoValid = false;
+-            gX1EBattNeedInfo = true;
+-        }
+-        if (notification == x1e_batt::kNotifBatStatus ||
+-            notification == x1e_batt::kNotifBatInfo ||
+-            notification == x1e_batt::kNotifChargeState) {
++            x1eBattInvalidateSamplesLocked();
++        } else if (notification == x1e_batt::kNotifBatStatus ||
++                   notification == x1e_batt::kNotifChargeState) {
+             gX1EBattNeedStatus = true;
+             gX1EBattNeedTime = true;
+         }
+@@ -3434,9 +3451,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+                (plen == sizeof(x1e_batt::BattInfoPayload) || plen == sizeof(x1e_batt::BattInfoPayload) + 4u)) {
+         x1e_batt::BattInfoPayload info;
+         memcpy(&info, payload, sizeof(info));
++        const bool unitChanged = !gX1EBattSnap.infoValid || gX1EBattSnap.powerUnit != info.power_unit;
+         gX1EBattSnap.infoValid = true;
+         gX1EBattSnap.infoRxCount++;
+         gX1EBattSnap.powerUnit = info.power_unit;
++        // BAT_STATUS can precede BAT_INFO. Decode it again once the unit is known.
++        if (unitChanged && gX1EBattTime.statusDeadline)
++            x1eBattObserveRateLocked(true, gX1EBattTime.statusDeadline);
+         gX1EBattSnap.designCap = info.design_capacity;
+         gX1EBattSnap.fullCap = info.last_full_capacity;
+         gX1EBattSnap.designMv = info.design_voltage;
+@@ -3492,35 +3513,26 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+             if (pct > 100) pct = 100;
+             if (pct < 0) pct = 0;
+         }
+-        int ma = 0;
+-        if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
+-            if (gX1EBattSnap.powerUnit == 0u && st.battery_voltage >= 3000u) {
+-                ma = (int)(((uint64_t)st.rate * 1000ULL) / st.battery_voltage);
+-            } else {
+-                ma = (int)st.rate;
+-            }
+-            if (disch && ma > 0) ma = -ma;
+-        }
++        const bool changedSource = gX1EBattSnap.external != ext || gX1EBattSnap.charging != chg;
+         gX1EBattSnap.percent = pct;
+         gX1EBattSnap.external = ext;
+         gX1EBattSnap.charging = chg;
+         gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
+-        gX1EBattSnap.amperageMa = ma;
++        uint64_t deadline = 0;
++        x1eBattScheduleSeconds(deadline, 30u); // six missed five-second status polls
++        x1eBattObserveRateLocked(changedSource, deadline);
+         gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
+         gX1EBattNeedStatus = false;
+         x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
+         publish = true;
+     } else if ((hdr.opcode == x1e_batt::kOpDischargeTime || hdr.opcode == x1e_batt::kOpChargeTime) &&
+                plen == sizeof(uint32_t)) {
+-        uint32_t seconds = x1e_batt::kUnknownTime;
++        uint32_t seconds = x1e_batt_policy::kUnknownTime;
+         memcpy(&seconds, payload, sizeof(seconds));
+-        if (hdr.opcode == x1e_batt::kOpDischargeTime) {
+-            gX1EBattSnap.timeToEmptySec = seconds;
+-            gX1EBattSnap.timeToEmptyValid = seconds != x1e_batt::kUnknownTime;
+-        } else {
+-            gX1EBattSnap.timeToFullSec = seconds;
+-            gX1EBattSnap.timeToFullValid = seconds != x1e_batt::kUnknownTime;
+-        }
++        auto &reply = hdr.opcode == x1e_batt::kOpDischargeTime ? gX1EBattTime.empty : gX1EBattTime.full;
++        uint64_t deadline = 0;
++        x1eBattScheduleSeconds(deadline, 60u); // two missed 30-second time polls
++        reply.update(seconds, deadline);
+         gX1EBattSnap.timeRxCount++;
+         publish = true;
+     } else if (hdr.opcode == x1e_batt::kOpChargeLimit && plen >= sizeof(uint32_t)) {
+@@ -3539,17 +3551,18 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+ static void x1eBattPublishIoreg()
+ {
+     if (!gX1EDisplay) return;
+-    char buf[768];
++    char buf[1024];
+     snprintf(buf, sizeof(buf),
+         "up=%d pct=%d%% ext=%d chg=%d mV=%u mA=%d cap=%u/%u(des=%u,u=%u) cyc=%u ser=%s "
+-        "tte/ttf=%u/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
++        "tte/ttf=%u/%u raw=%u/%u ema=%d/%u notif=%u/%u badInfo=%u lim=%u/%u ack=%u pending=%d held=%d "
+         "src=%u st=0x%x/0x%x rx=%u(i=%u,s=%u,t=%u)",
+         gX1EPmicUp ? 1 : 0, gX1EBattSnap.percent, gX1EBattSnap.external ? 1 : 0, gX1EBattSnap.charging ? 1 : 0,
+         gX1EBattSnap.voltageMv, gX1EBattSnap.amperageMa, gX1EBattSnap.curCap, gX1EBattSnap.fullCap,
+         gX1EBattSnap.designCap, gX1EBattSnap.powerUnit, gX1EBattSnap.cycleCount,
+         gX1EBattSnap.stableSerial[0] ? gX1EBattSnap.stableSerial : "-",
+-        gX1EBattSnap.timeToEmptyValid ? gX1EBattSnap.timeToEmptySec : x1e_batt::kUnknownTime,
+-        gX1EBattSnap.timeToFullValid ? gX1EBattSnap.timeToFullSec : x1e_batt::kUnknownTime,
++        gX1EBattSnap.times.tteSec, gX1EBattSnap.times.ttfSec,
++        gX1EBattTime.empty.seconds, gX1EBattTime.full.seconds,
++        gX1EBattTime.current.avgMa, gX1EBattTime.current.samples,
+         gX1EBattSnap.notificationCount, gX1EBattSnap.notificationAckCount, gX1EBattSnap.invalidInfoCount,
+         gX1EBattSnap.desiredStop, gX1EBattSnap.desiredResume, gX1EBattSnap.limitAckCount,
+         gX1EBattSnap.limitPending ? 1 : 0, gX1EBattSnap.limitHeld ? 1 : 0,
+@@ -3632,6 +3645,19 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
+ static void x1eBattPollStepLocked()
+ {
+     if (!gX1EBattRunning) return;
++    // Expire estimates even if the firmware has stopped replying altogether.
++    const bool woke = __atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0;
++    if (woke) {
++        gX1EBattTime = {};
++        gX1EBattNeedInfo = true;
++        gX1EBattNeedStatus = true;
++        gX1EBattNeedTime = true;
++        gX1EBattNeedLimit = true;
++    }
++    if (woke || gX1EBattTime.expire(mach_absolute_time())) {
++        if (!gX1EBattTime.statusDeadline) gX1EBattSnap.amperageMa = 0;
++        x1eBattPublishServicesLocked();
++    }
+     if (!gX1EGlink.rx.data && gX1EBattSmemMap) {
+         volatile uint8_t *smem = reinterpret_cast<volatile uint8_t *>(gX1EBattSmemMap->getVirtualAddress());
+         auto part = x1e_adsp_survey::findPartition(smem, x1e_adsp_survey::kHostApps, x1e_adsp_survey::kHostAdsp);
+@@ -3654,12 +3680,6 @@ static void x1eBattPollStepLocked()
+     if (gX1EPmicUp && gX1EPmicChan) {
+         gX1EBattPollTicks++;
+         const uint64_t now = mach_absolute_time();
+-        if (__atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0) {
+-            gX1EBattNeedInfo = true;
+-            gX1EBattNeedStatus = true;
+-            gX1EBattNeedTime = true;
+-            gX1EBattNeedLimit = true;
+-        }
+         if (!gX1EBattNotifSent) {
+             x1e_batt::BattNotificationReq req = {
+                 { x1e_batt::kOwnerBattmgr, x1e_batt::kTypeNotify, x1e_batt::kOpReqNotif }, 0u, 0u, 0u, 0u
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_battery_policy.cpp
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: MIT
++// Host tests (ASan/UBSan) for signed battery rate decoding and EMA time estimates.
++#include "X1EBatteryPolicy.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstdint>
++#include <initializer_list>
++
++using namespace x1e_batt_policy;
++
++static int gFailures = 0;
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++        ++gFailures; \
++    } \
++} while (0)
++
++static uint32_t rawNeg(int32_t v)
++{
++    return static_cast<uint32_t>(v);
++}
++
++static void testDecodeRate()
++{
++    // Positive charge current in mAh/mA.
++    RateSample r = decodeRate(1327u, 1u, 8814u, false);
++    CHECK(r.valid && !r.negative && r.milliamps == 1327);
++
++    // Negative discharge sample must stay negative (old code rejected sign bit).
++    r = decodeRate(rawNeg(-3013), 1u, 8814u, true);
++    CHECK(r.valid && r.negative && r.milliamps == -3013);
++
++    // Discharging flag with positive magnitude -> negative.
++    r = decodeRate(1500u, 1u, 8814u, true);
++    CHECK(r.valid && r.negative && r.milliamps == -1500);
++
++    // Signed negative wins even if discharging flag was not set.
++    r = decodeRate(rawNeg(-900), 1u, 8814u, false);
++    CHECK(r.valid && r.negative && r.milliamps == -900);
++
++    // Charging with a negative raw sample stays negative per sign contract.
++    r = decodeRate(rawNeg(-200), 1u, 8814u, false);
++    CHECK(r.valid && r.milliamps == -200);
++
++    // mWh -> mW converted to mA with pack voltage; negative keeps sign.
++    r = decodeRate(26300u, 0u, 8814u, false);
++    CHECK(r.valid && r.milliamps == static_cast<int32_t>((26300ULL * 1000ULL) / 8814ULL));
++    r = decodeRate(rawNeg(-26300), 0u, 8814u, true);
++    CHECK(r.valid && r.negative && r.milliamps == -static_cast<int32_t>((26300ULL * 1000ULL) / 8814ULL));
++
++    // Invalid voltage for mWh conversion is rejected; zero is always zero.
++    r = decodeRate(26300u, 0u, 2999u, false);
++    CHECK(!r.valid && r.milliamps == 0);
++    r = decodeRate(0u, 0u, 2500u, false);
++    CHECK(r.valid && r.milliamps == 0 && !r.negative);
++
++    // Invalid sentinels.
++    r = decodeRate(0xFFFFFFFFu, 1u, 8814u, true);
++    CHECK(!r.valid && r.milliamps == 0);
++    r = decodeRate(0x80000000u, 1u, 8814u, true);
++    CHECK(!r.valid && r.milliamps == 0);
++
++    CHECK(!decodeRate(1100u, 0u, 0xFFFFFFFFu, false).valid);
++    CHECK(!decodeRate(1100u, 0xFFFFFFFFu, 8000u, false).valid);
++    CHECK(decodeRate(rawNeg(-11883), 0u, 8195u, true).milliamps == -1450);
++
++    // Largest positive signed sample converts without overflow.
++    r = decodeRate(0x7FFFFFFFu, 0u, 3000u, false);
++    CHECK(r.valid && r.milliamps == static_cast<int32_t>((0x7FFFFFFFULL * 1000ULL) / 3000ULL));
++}
++
++static void testEstimatorEmaAndJumps()
++{
++    Estimator e;
++    estimatorObserve(e, -1000);
++    CHECK(e.valid && e.avgMa == -1000 && e.samples == 1u);
++    estimatorObserve(e, -2000);
++    CHECK(e.valid && e.avgMa == -1125); // -1000 + (-1000/8)
++    estimatorObserve(e, -3000);
++    CHECK(e.valid && e.avgMa == -1359); // -1125 + (-1875/8 = -234)
++    CHECK(e.samples == 3u);
++
++    // Sign flip resets immediately (no lingering through 0 mA).
++    estimatorObserve(e, 2500);
++    CHECK(e.valid && e.avgMa == 2500 && e.samples == 1u);
++
++    // Zero current invalidates; no stale average / divide-by-zero.
++    estimatorObserve(e, 0);
++    CHECK(!e.valid && e.avgMa == 0 && e.samples == 0u);
++    estimatorReset(e);
++    CHECK(!e.valid && e.samples == 0u);
++}
++
++static void testTimeEstimates()
++{
++    TimeState state;
++    state.observe(-3000, 1, 31, false);
++    Inputs in;
++    in.curCap = 6000u;
++    in.fullCap = 6500u;
++    in.voltageMv = 8500u;
++    Estimate out = computeEstimate(in, state);
++    CHECK(out.tteSec == 7200u && secondsToMinutes(out.tteSec) == 120u);
++    CHECK(secondsToMinutes(out.ttfSec) == kUnknownMinutes);
++
++    // mWh/mW capacity path (voltage included).
++    in.curCap = 50000u;
++    in.fullCap = 55000u;
++    in.powerUnit = 0u;
++    out = computeEstimate(in, state);
++    const uint32_t expectedSec = static_cast<uint32_t>((50000ULL * 3600000ULL) / (3000ULL * 8500ULL));
++    CHECK(out.tteSec == expectedSec);
++    CHECK(secondsToMinutes(out.tteSec) == (expectedSec + 59u) / 60u);
++
++    // Charging fallback uses the capacity delta to full.
++    state.observe(2000, 5, 35, true);
++    in = Inputs{};
++    in.external = true;
++    in.charging = true;
++    in.curCap = 4000u;
++    in.fullCap = 6000u;
++    out = computeEstimate(in, state);
++    CHECK(out.tteSec == kUnknownTime);
++    CHECK(out.ttfSec == 3600u && secondsToMinutes(out.ttfSec) == 60u);
++    in.curCap = 6000u;
++    CHECK(computeEstimate(in, state).ttfSec == 0u);
++    in.curCap = 0xFFFFFFFFu;
++    CHECK(computeEstimate(in, state).ttfSec == kUnknownTime);
++    in.curCap = 4000u;
++    in.fullCap = 0xFFFFFFFFu;
++    CHECK(computeEstimate(in, state).ttfSec == kUnknownTime);
++
++    // Paused by an AC charge limit, then fully charged.
++    state.observe(0, 10, 40, true);
++    in.charging = false;
++    in.fullCap = 6000u;
++    out = computeEstimate(in, state);
++    CHECK(out.tteSec == kUnknownTime && out.ttfSec == kUnknownTime);
++    in.full = true;
++    in.curCap = 6000u;
++    CHECK(computeEstimate(in, state).ttfSec == 0u);
++
++    in = Inputs{};
++    CHECK(computeEstimate(in, state).tteSec == 0u);
++    in.curCap = 3000u;
++    CHECK(computeEstimate(in, state).tteSec == kUnknownTime);
++    CHECK(secondsForCapacity(6000u, 0, 1u, 8500u) == kUnknownTime);
++    CHECK(secondsForCapacity(6000u, -1000, 0u, 2999u) == kUnknownTime);
++    CHECK(secondsForCapacity(6000u, -1000, 0u, 0xFFFFFFFFu) == kUnknownTime);
++    CHECK(secondsForCapacity(0xFFFFFFFFu, -1000, 1u, 8500u) == kUnknownTime);
++    CHECK(secondsForCapacity(4000000000u, -1, 1u, 8500u) == kMaxSeconds);
++    CHECK(secondsToMinutes(kMaxSeconds) == kMaxMinutes);
++    CHECK(secondsToMinutes(0xFFFFFFFEu) == kMaxMinutes);
++}
++
++static void testTimeFreshness()
++{
++    TimeState state;
++    Inputs in;
++    in.curCap = 6000u;
++    in.fullCap = 7000u;
++    state.observe(-3000, 1, 31, false);
++    state.empty.update(1234u, 61);
++    state.full.update(100u, 66);
++    Estimate out = computeEstimate(in, state);
++    CHECK(out.tteSec == 1234u && secondsToMinutes(out.tteSec) == 21u);
++    CHECK(out.ttfSec == kUnknownTime);
++    state.observe(-3000, 26, 56, false);
++    state.observe(-3000, 51, 81, false);
++    CHECK(!state.expire(60));
++    CHECK(state.expire(61));
++    CHECK(state.full.seconds == 100u);
++    CHECK(computeEstimate(in, state).tteSec == 7200u);
++    CHECK(state.expire(66));
++    CHECK(state.full.seconds == kUnknownTime);
++
++    // Unknown and zero replies invalidate a previously good firmware value.
++    for (uint32_t invalid : {0u, kUnknownTime}) {
++        state.empty.update(123u, 130);
++        state.empty.update(invalid, 131);
++        CHECK(computeEstimate(in, state).tteSec == 7200u);
++    }
++
++    // A fresh sample after a long gap must start a new EMA with no old times.
++    state.empty.update(123u, 130);
++    state.observe(-1000, 81, 111, false);
++    CHECK(state.current.avgMa == -1000 && state.current.samples == 1u);
++    CHECK(computeEstimate(in, state).tteSec == 21600u);
++    CHECK(state.expire(111));
++    CHECK(!state.expire(112));
++    CHECK(computeEstimate(in, state).tteSec == kUnknownTime);
++
++    // A source transition clears both raw replies, even with unchanged sign.
++    state.observe(-1000, 120, 150, false);
++    state.empty.update(123u, 180);
++    state.full.update(456u, 180);
++    state.observe(-3000, 125, 155, true);
++    CHECK(state.empty.seconds == kUnknownTime && state.full.seconds == kUnknownTime);
++    CHECK(state.current.avgMa == -3000 && state.current.samples == 1u);
++    in.external = true;
++    in.charging = true;
++    CHECK(computeEstimate(in, state).ttfSec == kUnknownTime);
++    state.full.update(101u, 185);
++    CHECK(computeEstimate(in, state).ttfSec == 101u);
++}
++
++int main()
++{
++    testDecodeRate();
++    testEstimatorEmaAndJumps();
++    testTimeEstimates();
++    testTimeFreshness();
++    if (gFailures) {
++        std::fprintf(stderr, "%d failure(s)\n", gFailures);
++        return 1;
++    }
++    std::printf("battery-policy: ok\n");
++    return 0;
++}
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -1512,9 +1512,10 @@ static void gpuDcvsThread(void *, wait_result_t)
+         if (cBoost > 0 && rtLock == 0 &&
+             (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && sampleBusyPct >= 45u))) {
+             const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), minOpp, effMaxOpp);
+-            if (want < floorOpp)
++            if (want < floorOpp) {
+                 want = floorOpp;
+-            dcvsState.downCount = 0u;
++                dcvsState.downCount = 0u;
++            }
+         }
+         if (inputActive && rtLock == 0) {
+             // Active mouse/trackpad/keyboard interaction: instantly lift to effMaxOpp (1250 MHz) for 90Hz fluidity.
+--- a/tools/stage1-kc/native-gpu/X1EGpuDcvsPolicy.h
++++ b/tools/stage1-kc/native-gpu/X1EGpuDcvsPolicy.h
+@@ -172,9 +172,10 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
+ 
+     if (swapActive) {
+         const uint32_t swapFloor = clampOpp(rawParams.swapFloorOpp, minOpp, maxOpp);
+-        if (want < swapFloor)
++        if (want < swapFloor) {
+             want = swapFloor;
+-        st.downCount = 0u;
++            st.downCount = 0u;
++        }
+         out.swapFloorActive = true;
+     }
+ 
+--- a/tools/stage1-kc/native-gpu/test_gpu_route2.cpp
++++ b/tools/stage1-kc/native-gpu/test_gpu_route2.cpp
+@@ -111,11 +111,65 @@ static void testDcvsPolicyBounds()
+     assert(d12.wantOpp == 12u && d12.locked);
+ }
+ 
++static void testDcvsSwapFloorAllowsDownscaleFromHighOpp()
++{
++    static constexpr uint32_t kMhz[x1e_dcvs::kNumOpps] = {
++        0u, 300u, 390u, 550u, 687u, 744u, 800u, 925u, 1000u, 1100u, 1175u, 1250u, 1375u, 1500u
++    };
++
++    const uint64_t dtNs = 10000000ULL; // 10 ms
++    const x1e_dcvs::X1EDcvsParams params{
++        2u, 11u, 6u, 20u, 6u, 0u,
++        120000000ULL, // 120 ms swap hold
++        80000000ULL,  // 80 ms idle floor
++        50000000ULL   // 50 ms wake boost
++    };
++    x1e_dcvs::X1EDcvsState st{};
++    st.curOpp = 11u; // 1250 MHz
++
++    uint64_t nowNs = 1000000000ULL;
++    // Continuous low-load swaps (5% busy, swap every 10 ms) must scale down to swapFloorOpp (6 = 800 MHz)
++    for (int i = 0; i < 60; ++i) {
++        nowNs += dtNs;
++        const x1e_dcvs::X1EDcvsSample s{nowNs, dtNs, dtNs / 20ULL, 1ULL, true};
++        auto dec = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, params, st, s);
++        assert(dec.swapFloorActive);
++        assert(dec.wantOpp >= params.swapFloorOpp);
++        if (dec.wantOpp != st.curOpp) {
++            st.curOpp = dec.wantOpp;
++            st.downCount = 0u;
++        }
++    }
++    assert(st.curOpp == 6u);
++
++    // Continued low-load swaps must hold at swapFloorOpp (6) without dropping below
++    for (int i = 0; i < 20; ++i) {
++        nowNs += dtNs;
++        const x1e_dcvs::X1EDcvsSample s{nowNs, dtNs, dtNs / 20ULL, 1ULL, true};
++        auto dec = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, params, st, s);
++        assert(dec.swapFloorActive && dec.wantOpp == 6u);
++        st.curOpp = dec.wantOpp;
++    }
++
++    // After swaps stop and GPU stays idle past swapHoldNs + idleFloorNs (250 ms), must drop to minOpp (2)
++    for (int i = 0; i < 25; ++i) {
++        nowNs += dtNs;
++        const x1e_dcvs::X1EDcvsSample s{nowNs, dtNs, 0ULL, 0ULL, false};
++        auto dec = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, params, st, s);
++        if (dec.wantOpp != st.curOpp) {
++            st.curOpp = dec.wantOpp;
++            st.downCount = 0u;
++        }
++    }
++    assert(st.curOpp == params.minOpp);
++}
++
+ int main()
+ {
+     testSpeedBinDecode();
+     testTlbBatchQueue();
+     testDcvsPolicyBounds();
++    testDcvsSwapFloorAllowsDownscaleFromHighOpp();
+     std::printf("test_gpu_route2: ALL_PASSED\n");
+     return 0;
+ }
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbPoll.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++// These DWC3 hosts deliver interrupts by polling. Four short sleeps
++// after a confirmed IR1 completion keep the receive queue replenished.
++// Idle, unconfigured, or stopping controllers keep the 1 ms cadence.
++namespace usbPoll
++{
++constexpr unsigned kActiveUs = 250u;
++struct Window {
++    unsigned remaining = 0;
++    void rest(bool eligible, bool deliveredPendingIo)
++    {
++        if (eligible) {
++            if (deliveredPendingIo)
++                remaining = 4;
++            if (remaining) {
++                --remaining;
++                // Private event, no lock held. Do not busy-wait.
++                if (assert_wait_timeout(static_cast<event_t>(this), THREAD_UNINT, kActiveUs, NSEC_PER_USEC) ==
++                        THREAD_WAITING &&
++                    thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT)
++                    return;
++            }
++        }
++        remaining = 0;
++        IOSleep(1);
++    }
++};
++} // namespace usbPoll
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbRx.h
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// The X1E 1.91 host firmware forces programmable receive thresholds.
++// On affected controllers long SuperSpeed bulk IN completes just 3 KiB
++// per 125 us. Use the hardware policy prior to host configuration.
++// No change to device descriptors, transmit policy or USB4 ownership.
++namespace usbRx
++{
++constexpr uint32_t oldRx = 0x04f30000u;
++// DWC_usb31 asynchronous receive threshold selection. Change only
++// PKTCNTSEL versus the original handoff. Preserve both numeric fields.
++constexpr uint32_t newRx = oldRx & ~(1u << 26);
++static_assert((oldRx ^ newRx) == 0x04000000u);
++struct Trace {
++    uint32_t state, snps, cmd, sts, p1, p2, pre, post, live, version, kind, guctl1, guctl2, cold, guard;
++};
++static Trace traces[2]{};
++inline Trace *lookup(unsigned bus, uint64_t phys)
++{
++    if (bus == 2u && phys == 0x0a600000ULL)
++        return &traces[0];
++    if (bus == 3u && phys == 0x0a800000ULL)
++        return &traces[1];
++    return nullptr;
++}
++inline bool idle(uint32_t sc)
++{
++    // powered, RxDetect, neither attached nor enabled, no reset, change or fault
++    return (sc & 0x80fe03ffu) == 0x2a0u;
++}
++// Cold host initialization only. Never stop or reset a controller for this.
++// A cable can be present at hardware reset. Check the absence of an xHC
++// configuration independently of the PHY link. No DMA address is followed
++// or logged. Nonzero slot, ring or DCBAA state disqualifies this path.
++template <class Read> unsigned unconfigured(Read read)
++{
++    if (read(0x58u) != 0u)
++        return 1; // CONFIG
++    if (read(0x34u) != 0u)
++        return 2; // DNCTRL
++    if (read(0x38u) != 0u || read(0x3cu) != 0u)
++        return 3; // CRCR
++    if (read(0x50u) != 0u || read(0x54u) != 0u)
++        return 4; // DCBAAP
++    return 0;
++}
++inline bool coldPair(uint32_t hs, uint32_t ss)
++{
++    // Observed Yoga 7x firmware handoff. Neither root port enabled. The HS
++    // side is waiting for initial reset and SS is Inactive (no CCS).
++    // Only observe the already latched CSC/PLC. Never clear or ACK them.
++    return hs == 0x020206e1u && ss == 0x024002c0u;
++}
++template <class Read, class Write>
++unsigned attempt(Trace &o, unsigned bus, uint64_t phys, unsigned sid, uint32_t cap, uint32_t hcs, Read read,
++                 Write write, bool cold = false)
++{
++    o.cold = cold ? 1u : 0u;
++    if (!lookup(bus, phys) || sid != (bus == 2u ? 0x1420u : 0x1460u))
++        return 1;
++    o.snps = read(0xc120u);
++    if (o.snps != 0x33313130u || (cap & 0xffff00ffu) != 0x01100020u || (hcs & 0xff0000ffu) != 0x02000040u ||
++        ((read(0xc110u) >> 12) & 3u) != 1u)
++        return 2;
++    o.version = read(0xc1a0u);
++    o.kind = read(0xc1a4u);
++    o.guctl1 = read(0xc11cu);
++    o.guctl2 = read(0xc19cu);
++    if (o.version == UINT32_MAX || o.kind == UINT32_MAX || o.guctl1 == UINT32_MAX || o.guctl2 == UINT32_MAX)
++        return 9;
++    o.cmd = read(0x20u);
++    o.sts = read(0x24u);
++    o.p1 = read(0x420u);
++    o.p2 = read(0x430u);
++    o.pre = read(0xc10cu);
++    if (o.cmd != 0u || (o.sts != 1u && o.sts != 0x11u))
++        return 3;
++    {
++        o.guard = unconfigured(read);
++        if (o.guard != 0u)
++            return 10;
++        if (cold && (!coldPair(o.p1, o.p2) || o.sts != 0x11u))
++            return 11;
++        if (o.version != 0x3139312au || o.kind != 0x736f3033u || o.guctl1 != 0x81601808u || o.guctl2 != 0u)
++            return 13;
++        if (read(0xc1a0u) != o.version || read(0xc1a4u) != o.kind || read(0xc11cu) != o.guctl1 ||
++            read(0xc19cu) != o.guctl2)
++            return 14;
++    }
++    if (!cold && (!idle(o.p1) || !idle(o.p2)))
++        return 4;
++    if (o.pre != oldRx || read(0xc100u) != 0x2222000eu || read(0xc140u) != 0x4020400au ||
++        read(0xc15cu) != 0x0da00d86u)
++        return 5;
++    if ((o.guard = unconfigured(read)) != 0u || read(0xc120u) != o.snps || read(0x00u) != cap ||
++        read(0x04u) != hcs || ((read(0xc110u) >> 12) & 3u) != 1u || read(0xc100u) != 0x2222000eu ||
++        read(0xc140u) != 0x4020400au || read(0xc15cu) != 0x0da00d86u)
++        return 12;
++    if (read(0xc10cu) != o.pre || read(0x420u) != o.p1 || read(0x430u) != o.p2 || read(0x20u) != o.cmd ||
++        read(0x24u) != o.sts)
++        return 6;
++    write(0xc10cu, newRx);
++    o.post = read(0xc10cu);
++    if (o.post != newRx || read(0xc10cu) != newRx)
++        return 7;
++    return 8;
++}
++} // namespace usbRx
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -8,7 +8,7 @@
+ //      register state, halts any UEFI-running xHCI cleanly, and publishes an
+ //      X1EUsbXhciNub for each live Host-mode controller.
+ //   2. X1EUsbXhciNub provides the 32 KiB xHCI MMIO window (deviceMemory[0]) and a
+-//      polled-interrupt source (1 ms kernel thread calling the registered primary
++//      polled-interrupt source (adaptive kernel thread calling the registered primary
+ //      handler with interrupts disabled) so AppleUSBXHCI runs without needing GIC
+ //      SPI routing first.
+ //   3. X1EUsbXhci subclasses AppleUSBXHCI with zero added fields and 3 virtual
+@@ -55,6 +55,9 @@ void xnuPhysWriteWord(uint64_t paddr, uint32_t data) __asm("_ml_phys_write_word_
+ void xnuPhysWriteDouble(uint64_t paddr, uint64_t data) __asm("_ml_phys_write_double_64");
+ }
+ 
++#include "X1EUsbRx.h"
++#include "X1EUsbPoll.h"
++
+ namespace {
+ 
+ struct X1EDwc3Desc {
+@@ -822,8 +825,11 @@ void X1EUsbXhciNub::pollLoop()
+     IOMemoryMap *map = nullptr;
+     volatile uint32_t *base = nullptr;
+     uint32_t rtsOff = 0;
++    auto *rx = usbRx::lookup(fBusNum, fPhys);
++    bool observeRx = rx && __atomic_load_n(&rx->state, __ATOMIC_ACQUIRE) == 8u;
+     if (fPhys) {
+-        if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fPhys, kXhciWindowBytes, kIODirectionInOut)) {
++        if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fPhys,
++                observeRx ? kDwc3ProbeBytes : kXhciWindowBytes, kIODirectionInOut)) {
+             map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+             md->release();
+             if (map) {
+@@ -833,7 +839,11 @@ void X1EUsbXhciNub::pollLoop()
+         }
+     }
+ 
++    usbPoll::Window pollWindow{};
++    const bool pollCapable = rx && base && rtsOff >= 0x20u &&
++                             rtsOff <= kXhciWindowBytes - 0x80u;
+     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
++        bool deliveredPendingIo = false;
+         if (fUseCamVirt && base && __atomic_load_n(&gCamVirtActive, __ATOMIC_ACQUIRE) && gCamVirtLock && gCamVirt) {
+             x1e_usb_virt::MmioOps mmio = makeCamVirtMmio(base);
+             x1e_usb_virt::PhysOps phys = makeCamVirtPhys();
+@@ -875,11 +885,18 @@ void X1EUsbXhciNub::pollLoop()
+         for (int s = 0; s < 3; s++) {
+             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
+                 bool fire = true;
+-                if (base && rtsOff >= 0x20u) {
++                bool pendingIo = false;
++                if (base && rtsOff >= 0x20u && rtsOff <= kXhciWindowBytes - 0x80u) {
+                     uint32_t irBase = rtsOff + 0x20u + static_cast<uint32_t>(s) * 0x20u;
+                     uint32_t iman = mmioRead32(base, irBase + 0x00u);
+                     uint32_t erdpLo = mmioRead32(base, irBase + 0x18u);
+                     if ((iman & 1u) || (erdpLo & 8u)) {
++                        if (observeRx && s == 1 && (mmioRead32(base, 0x20u) & 1u) &&
++                            !(mmioRead32(base, 0x24u) & 1u)) {
++                            __atomic_store_n(&rx->live, mmioRead32(base, 0xc10cu), __ATOMIC_RELEASE);
++                            observeRx = false;
++                        }
++                        pendingIo = (s == 1) && (iman & 1u);
+                         if (iman & 1u)
+                             mmioWrite32(base, irBase + 0x00u, iman | 1u); // W1C IMAN.IP before MSI delivery
+                         fire = true;
+@@ -895,6 +912,7 @@ void X1EUsbXhciNub::pollLoop()
+                         boolean_t prev = ml_set_interrupts_enabled(FALSE);
+                         fn(tgt, ref, this, s);
+                         ml_set_interrupts_enabled(prev);
++                        if (pendingIo) deliveredPendingIo = true;
+                     }
+                     if (s == 2 && tgt &&
+                         __atomic_exchange_n(&gCamIsoNeedSignal, 0u, __ATOMIC_ACQ_REL)) {
+@@ -908,7 +926,12 @@ void X1EUsbXhciNub::pollLoop()
+                 }
+             }
+         }
+-        IOSleep(1);
++        const bool eligible = pollCapable &&
++            __atomic_load_n(&rx->state, __ATOMIC_ACQUIRE) == 8u &&
++            __atomic_load_n(&rx->live, __ATOMIC_ACQUIRE) == usbRx::newRx &&
++            __atomic_load_n(&fIrq[1].enabled, __ATOMIC_ACQUIRE) &&
++            !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
++        pollWindow.rest(eligible, deliveredPendingIo);
+     }
+ 
+     if (map)
+@@ -2116,11 +2139,40 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+     }
+ }
+ 
++static int x1eUsbRxStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char text[768];
++    size_t off = 0;
++    for (unsigned i = 0; i < 2; ++i) {
++        const auto &r = usbRx::traces[i];
++        const unsigned state = __atomic_load_n(&r.state, __ATOMIC_ACQUIRE);
++        if (!state || state == 99u)
++            continue;
++        int n = snprintf(text + off, sizeof(text) - off,
++                         "b%u state=%u snps=%x cmd=%x sts=%x p1=%x p2=%x pre=%x post=%x live=%x ver=%x/%x "
++                         "ctl=%x/%x cold=%u guard=%u active_us=250\n",
++                         i + 2u, state, r.snps, r.cmd, r.sts, r.p1, r.p2, r.pre, r.post,
++                         __atomic_load_n(&r.live, __ATOMIC_ACQUIRE), r.version, r.kind, r.guctl1, r.guctl2,
++                         r.cold, r.guard);
++        if (n < 0 || size_t(n) >= sizeof(text) - off)
++            return ENOMEM;
++        off += size_t(n);
++    }
++    text[off] = 0;
++    return SYSCTL_OUT(req, text, off + 1u);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++                  x1eUsbRxStatus, "A", "X1E DWC3 host receive policy at initialization");
++
+ bool X1EUsbManager::start(IOService *provider)
+ {
+     if (!IOService::start(provider))
+         return false;
+ 
++    static uint32_t rxRegistered = 0;
++    if (!__atomic_exchange_n(&rxRegistered, 1u, __ATOMIC_ACQ_REL))
++        sysctl_register_oid(&sysctl__debug_x1e_usb_rx);
++
+     uint32_t enableHost = 1;
+     uint32_t enableCamVirt = 1;
+     uint32_t touchMode = 0;
+@@ -2248,6 +2300,20 @@ bool X1EUsbManager::start(IOService *provider)
+                          (prtCapDir == 1u || prtCapDir == 3u);
+ 
+         if (validHost && enableHost) {
++            // Never stop a running host for this quirk. Run once before the
++            // SMMU handoff, device publication or any AppleUSBXHCI traffic.
++            static_assert(0xc1a4u + 4u <= kDwc3ProbeBytes);
++            auto *rx = usbRx::lookup(desc.busNum, desc.phys);
++            if (rx && !excluded && usbcmd == 0u && (usbsts == 1u || usbsts == 0x11u) && prtCapDir == 1u) {
++                unsigned empty = 0;
++                if (__atomic_compare_exchange_n(&rx->state, &empty, 99u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                    const unsigned result = usbRx::attempt(
++                        *rx, desc.busNum, desc.phys, desc.smmuSid, capVer, hcs1,
++                        [&](uint32_t off) { return mmioRead32(base, off); },
++                        [&](uint32_t off, uint32_t v) { mmioWrite32(base, off, v); }, hasConnectedPort);
++                    __atomic_store_n(&rx->state, result, __ATOMIC_RELEASE);
++                }
++            }
+             // Apply X1E80100 DT quirks: force Host mode if OTG, disable clock gating (DSBLCLKGTNG),
+             // disable U2/U3 SUSPHY & ENBLSLPM, and enable GUCTL.HSTINAUTORETRY (bit 14).
+             uint32_t newGctl = (gctl & ~(3u << 12)) | (1u << 12) | 1u;
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_usb_poll.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdint>
++using event_t = void *;
++enum {
++    THREAD_WAITING = 2,
++    THREAD_TIMED_OUT = 3,
++    THREAD_UNINT = 1,
++    THREAD_CONTINUE_NULL = 0,
++    NSEC_PER_USEC = 1000
++};
++int rc = 2, ret = 3, slow = 0, fast = 0, block = 0;
++unsigned delay;
++void IOSleep(int n)
++{
++    assert(n == 1);
++    slow++;
++}
++int assert_wait_timeout(event_t t, int mode, unsigned us, int unit)
++{
++    assert(t && mode == 1 && unit == 1000);
++    delay = us;
++    ++fast;
++    return rc;
++}
++int thread_block(int arg)
++{
++    assert(arg == 0);
++    block++;
++    return ret;
++}
++#include "X1EUsbPoll.h"
++
++int main()
++{
++    for (unsigned scenario = 0; scenario < (1u << 16); scenario++) {
++        usbPoll::Window w{};
++        unsigned reference = 0;
++        for (unsigned k = 0; k < 8; k++) {
++            bool eligible = scenario & (1u << (2 * k)), event = scenario & (2u << (2 * k));
++            if (!eligible)
++                reference = 0;
++            else if (event)
++                reference = 4;
++            auto prior = fast;
++            auto legacy = slow;
++            w.rest(eligible, event);
++            if (reference) {
++                --reference;
++                assert(fast == prior + 1 && slow == legacy && delay == 250u);
++            } else
++                assert(slow == legacy + 1 && fast == prior);
++            assert(w.remaining == reference);
++        }
++        for (unsigned i = 0; i < 5; i++)
++            w.rest(true, false);
++        assert(w.remaining == 0);
++    }
++    usbPoll::Window w{};
++    int old = slow;
++    rc = 0;
++    w.rest(true, true);
++    assert(w.remaining == 0 && slow == old + 1);
++    rc = 2;
++    ret = 0;
++    w.rest(true, true);
++    assert(w.remaining == 0 && slow == old + 2);
++}
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_usb_rx.cpp
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "X1EUsbRx.h"
++static void check(unsigned bus = 2, unsigned phys = 0x0a600000u, unsigned sid = 0x1420,
++                  unsigned cap = 0x01100020, unsigned hcs = 0x02000040, unsigned bad = 0, unsigned onRead = 0,
++                  unsigned val = 0, int expected = 8)
++{
++    unsigned rx = usbRx::oldRx, writes = 0, reads = 0;
++    auto rd = [&](unsigned off) -> unsigned {
++        if (off == bad && ++reads == onRead)
++            return val;
++        switch (off) {
++        case 0xc1a0:
++            return 0x3139312a;
++        case 0xc1a4:
++            return 0x736f3033;
++        case 0xc11c:
++            return 0x81601808;
++        case 0xc19c:
++            return 0;
++        case 0x34:
++        case 0x38:
++        case 0x3c:
++        case 0x50:
++        case 0x54:
++        case 0x58:
++            return 0;
++        case 0x00:
++            return cap;
++        case 0x04:
++            return hcs;
++        case 0xc120:
++            return 0x33313130;
++        case 0xc110:
++            return 0x101005;
++        case 0x20:
++            return 0;
++        case 0x24:
++            return 1;
++        case 0x420:
++        case 0x430:
++            return 0x20002a0;
++        case 0xc10c:
++            return rx;
++        case 0xc100:
++            return 0x2222000e;
++        case 0xc140:
++            return 0x4020400a;
++        case 0xc15c:
++            return 0x0da00d86;
++        default:
++            assert(false);
++            return 0;
++        }
++    };
++    auto wr = [&](unsigned off, unsigned v) {
++        assert(!writes++ && off == 0xc10c && v == 0x00f30000 && (v ^ rx) == 0x04000000);
++        rx = v;
++    };
++    usbRx::Trace tr{};
++    auto rc = usbRx::attempt(tr, bus, phys, sid, cap, hcs, rd, wr);
++    assert(rc == unsigned(expected));
++    assert(writes == unsigned(expected == 8 || expected == 7));
++}
++int main()
++{
++    check();
++    check(3, 0xa800000, 0x1460);
++    check(3, 0xa800000, 0x1420, 0x1100020, 0x2000040, 0, 0, 0, 1);
++    check(3, 0xa600000, 0x1460, 0x1100020, 0x2000040, 0, 0, 0, 1);
++    check(2, 0xa800000, 0x1420, 0x1100020, 0x2000040, 0, 0, 0, 1);
++    assert(usbRx::lookup(2, 0xa600000) != usbRx::lookup(3, 0xa800000));
++    assert(!usbRx::lookup(1, 0xa000000));
++    check(1, 0xa000000, 0x14a0, 0x1100020, 0x2000040, 0, 0, 0, 1);
++    auto inj = [](unsigned off, unsigned at, unsigned data, int expected) {
++        check(2, 0xa600000, 0x1420, 0x1100020, 0x2000040, off, at, data, expected);
++    };
++    inj(0xc1a0, 1, ~0u, 9);
++    inj(0xc1a4, 1, ~0u, 9);
++    inj(0xc11c, 1, ~0u, 9);
++    inj(0xc19c, 1, ~0u, 9);
++    inj(0xc120, 1, 0x33321100, 2);
++    inj(0xc110, 1, 0x2000, 2);
++    inj(0x20, 1, 1, 3);
++    inj(0x24, 1, 0, 3);
++    for (unsigned off = 0x420; off <= 0x430; off += 16) {
++        for (unsigned sc = 0; sc < 1024; sc++)
++            if (sc != 0x2a0)
++                inj(off, 1, sc, 4);
++        for (unsigned i = 17; i <= 23; i++)
++            inj(off, 1, (1u << i) | 0x2a0, 4);
++        inj(off, 2, 0xe001203, 6);
++    }
++    inj(0xc10c, 1, 0x00f30000, 5);
++    inj(0xc100, 1, ~0u, 5);
++    inj(0xc140, 1, ~0u, 5);
++    inj(0xc15c, 1, ~0u, 5);
++    inj(0xc10c, 2, 0, 6);
++    inj(0x20, 2, 1, 6);
++    inj(0x24, 2, 0, 6);
++    inj(0xc10c, 3, 0x04f30000, 7);
++    inj(0xc10c, 4, 0xffffffff, 7);
++    puts("PASS exact P0 one write, 2046 non-idle low fields, change bits, wrong bus/identity, halt, drift "
++         "and failed readbacks");
++
++    auto cold = [](unsigned bad, unsigned at, unsigned data, bool expected, unsigned hs = 0x20206e1,
++                   unsigned ss = 0x24002c0) {
++        unsigned rx = usbRx::oldRx, writes = 0, reads = 0;
++        auto rd = [&](unsigned off) -> unsigned {
++            if (off == bad && ++reads == at)
++                return data;
++            switch (off) {
++            case 0x00:
++                return 0x1100020;
++            case 0x04:
++                return 0x2000040;
++            case 0x34:
++            case 0x38:
++            case 0x3c:
++            case 0x50:
++            case 0x54:
++            case 0x58:
++                return 0;
++            case 0xc1a0:
++                return 0x3139312a;
++            case 0xc1a4:
++                return 0x736f3033;
++            case 0xc11c:
++                return 0x81601808;
++            case 0xc19c:
++                return 0;
++            case 0xc120:
++                return 0x33313130;
++            case 0xc110:
++                return 0x101005;
++            case 0x20:
++                return 0;
++            case 0x24:
++                return 0x11;
++            case 0x420:
++                return hs;
++            case 0x430:
++                return ss;
++            case 0xc10c:
++                return rx;
++            case 0xc100:
++                return 0x2222000e;
++            case 0xc140:
++                return 0x4020400a;
++            case 0xc15c:
++                return 0x0da00d86;
++            default:
++                assert(false);
++                return ~0u;
++            }
++        };
++        auto wr = [&](unsigned off, unsigned v) {
++            assert(!writes++ && off == 0xc10c && v == 0x00f30000);
++            rx = v;
++        };
++        usbRx::Trace t{};
++        unsigned rc = usbRx::attempt(t, 2, 0xa600000, 0x1420, 0x1100020, 0x2000040, rd, wr, true);
++        assert((rc == 8) == expected && writes == unsigned(expected));
++        assert(t.cold == 1);
++    };
++    cold(~0u, 0, 0, true);
++    cold(~0u, 0, 0, false, 0xe000e03, 0xe001203);
++    unsigned ids[] = {0xc1a0, 0xc1a4, 0xc11c, 0xc19c};
++    for (auto id : ids)
++        for (unsigned j = 1; j <= 2; j++)
++            cold(id, j, 1, false);
++    cold(0x24, 1, 1, false);
++    unsigned offsets[] = {0x34, 0x38, 0x3c, 0x50, 0x54, 0x58};
++    for (auto off : offsets)
++        for (unsigned a = 1; a < 3; a++)
++            for (unsigned bit = 0; bit < 32; bit++)
++                cold(off, a, 1u << bit, false);
++    unsigned stable[] = {0x20, 0x24, 0x420, 0x430, 0xc100, 0xc110, 0xc120, 0xc140, 0xc15c, 0xc10c};
++    for (auto off : stable)
++        for (unsigned a = 1; a < 3; a++)
++            cold(off, a, ~0u, false);
++    cold(0, 1, ~0u, false);
++    cold(4, 1, ~0u, false);
++    for (unsigned bit = 0; bit < 32; bit++) {
++        unsigned b = 1u << bit;
++        bool legal = false;
++        cold(0x420, 1, 0x20206e1 ^ b, false);
++        cold(0x430, 2, 0x24002c0 ^ b, false);
++        cold(~0u, 0, 0, legal, 0x20206e1 ^ b, 0x24002c0);
++        cold(~0u, 0, 0, legal, 0x20206e1, 0x24002c0 ^ b);
++    }
++    for (auto off : offsets)
++        for (unsigned a = 1; a < 3; a++)
++            for (unsigned bit = 0; bit < 32; bit++)
++                check(3, 0xa800000, 0x1460, 0x1100020, 0x2000040, off, a, 1u << bit, a == 1 ? 10 : 12);
++    puts("PASS separate P0/P1, rejected wrong controller and SID, 384 extra P1 queue mutations");
++    puts("PASS pre-attach: disabled pair only, 8 IP/config mutations, 384 slot/queue changes, 22 invalid "
++         "signatures/status, 128 port and drift checks");
++}
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/WifiScanCacheNotify.h
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// WifiScanCacheNotify: host-testable policy for posting APPLE80211_M_SCAN_CACHE_UPDATED (15 / 0x0f)
++// after scan completion so CoreWiFi (CWFEventTypeScanCacheUpdated) and legacy CoreWLAN clients such
++// as locationd (CWScanCacheDidUpdateNotification) consume newly scanned networks.
++//
++// Delay rationale: after kEvScanDone (10) fires, airportd fetches each kScanResult record and
++// commits it to its daemon scan cache (~1-3 ms). Waiting 50 ms ensures cachedTrimmedScanResults
++// observes the committed batch and coalesces back-to-back scan completions into one notification.
++#ifndef X1E_WIFI_SCAN_CACHE_NOTIFY_H
++#define X1E_WIFI_SCAN_CACHE_NOTIFY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define X1E_A80211_EV_SCAN_CACHE_UPDATED 15u
++#define X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS 50u
++
++struct x1e_wifi_scan_cache_notify_state {
++    bool pending;
++    uint64_t fire_at_ms;
++    uint64_t scheduled_count;
++    uint64_t coalesced_count;
++    uint64_t cancelled_count;
++    uint64_t emitted_count;
++};
++
++static inline void x1e_wifi_scan_cache_notify_init(struct x1e_wifi_scan_cache_notify_state *st)
++{
++    st->pending = false;
++    st->fire_at_ms = 0;
++    st->scheduled_count = 0;
++    st->coalesced_count = 0;
++    st->cancelled_count = 0;
++    st->emitted_count = 0;
++}
++
++// Decide whether to arm/re-arm the delayed APPLE80211_M_SCAN_CACHE_UPDATED notification.
++// Synchronous cached reads (kScanTypeCached) never schedule a notification to avoid feedback loops.
++static inline bool x1e_wifi_scan_cache_notify_on_scan_done(struct x1e_wifi_scan_cache_notify_state *st,
++                                                           bool power_on,
++                                                           bool is_cached_sync_read,
++                                                           uint64_t now_ms,
++                                                           uint32_t *out_delay_ms)
++{
++    if (!power_on || is_cached_sync_read)
++        return false;
++    if (st->pending && now_ms < st->fire_at_ms)
++        st->coalesced_count++;
++    else
++        st->scheduled_count++;
++    st->pending = true;
++    st->fire_at_ms = now_ms + X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
++    if (out_delay_ms)
++        *out_delay_ms = X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
++    return true;
++}
++
++// Cancel any pending notification when the radio powers down.
++static inline bool x1e_wifi_scan_cache_notify_on_power_off(struct x1e_wifi_scan_cache_notify_state *st)
++{
++    if (!st->pending)
++        return false;
++    st->pending = false;
++    st->fire_at_ms = 0;
++    st->cancelled_count++;
++    return true;
++}
++
++// Consume a fired timer callback; re-check power_on so a race with power-off emits nothing.
++static inline bool x1e_wifi_scan_cache_notify_on_fire(struct x1e_wifi_scan_cache_notify_state *st,
++                                                      bool power_on)
++{
++    st->pending = false;
++    st->fire_at_ms = 0;
++    if (!power_on)
++        return false;
++    st->emitted_count++;
++    return true;
++}
++
++#endif
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -40,6 +40,7 @@ extern "C" {
+ #include "WifiScan.h"
+ #include "WifiScanResult.h"
+ #include "WifiScanPolicy.h"
++#include "WifiScanCacheNotify.h"
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
+ 
+@@ -74,7 +75,7 @@ enum {
+ };
+ enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
+ enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
+-       kEvDriverAvailable = 55 };
++       kEvScanCacheUpdated = X1E_A80211_EV_SCAN_CACHE_UPDATED, kEvDriverAvailable = 55 };
+ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+ 
+ // The association-done event: ten 52-byte AP records, then the result at 0x214 and its validity at 0x218.
+@@ -151,6 +152,9 @@ unsigned gScanCursor, gScanning, gResultsShown;
+ sheng_wifi_air gAir;
+ uint64_t gLinkUpMs;
+ thread_call_t gCachedScan;
++thread_call_t gScanCacheEv;
++IOSimpleLock *gScanCacheLock;
++x1e_wifi_scan_cache_notify_state gScanCacheNotify;
+ uint32_t gLogged[256 / 32];
+ unsigned gRequests;
+ 
+@@ -237,7 +241,7 @@ int post_event(uint32_t code, const void *payload, size_t length)
+     msg.dv[1].data_length = static_cast<uint32_t>(length);
+     msg.dv[1].data_ptr = const_cast<void *>(payload);
+     const int error = x1e_kev_post(&msg);
+-    if (code != kEvScanDone || error)
++    if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error)
+         log("a80211: event %u (%u bytes) -> %d\n", code, static_cast<unsigned>(length), error);
+     return error;
+ }
+@@ -331,11 +335,64 @@ void visible_status(nw_wifi_status &st)
+     }
+ }
+ 
++void scan_cache_updated_cb(thread_call_param_t, thread_call_param_t)
++{
++    bool emit = false;
++    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
++    if (gScanCacheLock) {
++        IOSimpleLockLock(gScanCacheLock);
++        emit = x1e_wifi_scan_cache_notify_on_fire(&gScanCacheNotify, power_on);
++        IOSimpleLockUnlock(gScanCacheLock);
++    } else {
++        emit = power_on;
++    }
++    if (emit)
++        post_event(kEvScanCacheUpdated, nullptr, 0);
++}
++
++void schedule_scan_cache_updated()
++{
++    if (!gScanCacheEv)
++        return;
++    uint32_t delay_ms = 0;
++    bool arm = false;
++    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
++    const uint64_t now = continuous_ms();
++    if (gScanCacheLock) {
++        IOSimpleLockLock(gScanCacheLock);
++        arm = x1e_wifi_scan_cache_notify_on_scan_done(&gScanCacheNotify, power_on, false, now, &delay_ms);
++        IOSimpleLockUnlock(gScanCacheLock);
++    } else if (power_on) {
++        arm = true;
++        delay_ms = X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
++    }
++    if (arm) {
++        uint64_t at;
++        clock_interval_to_deadline(delay_ms, kMillisecondScale, &at);
++        thread_call_enter_delayed(gScanCacheEv, at);
++    }
++}
++
++void cancel_scan_cache_updated()
++{
++    bool cancel = false;
++    if (gScanCacheLock) {
++        IOSimpleLockLock(gScanCacheLock);
++        cancel = x1e_wifi_scan_cache_notify_on_power_off(&gScanCacheNotify);
++        IOSimpleLockUnlock(gScanCacheLock);
++    } else {
++        cancel = true;
++    }
++    if (cancel && gScanCacheEv)
++        thread_call_cancel(gScanCacheEv);
++}
++
+ void cached_scan_done(thread_call_param_t, thread_call_param_t)
+ {
+     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+     gScanCursor = 0;
+     post_event(kEvScanDone, nullptr, 0);
++    schedule_scan_cache_updated();
+ }
+ 
+ // ---- Apple80211 structures
+@@ -930,6 +987,7 @@ int apple80211(bool set, apple80211req &rq)
+                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+                 nw_wifi_disconnect();
+                 post_link_down(false, 0);
++                cancel_scan_cache_updated();
+                 log("a80211: radio off (%s)\n", board ? "the board's join pauses until power on" : "no board join");
+             } else {
+                 gLinkSuppressed = false;
+@@ -1157,6 +1215,9 @@ extern "C" void x1e_a80211_init(void)
+ {
+     gRing = static_cast<char *>(IOMallocData(kRingBytes));
+     gRingLock = IOSimpleLockAlloc();
++    x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
++    gScanCacheLock = IOSimpleLockAlloc();
++    gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
+     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
+     log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
+@@ -1209,6 +1270,7 @@ extern "C" void x1e_a80211_scan_done(void)
+     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+     gScanCursor = 0;
+     post_event(kEvScanDone, nullptr, 0);
++    schedule_scan_cache_updated();
+ }
+ 
+ extern "C" void x1e_a80211_connect_done(int result)
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -1461,6 +1461,10 @@ void worker(void *, wait_result_t)
+         }
+         nw_wifi_status st;
+         nw_wifi_status_get(&st);
++        // Recheck on the existing stats tick so enabling en0 again or a
++        // delayed ifnet attachment cannot leave the last OFF value stuck.
++        if ((st.state != lastState || now >= nextStats) && gEthAttached && gEth.quality)
++            gEth.quality(st.state == NW_STA_UP, st.signal_dbm);
+         if (st.state != lastState) {
+             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
+             lastState = st.state;
+--- a/tools/stage1-kc/native-wifi/X1EWifiEthernet.h
++++ b/tools/stage1-kc/native-wifi/X1EWifiEthernet.h
+@@ -39,6 +39,7 @@ struct X1EWifiEthernetOps {
+     void (*inputFlush)(void);                            // end of a receive batch
+     void (*link)(int up);                                // 802.1X port authorized (1) / link gone (0)
+     void (*address)(const uint8_t mac[6]);               // the radio's address; en0 takes it over
++    void (*quality)(bool stationUp, int dbm);             // from the worker, never from a BSD ioctl
+ };
+ 
+ struct X1EAwdlEthernetOps {
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiQuality.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++// XNU bsd/net/if_private.h IFNET_LQM_THRESH_* buckets. RSSI cutoffs are
++// estimates. A quiet, associated station with no RSSI sample is not OFF.
++// Never infer ABORT from signal alone: it would forcibly close TCP sockets.
++inline constexpr int x1eWifiQuality(bool enabled, bool authorized, bool stationUp, int dbm)
++{
++    if (!enabled || !authorized || !stationUp)
++        return -2; // OFF
++    if (dbm >= 0 || dbm <= -127)
++        return -1; // UNKNOWN
++    return dbm >= -72 ? 100 : dbm >= -82 ? 50 : 20;
++}
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_quality.cpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "X1EWifiQuality.h"
++#include <cassert>
++#include <cstdio>
++
++int main()
++{
++    unsigned count = 0;
++    for (unsigned flags = 0; flags < 8; ++flags) {
++        for (int dbm = -128; dbm < 128; ++dbm) {
++            int metric = x1eWifiQuality(flags & 1, flags & 2, flags & 4, dbm);
++            if (flags != 7)
++                assert(metric == -2);
++            else if (dbm <= -127 || dbm >= 0)
++                assert(metric == -1);
++            else {
++                assert(metric == 20 || metric == 50 || metric == 100);
++                assert(metric >= x1eWifiQuality(true, true, true, dbm - 1));
++            }
++            ++count;
++        }
++    }
++    assert(x1eWifiQuality(true, true, true, -72) == 100);
++    assert(x1eWifiQuality(true, true, true, -73) == 50);
++    assert(x1eWifiQuality(true, true, true, -82) == 50);
++    assert(x1eWifiQuality(true, true, true, -83) == 20);
++    printf("PASS %u link state and signal combinations, plus RSSI boundaries\n", count);
++}
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_scan_cache_notify.cpp
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "WifiScanCacheNotify.h"
++
++#include <cassert>
++#include <cstdio>
++
++static void testConstants()
++{
++    static_assert(X1E_A80211_EV_SCAN_CACHE_UPDATED == 15u, "APPLE80211_M_SCAN_CACHE_UPDATED is 0x0f");
++    static_assert(X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS == 50u, "50 ms coalesce delay");
++}
++
++static void testNormalScanSchedulesAndFires()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 0;
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 1000, &delay));
++    assert(delay == 50u);
++    assert(st.pending);
++    assert(st.fire_at_ms == 1050);
++    assert(st.scheduled_count == 1);
++    assert(st.coalesced_count == 0);
++
++    assert(x1e_wifi_scan_cache_notify_on_fire(&st, true));
++    assert(!st.pending);
++    assert(st.emitted_count == 1);
++}
++
++static void testBackToBackScansCoalesce()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 0;
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 2000, &delay));
++    assert(st.scheduled_count == 1);
++    assert(st.coalesced_count == 0);
++
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 2020, &delay));
++    assert(delay == 50u);
++    assert(st.scheduled_count == 1);
++    assert(st.coalesced_count == 1);
++    assert(st.fire_at_ms == 2070);
++
++    assert(x1e_wifi_scan_cache_notify_on_fire(&st, true));
++    assert(st.emitted_count == 1);
++    assert(!st.pending);
++
++    // After firing, a later scan starts a fresh schedule.
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 2100, &delay));
++    assert(st.scheduled_count == 2);
++    assert(st.coalesced_count == 1);
++}
++
++static void testCachedSyncReadNeverSchedules()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 999;
++    assert(!x1e_wifi_scan_cache_notify_on_scan_done(&st, true, true, 3000, &delay));
++    assert(delay == 999);
++    assert(!st.pending);
++    assert(st.scheduled_count == 0);
++}
++
++static void testPowerOffCancelsAndSuppressesRace()
++{
++    x1e_wifi_scan_cache_notify_state st{};
++    x1e_wifi_scan_cache_notify_init(&st);
++
++    uint32_t delay = 0;
++    // Power off ignores scan done.
++    assert(!x1e_wifi_scan_cache_notify_on_scan_done(&st, false, false, 4000, &delay));
++    assert(!x1e_wifi_scan_cache_notify_on_power_off(&st));
++    assert(st.cancelled_count == 0);
++
++    // Pending notification cancelled on power off.
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 4100, &delay));
++    assert(x1e_wifi_scan_cache_notify_on_power_off(&st));
++    assert(!st.pending);
++    assert(st.cancelled_count == 1);
++    assert(!x1e_wifi_scan_cache_notify_on_power_off(&st));
++    assert(st.cancelled_count == 1);
++
++    // Callback racing with power off suppresses emit.
++    assert(x1e_wifi_scan_cache_notify_on_scan_done(&st, true, false, 4200, &delay));
++    assert(!x1e_wifi_scan_cache_notify_on_fire(&st, false));
++    assert(!st.pending);
++    assert(st.emitted_count == 0);
++}
++
++int main()
++{
++    testConstants();
++    testNormalScanSchedulesAndFires();
++    testBackToBackScansCoalesce();
++    testCachedSyncReadNeverSchedules();
++    testPowerOffCancelsAndSuppressesRace();
++    std::printf("test_wifi_scan_cache_notify: ALL_PASSED\n");
++    return 0;
++}

@@ -2,9 +2,9 @@
 # Apply Acer Swift 14 AI (SFA14-11 / X1E-78-100) patches onto a clean
 # sqlsec/Snapdragon-Hackintosh checkout (base commit: c0d3d9870e02ab16f64d8cd9a497426002b2ec89).
 #
-# Verified on 2026-12-29: patches/0001,0004-0006,0007-0016 (and 0002 to the build
-# tree) apply cleanly in the order below. patches/xnu/* target the XNU source tree
-# (build/xnu-x1e/xnu) and require a full kernel rebuild, not KC_ONLY=1.
+# Verified on 2026-12-29: patches/0001,0004-0006,0007-0016,0017 (and 0002 to the
+# build tree) apply cleanly in the order below. patches/xnu/* target the XNU source
+# tree (build/xnu-x1e/xnu) and require a full kernel rebuild, not KC_ONLY=1.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -52,6 +52,7 @@ KC_PATCHES=(
   0015a-sfa14-11-stats-smc-sensors.patch
   0015b-sfa14-11-camera-trace.patch
   0016-sfa14-11-isoch-workloop-signal.patch
+  0017-sfa14-11-upstream-sync-wifi-batt-dcvs-usb-rx.patch
 )
 
 echo "==> Applying KC patch series (${#KC_PATCHES[@]} patches)..."
