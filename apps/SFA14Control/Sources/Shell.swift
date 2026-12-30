@@ -118,8 +118,7 @@ enum Shell {
                 .map(String.init)
             guard parts.count == 2,
                   adminSysctlKeys.contains(parts[0]),
-                  !parts[1].isEmpty,
-                  parts[1].allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "-") }) else {
+                  Int(parts[1]) != nil else {
                 return (2, "拒绝执行未授权的管理员 sysctl 参数：\(assignment)")
             }
         }

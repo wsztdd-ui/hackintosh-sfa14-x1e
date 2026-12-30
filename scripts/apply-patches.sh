@@ -40,7 +40,13 @@ TOUCHED="$WORK/touched"   # target-relative paths
 : > "$RECORDS"
 : > "$TOUCHED"
 
-sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 
 record_patch() {
   local name="$1"
