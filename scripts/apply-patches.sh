@@ -2,10 +2,9 @@
 # Apply Acer Swift 14 AI (SFA14-11 / X1E-78-100) patches onto a clean
 # sqlsec/Snapdragon-Hackintosh checkout (base commit: c0d3d9870e02ab16f64d8cd9a497426002b2ec89).
 #
-# Verified on 2026-12-30: all 44 KC patches (0001, 0004-0021, 0022a-0027c) apply
+# Verified on 2026-12-30: all 45 KC patches (0001, 0004-0021, 0022a-0027d) apply
 # cleanly in the order below (0002 applies to the generated build tree; 0003
-# targets UniXNU edk2). patches/xnu/* (0012, 0014, 0051, 0052, 0053, 0054, 0055,
-# 0056, 0058) and the XNU
+# targets UniXNU edk2). patches/xnu/* (0012, 0014, 0051-0056, 0058, 0059) and the XNU
 # series entries added by 0018/0020 (0046/0047/0049/0050) target the XNU source
 # tree (build/xnu-x1e/xnu) and require a full kernel rebuild, not KC_ONLY=1.
 #
@@ -14,9 +13,10 @@
 # Re-runs verify the manifest first; a missing or modified patched file is a hard
 # error instead of being silently treated as "already applied".
 #
-# Note: patches/ath12k/0001-station-power-save-sfa14.patch is a standalone audit
-# reference equivalent to the in-memory patcher wired by 0023f; do not apply it
-# separately.
+# Note: patches/ath12k/0001-station-power-save-sfa14.patch and
+# patches/ath12k/0002-wifi-mhi-m3-sleep.patch are standalone audit references
+# equivalent to the in-memory patchers wired by 0023f and 0027d respectively;
+# do not apply either of them separately.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -177,7 +177,7 @@ apply_repo_patch() {
   fi
 }
 
-# KC / native-kext patch series (ordered, 44 patches). 0002 and 0003 are handled separately below.
+# KC / native-kext patch series (ordered, 45 patches). 0002 and 0003 are handled separately below.
 KC_PATCHES=(
   0001-sfa14-11-snapdragon-hackintosh.patch
   0004-sfa14-11-usb-usb4-bus-mapping.patch
@@ -223,6 +223,7 @@ KC_PATCHES=(
   0027a-wifi-imsi-sleep-mask.patch
   0027b-wifi-kpower-idempotent.patch
   0027c-lid-wake-transition.patch
+  0027d-wifi-mhi-m3-sleep.patch
 )
 
 echo "==> Applying KC patch series (${#KC_PATCHES[@]} patches)..."
@@ -271,7 +272,7 @@ fi
 # 0003: UniXNU GOP max mode — applies to the UniXNU (edk2) repo, not this checkout.
 echo "==> Note: patches/0003-unixnu-gop-max-mode.patch applies to the UniXNU bootloader repo (package/UniXNUPkg/Library/UniXNULib/Ui.c), not to $TARGET."
 
-# Sync XNU series patches (0051-0056, 0058) into $TARGET/patches/xnu-x1e/ so fresh full builds pick them up.
+# Sync XNU series patches (0051-0056, 0058, 0059) into $TARGET/patches/xnu-x1e/ so fresh full builds pick them up.
 XNU_SERIES_PATCHES=(
   0051-sfa14-sleep-bisect.patch
   0052-sfa14-sleep-runtime-bisect-and-gicv3-wfi.patch
@@ -280,6 +281,7 @@ XNU_SERIES_PATCHES=(
   0055-sfa14-sleep-park-state-machine.patch
   0056-sfa14-sleep-sysctl-hygiene.patch
   0058-sfa14-pm-ptrauth-override-checks.patch
+  0059-sfa14-sleep-stage4-hppir-wait.patch
 )
 if [[ -f "$TARGET/patches/xnu-x1e/series" ]]; then
   echo "==> Registering XNU series patches (${#XNU_SERIES_PATCHES[@]} patches) in $TARGET/patches/xnu-x1e/..."
@@ -296,7 +298,7 @@ fi
 
 # XNU source patches: work-interval diagnostics/instance fix (0012/0014) + S2Idle
 # scaffold/runtime/bisection/GWDT/park/sysctl (0051-0056) + boot-v secondary-bar
-# removal (0053) + ptrauth PM override checks (0058).
+# removal (0053) + ptrauth PM override checks (0058) + Stage 4 HPPIR bounded wait (0059).
 # Full rebuild required whenever XNU patches change (do NOT use KC_ONLY=1).
 XNU_PATCHES=(
   0012-xnu-work-interval-diag.patch
@@ -308,6 +310,7 @@ XNU_PATCHES=(
   0055-sfa14-sleep-park-state-machine.patch
   0056-sfa14-sleep-sysctl-hygiene.patch
   0058-sfa14-pm-ptrauth-override-checks.patch
+  0059-sfa14-sleep-stage4-hppir-wait.patch
 )
 XNU_ROOT=""
 for cand in "$TARGET/build/xnu-x1e/xnu" "$TARGET/build/xnu-x1e"; do
@@ -344,7 +347,7 @@ if [[ -n "$XNU_ROOT" ]]; then
     fi
   done
 else
-  echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually once unpacked (0051-0056/0058 are registered in patches/xnu-x1e/series)."
+  echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually once unpacked (0051-0056/0058/0059 are registered in patches/xnu-x1e/series)."
 fi
 
 write_manifest

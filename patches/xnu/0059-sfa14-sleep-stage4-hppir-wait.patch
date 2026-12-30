@@ -1,0 +1,160 @@
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index cad8870..2b9c2cf 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -914,7 +914,109 @@ x1e_diag_dump(void)
+ 	}
+ }
+ 
+-/* Never acknowledge an interrupt here. The normal return path restores the timer. */
++/* Repeated counter reads are normal on a fast core. Only consecutive
++ * non-progress counts towards the stall guard. Bound pathological clocks too. */
++static inline bool
++x1e_probe_stalled(uint64_t now, uint64_t *prev, uint32_t *stuck)
++{
++	*stuck = now > *prev ? 0u : *stuck + 1u;
++	*prev = now;
++	return *stuck >= 100000u;
++}
++
++/* Never acknowledge here: a competing IRQ can win between HPPIR and IAR.
++ * Wait only for a stale PPI 27. Record elapsed ticks as tag 48/49 minus 43.
++ * Neither HPPIR nor DAIF tells us the redistributor's pending latch state. */
++static bool
++x1e_probe_quiet(uint64_t frq, uint64_t deadline)
++{
++	const uint64_t start = x1e_cntvct();
++	uint64_t prev = start;
++	uint32_t stuck = 0;
++	for (uint32_t n = 0; n < 50000000u; ++n) {
++		const uint64_t now = x1e_cntvct();
++		if (x1e_probe_stalled(now, &prev, &stuck)) {
++			break;
++		}
++		if (now - start >= frq / 1000u || now >= deadline) {
++			break;
++		}
++		const uint32_t id = __builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu;
++		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) != 1u ||
++		    (id != X1E_INTID_VTIMER && id != 1023u)) {
++			x1e_diag_mark(44);
++			return false;
++		}
++		if (id == 1023u) {
++			x1e_diag_mark(48);
++			return true;
++		}
++	}
++	x1e_diag_mark(49);
++	return false;
++}
++
++/* Stage 4 polls. Stage 5 starts clean, without deliberately pending an
++ * earlier PPI. Plain WFI has no independent timeout. Never substitute it. */
++static int
++x1e_probe_deadline(uint64_t frq, bool five)
++{
++	const uint64_t delta = frq / (five ? 20u : 100u);
++	const uint64_t before = x1e_cntvct();
++	x1e_timer_in(delta);
++	const uint64_t deadline = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	x1e_diag_mark(43);
++	if (deadline < before || deadline - before < delta ||
++	    deadline - before > delta + frq / 1000u) {
++		x1e_diag_mark(44);
++		return X1E_WAKE_ABORTED;
++	}
++	if (!x1e_probe_quiet(frq, deadline)) {
++		return X1E_WAKE_ABORTED;
++	}
++	const uint64_t limit = deadline + frq / 200u;
++	if (five) {
++		/* ID_AA64ISAR2_EL1.WFxT >= 2. Older assemblers lack the mnemonic. */
++		if ((__builtin_arm_rsr64("S3_0_C0_C6_2") & 15u) < 2u) {
++			x1e_diag_mark(56);
++			return X1E_WAKE_ABORTED;
++		}
++		x1e_diag_mark(57);
++		if (limit <= deadline || x1e_cntvct() >= deadline) {
++			x1e_diag_mark(46);
++			return X1E_WAKE_ABORTED;
++		}
++		register uint64_t timeout __asm__("x0") = limit;
++		__builtin_arm_dsb(DSB_SY);
++		__asm__ volatile(".inst 0xd5031020" :: "r"(timeout) : "memory"); /* WFIT X0 */
++		__builtin_arm_isb(ISB_SY);
++	}
++	uint64_t prev = before;
++	uint32_t stuck = 0;
++	for (uint32_t n = 0; n < 50000000u; ++n) {
++		const uint64_t now = x1e_cntvct();
++		if (x1e_probe_stalled(now, &prev, &stuck)) {
++			break;
++		}
++		if (now >= limit || (five && now < deadline)) {
++			break;
++		}
++		const uint32_t id = __builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu;
++		const uint32_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0") & 7u;
++		if (now >= deadline && id == X1E_INTID_VTIMER && ctl == 5u) {
++			x1e_diag_mark(45);
++			return X1E_WAKE_TIMER;
++		}
++		if (five || (id != 1023u && id != X1E_INTID_VTIMER) ||
++		    (ctl != 1u && ctl != 5u) ||
++		    (id == X1E_INTID_VTIMER && x1e_cntvct() < deadline)) {
++			break;
++		}
++	}
++	x1e_diag_mark(46);
++	return X1E_WAKE_ABORTED;
++}
++
+ static int
+ x1e_diag_probe(uint64_t frq, bool five)
+ {
+@@ -933,33 +1035,26 @@ x1e_diag_probe(uint64_t frq, bool five)
+ 		x1e_diag_mark(40);
+ 		return X1E_WAKE_ABORTED;
+ 	}
++	if (five) {
++		return x1e_probe_deadline(frq, true);
++	}
+ 	/* Verify delivery all the way to HPPIR1, not just IMASK=0. */
+ 	x1e_timer_in(frq / 1000u);
+ 	x1e_diag_mark(41);
+ 	const uint64_t start = x1e_cntvct();
+-	for (uint32_t spins = 0; spins < 1000000u && x1e_cntvct() - start < frq / 100u; ++spins) {
++	uint64_t prev = start;
++	uint32_t stuck = 0;
++	for (uint32_t spins = 0; spins < 50000000u; ++spins) {
++		const uint64_t now = x1e_cntvct();
++		if (now - start >= frq / 100u || x1e_probe_stalled(now, &prev, &stuck)) {
++			break;
++		}
+ 		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) != 5u ||
+ 		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) != X1E_INTID_VTIMER) {
+ 			continue;
+ 		}
+ 		x1e_diag_mark(42);
+-		x1e_timer_in(frq / (five ? 20u : 100u));
+-		x1e_diag_mark(43);
+-		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) != 1u ||
+-		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) != 1023u) {
+-			x1e_diag_mark(44);
+-			return X1E_WAKE_ABORTED;
+-		}
+-		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
+-		__builtin_arm_isb(ISB_SY);
+-		x1e_diag_mark(45);
+-		if ((__builtin_arm_rsr64("CNTV_CTL_EL0") & 7u) == 5u &&
+-		    (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) == X1E_INTID_VTIMER) {
+-			return X1E_WAKE_TIMER;
+-		}
+-		x1e_diag_mark(46);
+-		return X1E_WAKE_ABORTED;
++		return x1e_probe_deadline(frq, false);
+ 	}
+ 	x1e_diag_mark(47);
+ 	return X1E_WAKE_ABORTED;

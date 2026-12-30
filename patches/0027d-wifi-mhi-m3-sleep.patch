@@ -1,0 +1,1133 @@
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+index e8dcd57..430df26 100644
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -1588,3 +1588,12 @@ extern "C" void x1e_a80211_link_update(const nw_wifi_status *status)
+         return;
+     link_signal(status->signal_dbm);
+ }
++
++// 0027B-2 (adapted from upstream PR #196): stop scan-cache work before s2idle so
++// no delayed notify fires while the radio is parked; called from wifiPreSleep.
++extern "C" void x1e_a80211_sleep_quiesce(void)
++{
++    if (gCachedScan)
++        thread_call_cancel(gCachedScan);
++    cancel_scan_cache_updated();
++}
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index 55680f2..e826ef7 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -48,6 +48,7 @@ extern "C" {
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
+ #include "X1EWifiSleepMask.h"
++#include "X1EWifiM3.h"
+ 
+ // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
+ extern "C" {
+@@ -61,6 +62,7 @@ void x1e_a80211_connect_done(int result);
+ void x1e_a80211_link_lost(int reason);
+ void x1e_a80211_link_update(const struct nw_wifi_status *status);
+ void x1e_a80211_driver_available(void);
++void x1e_a80211_sleep_quiesce(void);
+ 
+ // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
+ extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+@@ -616,10 +618,189 @@ void wifiDbiW32(void *, uint32_t off, uint32_t val) { gDbi.w32(off, val); }
+ void wifiDbiBarrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+ const x1e_wifi_sleep::RegOps kWifiSleepOps = { nullptr, wifiDbiR32, wifiDbiW32, wifiDbiBarrier };
+ 
++// 0027B-2: WCN7850 MHI M3 deep-sleep (adapted from upstream PR #196, host2318).
++volatile uint32_t gWifiTxPaused = 0;   // 1 between PreSleep TX stop and PostWake restore
++volatile uint32_t gWifiWorkerAck = 0;  // worker parked handshake (bounded 500 ms)
++volatile int32_t gWifiBmeSleep = 0;    // debug.x1e_wifi_bme_sleep, default 0 (inert)
++volatile int32_t gWifiD3Sleep = 0;     // debug.x1e_wifi_d3_sleep, default 0 (inert)
++x1e_wifi_m3::Policy gWifiM3;           // per-cycle M3 policy (no permanent latch)
++// gWifiM3 is touched by the IOPM sleep thread, the wifi worker (stats) and
++// debug.x1e_wifi_m3_enable: guard it with a dedicated lock that is held only
++// across the policy call itself, never across IOSleep, and is null-checked.
++IOSimpleLock *gWifiM3Lock = nullptr;
++
++// PCIe PM snapshot for the opt-in BME/D3 paths (WCN7850 link only; never NVMe).
++struct WifiPmSnap {
++    uint16_t rpPcie, epPcie, rpL1ss, epL1ss, epPmCap;
++    uint16_t rpDevCtl2, epDevCtl2, rpLnkCtl, epLnkCtl, epPmcs;
++    uint32_t rpL1ssCtl1, epL1ssCtl1;
++    uint32_t epCmd, epBar0Lo, epBar0Hi;
++    uint32_t bmeCleared, d3Entered, savedValid;
++    uint32_t suspends, resumes, faults;
++};
++WifiPmSnap *gWifiPmSnap = nullptr;
++
++uint16_t pcieFindCap(Map &w, uint8_t capId)
++{
++    if (!(w.r32(0x04) & (1u << 20)))
++        return 0;
++    uint8_t ptr = static_cast<uint8_t>(w.r32(0x34) & 0xFCu);
++    for (int n = 0; n < 48 && ptr >= 0x40u; ++n) {
++        uint32_t hdr = w.r32(ptr);
++        if ((hdr & 0xFFu) == capId)
++            return ptr;
++        ptr = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
++    }
++    return 0;
++}
++
++uint16_t pcieFindExtCap(Map &w, uint16_t extId)
++{
++    uint16_t ptr = 0x100u;
++    for (int n = 0; n < 64 && ptr >= 0x100u && ptr < 0xFFCu; ++n) {
++        uint32_t hdr = w.r32(ptr);
++        if (hdr == 0 || hdr == 0xFFFFFFFFu)
++            break;
++        if ((hdr & 0xFFFFu) == extId)
++            return ptr;
++        ptr = static_cast<uint16_t>((hdr >> 20) & 0xFFCu);
++    }
++    return 0;
++}
++
++uint16_t pcieR16(Map &w, uint16_t off)
++{
++    uint32_t v = w.r32(off & ~3u);
++    return static_cast<uint16_t>((off & 2u) ? (v >> 16) : (v & 0xFFFFu));
++}
++
++void pcieW16(Map &w, uint16_t off, uint16_t val)
++{
++    uint32_t a = off & ~3u;
++    uint32_t v = w.r32(a);
++    if (off & 2u)
++        v = (v & 0x0000FFFFu) | (static_cast<uint32_t>(val) << 16);
++    else
++        v = (v & 0xFFFF0000u) | val;
++    w.w32(a, v);
++}
++
++void pcieSetupAtuOb0()
++{
++    if (!(gAtu.r32(0x4) & 0x80000000u)) {
++        gAtu.w32(0x8, uint32_t(kMemWinBase));
++        gAtu.w32(0xC, 0);
++        gAtu.w32(0x10, uint32_t(kMemWinLimit));
++        gAtu.w32(0x14, uint32_t(kMemWinBase));
++        gAtu.w32(0x18, 0);
++        gAtu.w32(0x0, 0);
++        gAtu.w32(0x4, 0x80000000u);
++    }
++}
++
++// Opt-in only (debug.x1e_wifi_bme_sleep / d3_sleep, both default 0): ASPM L1/L1SS
++// on the WCN7850 link after a BME/D3 restore. Never touched unless that path ran.
++void pcieApplyAspmL1ss(bool logIt)
++{
++    const uint16_t rpPcie = pcieFindCap(gDbi, 0x10u), epPcie = pcieFindCap(gCfg, 0x10u);
++    const uint16_t rpL1ss = pcieFindExtCap(gDbi, 0x001Eu), epL1ss = pcieFindExtCap(gCfg, 0x001Eu);
++    if (!rpPcie || !epPcie)
++        return;
++    if ((gDbi.r32(rpPcie + 0x24u) & (1u << 11)) && (gCfg.r32(epPcie + 0x24u) & (1u << 11))) {
++        pcieW16(gDbi, rpPcie + 0x28u, pcieR16(gDbi, rpPcie + 0x28u) | (1u << 10));
++        pcieW16(gCfg, epPcie + 0x28u, pcieR16(gCfg, epPcie + 0x28u) | (1u << 10));
++    }
++    pcieW16(gDbi, rpPcie + 0x10u, pcieR16(gDbi, rpPcie + 0x10u) & ~0x3u);
++    pcieW16(gCfg, epPcie + 0x10u, pcieR16(gCfg, epPcie + 0x10u) & ~0x3u);
++    if (rpL1ss && epL1ss) {
++        uint32_t common = gDbi.r32(rpL1ss + 0x04u) & gCfg.r32(epL1ss + 0x04u) & 0x0Fu;
++        if (common) {
++            gDbi.w32(rpL1ss + 0x08u, (gDbi.r32(rpL1ss + 0x08u) & ~0x0Fu) | common);
++            gCfg.w32(epL1ss + 0x08u, (gCfg.r32(epL1ss + 0x08u) & ~0x0Fu) | common);
++        }
++    }
++    if ((gDbi.r32(rpPcie + 0x0Cu) & (2u << 10)) && (gCfg.r32(epPcie + 0x0Cu) & (2u << 10))) {
++        pcieW16(gDbi, rpPcie + 0x10u, (pcieR16(gDbi, rpPcie + 0x10u) & ~0x3u) | 0x2u);
++        pcieW16(gCfg, epPcie + 0x10u, (pcieR16(gCfg, epPcie + 0x10u) & ~0x3u) | 0x2u);
++        if (logIt)
++            xlog("PCIe4 ASPM L1%s enabled\n", (rpL1ss && epL1ss) ? "+L1SS" : "");
++    }
++}
++
++// 0027B-2 order matters: the M3 handshake is processed by the wifi worker, so it
++// must be requested while the worker still runs; only then park it (bounded
++// 500 ms ack) and apply the 0027a iMSI mask. A failed/timed-out handshake skips
++// M3 for this cycle only (x1e_wifi_m3::Policy) -- the mask below always applies,
++// so no M3 outcome can brick sleep or Wi-Fi.
+ void wifiPreSleep()
+ {
+     if (!gDbi.va)
+         return;
++    const uint64_t t0 = pNowMs();
++    __atomic_store_n(&gWifiTxPaused, 1u, __ATOMIC_RELEASE);
++    x1e_a80211_sleep_quiesce();
++    x1e_wifi_awdl_sleep_quiesce();
++    x1e_wifi_awdl_radio_power(0);
++
++    // Stop the radio first (bounded 1.5 s) so no traffic races the M3 handshake.
++    nw_wifi_power(0);
++    wifiWake();
++    uint32_t radioStopped = 0u;
++    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
++        nw_wifi_status st = {};
++        nw_wifi_status_get(&st);
++        if (st.state == NW_STA_OFF) {
++            radioStopped = 1u;
++            break;
++        }
++        wifiWake();
++        IOSleep(10);
++    }
++    if (radioStopped)
++        IOSleep(30);
++
++    // Request MHI M3 on the worker BEFORE parking it or masking iMSI.
++    uint32_t m3State = NW_WIFI_M3_AWAKE;
++    uint32_t m3Ok = 0u;
++    bool m3Go = false;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    m3Go = gWifiM3.beforeEnter() == x1e_wifi_m3::Policy::kGo;
++    if (m3Go)
++        gWifiM3.onEnterRequested();
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    if (m3Go) {
++        struct nw_wifi_m3_info m3Info = {};
++        nw_wifi_m3_request(1);
++        wifiWake();
++        for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
++            m3State = (uint32_t)nw_wifi_m3_state(&m3Info);
++            if (m3State == NW_WIFI_M3_SUSPENDED || m3State == NW_WIFI_M3_ERROR)
++                break;
++            wifiWake();
++            IOSleep(10);
++        }
++        const bool suspended = m3State == NW_WIFI_M3_SUSPENDED;
++        // Timeout keeps pending=true: the chip may still enter M3 late, so the
++        // wake path always cancels (EXIT against AWAKE is a no-op).
++        if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++        gWifiM3.onEnterSettled(m3State, !suspended && m3State != NW_WIFI_M3_ERROR);
++        if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++        if (!suspended)
++            nw_wifi_m3_request(0);
++        m3Ok = suspended ? 1u : 0u;
++    }
++
++    // Park the worker, then apply the 0027a DWC iMSI mask (also re-sets sleeping).
++    __atomic_store_n(&gWifiSleepState.sleeping, 1u, __ATOMIC_RELEASE);
++    wifiWake();
++    uint32_t ack = 0u;
++    for (int i = 0; i < 100; ++i) {
++        ack = __atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE);
++        if (ack)
++            break;
++        IOSleep(5);
++    }
++
+     const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+     const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+     const uint32_t drained = x1e_wifi_sleep::enterSleep(&gWifiSleepState, &kWifiSleepOps,
+@@ -630,24 +811,184 @@ void wifiPreSleep()
+              cyc, attached ? 1u : 0u, fallback ? 1u : 0u, gWifiSleepState.savedMask,
+              gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), drained);
+     }
++
++    // Optional PCIe PM snapshot (debug.x1e_wifi_bme_sleep / d3_sleep, default 0:
++    // both branches below stay inert and Kingston NVMe ASPM is never involved).
++    uint32_t bmeCleared = 0u, d3Entered = 0u;
++    if (WifiPmSnap *s = gWifiPmSnap) {
++        s->epCmd = gCfg.r32(0x04) & 0xffffu;
++        s->epBar0Lo = gCfg.r32(0x10);
++        s->epBar0Hi = gCfg.r32(0x14);
++        s->rpPcie = pcieFindCap(gDbi, 0x10u);
++        s->epPcie = pcieFindCap(gCfg, 0x10u);
++        s->rpL1ss = pcieFindExtCap(gDbi, 0x001Eu);
++        s->epL1ss = pcieFindExtCap(gCfg, 0x001Eu);
++        s->epPmCap = pcieFindCap(gCfg, 0x01u);
++        if (s->rpPcie) {
++            s->rpDevCtl2 = pcieR16(gDbi, s->rpPcie + 0x28u);
++            s->rpLnkCtl = pcieR16(gDbi, s->rpPcie + 0x10u);
++        }
++        if (s->epPcie) {
++            s->epDevCtl2 = pcieR16(gCfg, s->epPcie + 0x28u);
++            s->epLnkCtl = pcieR16(gCfg, s->epPcie + 0x10u);
++        }
++        if (s->rpL1ss)
++            s->rpL1ssCtl1 = gDbi.r32(s->rpL1ss + 0x08u);
++        if (s->epL1ss)
++            s->epL1ssCtl1 = gCfg.r32(s->epL1ss + 0x08u);
++        if (s->epPmCap)
++            s->epPmcs = pcieR16(gCfg, s->epPmCap + 0x04u);
++        s->bmeCleared = 0u;
++        s->d3Entered = 0u;
++        s->savedValid = 1u;
++        if (__atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE) && (s->epCmd & 0x4u)) {
++            gCfg.w32(0x04, s->epCmd & ~0x4u);
++            s->bmeCleared = 1u;
++            bmeCleared = 1u;
++        }
++        if (__atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE) && m3Ok && s->epPmCap) {
++            const uint32_t id = gCfg.r32(0x0);
++            if (id == 0x110717cbu) {
++                pcieW16(gCfg, s->epPmCap + 0x04u, (s->epPmcs & ~0x3u) | 0x3u);
++                IOSleep(12);
++                s->d3Entered = 1u;
++                d3Entered = 1u;
++            }
++        }
++        s->suspends++;
++    }
++    uint32_t m3dis = 0u, consec = 0u;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    m3dis = gWifiM3.latched ? 1u : 0u;
++    consec = gWifiM3.consecEnterFails;
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    IOLog("[x1e-wifi-pm] PreSleep done in %llu ms (roff=%u m3=%u/st=%u ack=%u attached=%u drained=%#x "
++          "bme_clr=%u d3=%u m3dis=%u consec_fail=%u)\n",
++          static_cast<unsigned long long>(pNowMs() - t0), radioStopped, m3Ok, m3State, ack,
++          attached ? 1u : 0u, drained, bmeCleared, d3Entered, m3dis, consec);
+ }
+ 
++// 0027B-2 wake side: restore PCIe/iMSI state, unwind M3 (bounded 2.5 s), then
++// bring the radio back (bounded 1.5 s). A bad link only records a wake fault
++// (kWakeFaultLimit consecutive -> soft-latch M3 off); the worker is never
++// parked here and the 0027a mask always unwinds, unlike the permanent fault
++// latch of PR #196.
+ void wifiPostWake()
+ {
+     if (!gDbi.va)
+         return;
++    const uint64_t t0 = pNowMs();
++    WifiPmSnap *s = gWifiPmSnap;
++    uint32_t d3Was = 0u;
++    if (s && s->savedValid && s->d3Entered && s->epPmCap) {
++        d3Was = 1u;
++        pcieW16(gCfg, s->epPmCap + 0x04u, s->epPmcs & ~0x3u);
++        IOSleep(12);
++        s->d3Entered = 0u;
++    }
++    const uint32_t lnk = gDbi.r32(0x80) >> 16;
++    const uint32_t id = gCfg.r32(0x0);
++    const bool linkOk = (lnk & 0x2000u) && id == 0x110717cbu;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    gWifiM3.onWakeLink(linkOk);
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    if (!linkOk) {
++        if (s)
++            s->faults++;
++        IOLog("[x1e-wifi-pm] PostWake LINK FAULT: LNKSTA=%#x id=%#x (recoverable; 0027a mask intact)\n",
++              lnk, id);
++    }
++    if (linkOk && (d3Was || (s && s->bmeCleared))) {
++        pcieSetupAtuOb0();
++        if (s && s->savedValid) {
++            if (s->epBar0Lo) {
++                gCfg.w32(0x10, s->epBar0Lo);
++                gCfg.w32(0x14, s->epBar0Hi);
++            }
++            gCfg.w32(0x04, (s->epCmd ? s->epCmd : 0x6u) | 0x6u);
++            s->bmeCleared = 0u;
++            pcieApplyAspmL1ss(false);
++        } else {
++            uint32_t cmd = gCfg.r32(0x04) & 0xffffu;
++            gCfg.w32(0x04, cmd | 0x6u);
++        }
++    }
++    if (s)
++        s->resumes++;
++    // Unconditionally restore the DWC iMSI match registers after wake.
++    if (gMsiAddr) {
++        gDbi.w32(0x820, gMsiAddr);
++        gDbi.w32(0x824, 0);
++        gDbi.w32(0x828, 0xffffffffu);
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++
++    // 0027a mask: drain + unmask (also clears sleeping -> the worker unparks).
+     const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+     const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+-    const uint32_t latched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps,
+-                                                       attached, fallback, &gMsiPending);
++    const uint32_t maskLatched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps,
++                                                           attached, fallback, &gMsiPending);
+     const uint32_t cyc = __atomic_load_n(&gWifiSleepState.wakeCycles, __ATOMIC_RELAXED);
+     if (cyc <= 8u || (cyc & 63u) == 0u) {
+         xlog("sleep mask exit #%u: attached=%u fallback=%u mask=%#x latched=%#x pending=%#x\n",
+              cyc, attached ? 1u : 0u, fallback ? 1u : 0u,
+-             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), latched,
++             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), maskLatched,
+              __atomic_load_n(&gMsiPending, __ATOMIC_RELAXED));
+     }
+     wifiWake();
++
++    // Unwind M3 whenever a handshake might be outstanding (EXIT vs an AWAKE
++    // chip is a no-op in the ath12k state machine), then account for it.
++    uint32_t m3ExitState = NW_WIFI_M3_AWAKE;
++    bool m3Unwind = false;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    m3Unwind = gWifiM3.mustCancelOnWake();
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    if (m3Unwind) {
++        nw_wifi_m3_request(0);
++        wifiWake();
++        struct nw_wifi_m3_info m3Info = {};
++        for (uint32_t waited = 0; waited < 2500u; waited += 10u) {
++            m3ExitState = (uint32_t)nw_wifi_m3_state(&m3Info);
++            if (m3ExitState == NW_WIFI_M3_AWAKE || m3ExitState == NW_WIFI_M3_ERROR)
++                break;
++            wifiWake();
++            IOSleep(10);
++        }
++        if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++        gWifiM3.onWakeUnwind(m3ExitState == NW_WIFI_M3_AWAKE);
++        if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    }
++
++    // Restore the radio (bounded 1.5 s); reconnect happens in the background.
++    nw_wifi_power(1);
++    wifiWake();
++    uint32_t radioOn = 0u;
++    for (uint32_t waited = 0; waited < 1500u; waited += 10u) {
++        nw_wifi_status st = {};
++        nw_wifi_status_get(&st);
++        if (st.state != NW_STA_OFF) {
++            radioOn = 1u;
++            break;
++        }
++        wifiWake();
++        IOSleep(10);
++    }
++    const uint32_t en = gDbi.r32(0x828);
++    const uint32_t msk = gDbi.r32(0x82cu);
++    __atomic_store_n(&gWifiTxPaused, 0u, __ATOMIC_RELEASE);
++    x1e_wifi_awdl_radio_power(1);
++    wifiWake();
++    uint32_t m3Ex = 0u, m3Fails = 0u, wakeFlt = 0u;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    m3Ex = gWifiM3.exits;
++    m3Fails = gWifiM3.enterFails;
++    wakeFlt = gWifiM3.wakeFaults;
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    IOLog("[x1e-wifi-pm] PostWake done in %llu ms (lnk=%#x id=%#x ok=%u d3=%u mask_latched=%#x "
++          "m3_ex=%u m3_fails=%u wake_flt=%u ron=%u en=%#x msk=%#x)\n",
++          static_cast<unsigned long long>(pNowMs() - t0), lnk, id, linkOk ? 1u : 0u, d3Was,
++          maskLatched, m3Ex, m3Fails, wakeFlt, radioOn, en, msk);
+ }
+ 
+ void msiIrq(void *)
+@@ -1204,6 +1545,11 @@ int ethMbufRead(void *context, size_t offset, void *destination, size_t length)
+ void ethMbufRelease(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
+ int ethOutput(mbuf_t packet)
+ {
++    // 0027B-2: refuse TX while PreSleep parks the radio (cleared in PostWake).
++    if (__atomic_load_n(&gWifiTxPaused, __ATOMIC_ACQUIRE)) {
++        __atomic_add_fetch(&gEthTxRefused, 1ULL, __ATOMIC_RELAXED);
++        return ENETDOWN;
++    }
+     const size_t length = mbuf_pkthdr_len(packet);
+     const int r = nw_wifi_tx_packet(packet, length, ethMbufRead, ethMbufRelease);
+     if (!r)
+@@ -1383,6 +1729,54 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLF
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                   nullptr, 0, wifiPowerText, "A", "Wi-Fi power facts: wanted/applied");
+ 
++// 0027B-2: opt-in PCIe PM + M3 enable (all default-off / default-on; no boot arguments).
++int wifiBmeSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int val = __atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val != 0 && val != 1)
++        return EINVAL;
++    __atomic_store_n(&gWifiBmeSleep, val, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_bme_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiBmeSleepSysctl, "I", "X1E S2idle: clear WCN7850 Bus Master during sleep (0/1)");
++
++int wifiD3SleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int val = __atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val != 0 && val != 1)
++        return EINVAL;
++    __atomic_store_n(&gWifiD3Sleep, val, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_d3_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiD3SleepSysctl, "I", "X1E S2idle: put WCN7850 PCIe PMCS into D3hot during sleep (0/1)");
++
++int wifiM3EnableSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    int val = gWifiM3.latched ? 0 : 1;
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr)
++        return err;
++    if (val != 0 && val != 1)
++        return EINVAL;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    gWifiM3.setEnabled(val != 0); // 1 clears the failure latch + streaks, 0 disables M3
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
++    wifiWake();
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_m3_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, wifiM3EnableSysctl, "I", "X1E S2idle: WCN7850 MHI M3 sleep (0/1; 1 clears the latch)");
++
+ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
+                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
+ {
+@@ -1425,6 +1819,15 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
+     const uint64_t wakeCalls = __atomic_load_n(&gWakeCalls, __ATOMIC_RELAXED);
+     const uint64_t wakeSkipped = __atomic_load_n(&gWakeSkipped, __ATOMIC_RELAXED);
+     const uint64_t avgBatchTenths = txq.batches ? (txq.batch_packets * 10ULL) / txq.batches : 0ULL;
++    uint32_t m3Snap[5] = {}, m3WakeFlt = 0u;
++    if (gWifiM3Lock) IOSimpleLockLock(gWifiM3Lock);
++    m3Snap[0] = gWifiM3.latched ? 1u : 0u;
++    m3Snap[1] = gWifiM3.enters;
++    m3Snap[2] = gWifiM3.exits;
++    m3Snap[3] = gWifiM3.enterFails;
++    m3Snap[4] = gWifiM3.timeouts;
++    m3WakeFlt = gWifiM3.wakeFaults;
++    if (gWifiM3Lock) IOSimpleLockUnlock(gWifiM3Lock);
+     char buf[sizeof(gStatsText)];
+     const int n = snprintf(
+         buf, sizeof(buf),
+@@ -1438,7 +1841,8 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
+         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
+         "txq: q=%u/%u peak=%u/%uK enq=%llu deq=%llu full=%llu down=%llu avg_batch=%llu.%llu nd_busy=%llu nd_full=%llu nd_peak=%llu\n"
+         "rx: %s\n"
+-        "rings: %s\n",
++        "rings: %s\n"
++        "pm: sleep=%u ack=%u m3dis=%u bme_en=%d d3_en=%d m3_in=%u m3_out=%u m3_fail=%u m3_to=%u wakeflt=%u susp=%u res=%u flt=%u\n",
+         gWantIrq, attached ? 1u : 0u, gMsiStormFallback ? 1u : 0u, 32u + kWifiMsiSpi, gMsiReadback,
+         static_cast<unsigned long long>(gMsiRouter), static_cast<unsigned long long>(irqTotal), irqBits, irqEmpty,
+         static_cast<unsigned long long>(gMsiSeen),
+@@ -1469,7 +1873,16 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
+         static_cast<unsigned long long>(avgBatchTenths % 10ULL),
+         static_cast<unsigned long long>(txq.netdev_busy), static_cast<unsigned long long>(txq.netdev_qfull),
+         static_cast<unsigned long long>(txq.netdev_peak_packets),
+-        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
++        rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)",
++        __atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE),
++        m3Snap[0],
++        __atomic_load_n(&gWifiBmeSleep, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gWifiD3Sleep, __ATOMIC_ACQUIRE),
++        m3Snap[1], m3Snap[2], m3Snap[3], m3Snap[4], m3WakeFlt,
++        gWifiPmSnap ? gWifiPmSnap->suspends : 0u,
++        gWifiPmSnap ? gWifiPmSnap->resumes : 0u,
++        gWifiPmSnap ? gWifiPmSnap->faults : 0u);
+     if (n <= 0)
+         return;
+     const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+@@ -1496,6 +1909,9 @@ void bsdServicesStart()
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_power);
+     sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_ro);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_bme_sleep);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_d3_sleep);
++    sysctl_register_oid(&sysctl__debug_x1e_wifi_m3_enable);
+     x1e_wifi_awdl_register_sysctl();
+     const uint8_t *d;
+     size_t n;
+@@ -1557,6 +1973,16 @@ void worker(void *, wait_result_t)
+     uint32_t lastFramesDelta = 0;
+     int lastPs = -1;
+     for (;;) {
++        if (__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
++            // 0027B-2: parked while the 0027a mask holds the sleep; the ack lets
++            // wifiPreSleep finish inside its bounded 500 ms window.
++            __atomic_store_n(&gWifiWorkerAck, 1u, __ATOMIC_RELEASE);
++            waitWake(100u);
++            sliceStarted = nowNs();
++            continue;
++        }
++        if (__atomic_load_n(&gWifiWorkerAck, __ATOMIC_ACQUIRE))
++            __atomic_store_n(&gWifiWorkerAck, 0u, __ATOMIC_RELEASE);
+         {   // 0024 Tier-B: station power save follows battery-saver transitions only
+             // (MEDION 0011 semantics, no ASPM part); manual debug.x1e_wifi_ps switches
+             // stay usable between them.
+@@ -1773,6 +2199,9 @@ bool X1EWifi::start(IOService *provider)
+         xlog("setup failed\n");
+         return true;
+     }
++    if (!gWifiM3Lock)
++        gWifiM3Lock = IOSimpleLockAlloc();
++    gWifiPmSnap = static_cast<WifiPmSnap *>(IOMallocZeroData(sizeof(WifiPmSnap)));
+     gPlat.now_ms = pNowMs;
+     gPlat.sleep_ms = pSleepMs;
+     gPlat.poll = pPoll;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiM3.h b/tools/stage1-kc/native-wifi/X1EWifiM3.h
+new file mode 100644
+index 0000000..f07bf20
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiM3.h
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EWifiM3.h: single source of truth for the WCN7850 MHI M3 sleep ABI (0027B-2).
++//
++// Two consumers include this header:
++//   * tools/stage1-kc/native-wifi/X1EWifi.cpp (board side, C++)
++//   * src/nw_wifi.c of the Ath12kWifi component, injected at compile time by
++//     tools/stage5-wifi/ath12k_mhi_m3.py (in-memory patch, -I native-wifi), in C.
++// The board never reads the Ath12kWifi copy of nw_abi.h for this ABI, so the
++// generated build/ath12k/src tree stays untouched on disk.
++//
++// M3 handshake design adapted from upstream sqlsec/Snapdragon-Hackintosh PR #196
++// (host2318); the failure policy below is local: a failed or timed-out handshake
++// skips M3 for that cycle only and the 0027a DWC iMSI mask keeps the sleep path
++// safe, instead of the permanent fault latch of PR #196.
++#ifndef X1E_WIFI_M3_H
++#define X1E_WIFI_M3_H
++
++#include <stdint.h>
++
++/* Handshake states reported by the ath12k worker (nw_wifi_m3_state). */
++enum {
++    NW_WIFI_M3_AWAKE     = 0,
++    NW_WIFI_M3_ENTERING  = 1,
++    NW_WIFI_M3_SUSPENDED = 2,
++    NW_WIFI_M3_EXITING   = 3,
++    NW_WIFI_M3_ERROR     = 4,
++};
++
++struct nw_wifi_m3_info {
++    uint32_t state;
++    uint32_t entries;
++    uint32_t exits;
++    uint32_t fails;
++    int32_t  last_err;
++    uint32_t dev_state;
++    uint32_t pm_state;
++};
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Queue an M3 enter (enter != 0) or exit request; processed on the wifi worker. */
++int nw_wifi_m3_request(int enter);
++/* Read the handshake state; returns the current state (>= 0). */
++int nw_wifi_m3_state(struct nw_wifi_m3_info *out);
++#ifdef __cplusplus
++}
++#endif
++
++#ifdef __cplusplus
++namespace x1e_wifi_m3 {
++
++// Per-cycle policy (pure logic, host-tested in test_wifi_m3_sleep.cpp):
++//  * kGo        -> request M3 this sleep;
++//  * kSkipCycle -> a handshake is still outstanding (re-entry guard) or M3 is
++//                  already active for this cycle;
++//  * kSkipLatched -> kEnterFailLimit consecutive failures or kWakeFaultLimit
++//                  consecutive wake link faults soft-latch M3 off so a broken
++//                  link does not pay the 2.5 s handshake timeout every sleep;
++//                  reversible through debug.x1e_wifi_m3_enable.
++// The 0027a iMSI mask is independent of this policy and always applies, so no
++// path here can brick Wi-Fi or block sleep (no permanent fault latch).
++struct Policy {
++    static constexpr uint32_t kEnterFailLimit = 5;
++    static constexpr uint32_t kWakeFaultLimit = 3;
++
++    enum Enter { kGo = 0, kSkipCycle = 1, kSkipLatched = 2 };
++
++    uint32_t enters = 0, exits = 0, enterFails = 0, exitFails = 0;
++    uint32_t timeouts = 0, wakeFaults = 0, lateCancels = 0;
++    uint32_t consecEnterFails = 0, consecWakeFaults = 0;
++    bool latched = false;
++    bool active = false;   // handshake confirmed SUSPENDED for this cycle
++    bool pending = false;  // enter requested but outcome unknown: cancel on wake
++
++    Enter beforeEnter() const
++    {
++        if (latched)
++            return kSkipLatched;
++        if (active || pending)
++            return kSkipCycle;
++        return kGo;
++    }
++
++    void onEnterRequested() { pending = true; }
++
++    // timedOut means the board gave up waiting: the chip may still have entered
++    // M3 late, so keep pending=true and cancel on wake (an EXIT request against
++    // an AWAKE chip is a no-op in the ath12k state machine).
++    void onEnterSettled(uint32_t state, bool timedOut)
++    {
++        pending = false;
++        if (state == NW_WIFI_M3_SUSPENDED) {
++            active = true;
++            enters++;
++            consecEnterFails = 0;
++            return;
++        }
++        enterFails++;
++        consecEnterFails++;
++        if (timedOut) {
++            timeouts++;
++            pending = true;
++        }
++        if (consecEnterFails >= kEnterFailLimit)
++            latched = true;
++    }
++
++    bool mustCancelOnWake() const { return active || pending; }
++
++    // Called on wake after the unconditional/conditional EXIT request was issued.
++    void onWakeUnwind(bool exitConfirmed)
++    {
++        if (pending && !active)
++            lateCancels++;          // enter never confirmed: the cancel was the safe move
++        else if (active && exitConfirmed)
++            exits++;
++        else if (active && !exitConfirmed)
++            exitFails++;
++        active = false;
++        pending = false;
++    }
++
++    void onWakeLink(bool linkOk)
++    {
++        if (linkOk) {
++            consecWakeFaults = 0;
++            return;
++        }
++        wakeFaults++;
++        consecWakeFaults++;
++        if (consecWakeFaults >= kWakeFaultLimit)
++            latched = true;
++    }
++
++    // debug.x1e_wifi_m3_enable: 1 clears latch + streaks, 0 disables M3.
++    void setEnabled(bool on)
++    {
++        if (on) {
++            latched = false;
++            consecEnterFails = 0;
++            consecWakeFaults = 0;
++        } else {
++            latched = true;
++        }
++    }
++};
++
++} // namespace x1e_wifi_m3
++#endif // __cplusplus
++
++#endif // X1E_WIFI_M3_H
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_m3_sleep.cpp b/tools/stage1-kc/native-wifi/test_wifi_m3_sleep.cpp
+new file mode 100644
+index 0000000..f16e481
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_m3_sleep.cpp
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// Host ASan/UBSan tests for the 0027B-2 M3 per-cycle failure policy
++// (timeout / re-entry / recovery / soft-latch / wake-fault paths).
++// SFA14-11 0027B-2: policy adapted from upstream PR #196 (host2318), the
++// no-permanent-latch behaviour is local.
++#include "X1EWifiM3.h"
++
++#include <cstdio>
++
++using x1e_wifi_m3::Policy;
++
++static int gFailures = 0;
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++        ++gFailures; \
++    } \
++} while (0)
++
++static void testHappyPathAndReentryGuard()
++{
++    Policy p;
++    CHECK(p.beforeEnter() == Policy::kGo);
++    p.onEnterRequested();
++    CHECK(p.pending);
++    // Re-entry while the handshake is outstanding is refused.
++    CHECK(p.beforeEnter() == Policy::kSkipCycle);
++    p.onEnterSettled(NW_WIFI_M3_SUSPENDED, false);
++    CHECK(p.active && p.enters == 1 && p.consecEnterFails == 0);
++    // Re-entry while already suspended is refused too.
++    CHECK(p.beforeEnter() == Policy::kSkipCycle);
++    CHECK(p.mustCancelOnWake());
++    p.onWakeUnwind(true);
++    CHECK(p.exits == 1 && !p.active && !p.pending);
++    // Recovery: the next cycle may enter again.
++    CHECK(p.beforeEnter() == Policy::kGo);
++}
++
++static void testTimeoutSkipsCycleThenRecovers()
++{
++    Policy p;
++    p.onEnterRequested();
++    p.onEnterSettled(NW_WIFI_M3_ENTERING, true); // handshake timed out
++    CHECK(p.enterFails == 1 && p.timeouts == 1);
++    CHECK(p.pending);                            // unknown outcome -> cancel on wake
++    CHECK(p.mustCancelOnWake());
++    CHECK(p.beforeEnter() == Policy::kSkipCycle); // re-entry refused while unknown
++    p.onWakeUnwind(false);
++    CHECK(p.lateCancels == 1 && !p.pending && !p.active);
++    // Recovery: after the cancel the next cycle is allowed again.
++    CHECK(p.beforeEnter() == Policy::kGo);
++    // A definite ERROR (chip not in M3) does not need a wake cancel.
++    Policy q;
++    q.onEnterRequested();
++    q.onEnterSettled(NW_WIFI_M3_ERROR, false);
++    CHECK(!q.pending && !q.mustCancelOnWake());
++    CHECK(q.enterFails == 1 && q.timeouts == 0);
++}
++
++static void testSoftLatchAfterFiveFailures()
++{
++    Policy p;
++    for (uint32_t i = 0; i < Policy::kEnterFailLimit - 1; ++i) {
++        CHECK(p.beforeEnter() == Policy::kGo);
++        p.onEnterRequested();
++        p.onEnterSettled(NW_WIFI_M3_ENTERING, true);
++        p.onWakeUnwind(false);
++        CHECK(!p.latched);
++    }
++    p.onEnterRequested();
++    p.onEnterSettled(NW_WIFI_M3_ENTERING, true);
++    CHECK(p.latched);                            // soft-latch, not a brick
++    CHECK(p.beforeEnter() == Policy::kSkipLatched);
++    CHECK(p.mustCancelOnWake());                 // still cancel the pending enter
++    p.onWakeUnwind(false);
++    // Success resets the streak before the limit is reached.
++    Policy r;
++    for (uint32_t i = 0; i < 3; ++i) {
++        r.onEnterRequested();
++        r.onEnterSettled(NW_WIFI_M3_ENTERING, true);
++        r.onWakeUnwind(false);
++    }
++    r.onEnterRequested();
++    r.onEnterSettled(NW_WIFI_M3_SUSPENDED, false);
++    CHECK(r.consecEnterFails == 0 && !r.latched);
++    // debug.x1e_wifi_m3_enable: 1 re-opens, 0 disables.
++    p.setEnabled(true);
++    CHECK(p.beforeEnter() == Policy::kGo);
++    p.setEnabled(false);
++    CHECK(p.beforeEnter() == Policy::kSkipLatched);
++}
++
++static void testWakeLinkFaultsAndRecovery()
++{
++    Policy p;
++    p.onWakeLink(true);
++    CHECK(p.wakeFaults == 0);
++    for (uint32_t i = 0; i < Policy::kWakeFaultLimit - 1; ++i) {
++        p.onWakeLink(false);
++        CHECK(!p.latched);
++    }
++    p.onWakeLink(false);
++    CHECK(p.latched && p.wakeFaults == Policy::kWakeFaultLimit);
++    // A good link clears the streak; a manual reset re-opens M3.
++    Policy q;
++    q.onWakeLink(false);
++    q.onWakeLink(true);
++    q.onWakeLink(false);
++    CHECK(q.consecWakeFaults == 1 && !q.latched);
++    q.setEnabled(true);
++    CHECK(!q.latched && q.consecWakeFaults == 0);
++}
++
++static void testExitFailureCounted()
++{
++    Policy p;
++    p.onEnterRequested();
++    p.onEnterSettled(NW_WIFI_M3_SUSPENDED, false);
++    p.onWakeUnwind(false);                       // exit did not confirm
++    CHECK(p.exitFails == 1 && !p.active && !p.pending);
++    CHECK(p.beforeEnter() == Policy::kGo);       // self-healing: retry next cycle
++}
++
++int main()
++{
++    testHappyPathAndReentryGuard();
++    testTimeoutSkipsCycleThenRecovers();
++    testSoftLatchAfterFiveFailures();
++    testWakeLinkFaultsAndRecovery();
++    testExitFailureCounted();
++    if (gFailures != 0) {
++        std::fprintf(stderr, "test_wifi_m3_sleep: %d failure(s)\n", gFailures);
++        return 1;
++    }
++    std::printf("test_wifi_m3_sleep: PASS\n");
++    return 0;
++}
+diff --git a/tools/stage5-wifi/ath12k_mhi_m3.py b/tools/stage5-wifi/ath12k_mhi_m3.py
+new file mode 100644
+index 0000000..0c37b3f
+--- /dev/null
++++ b/tools/stage5-wifi/ath12k_mhi_m3.py
+@@ -0,0 +1,182 @@
++# SPDX-License-Identifier: GPL-2.0-only
++"""sfa14-0027d: WCN7850 MHI M3 platform sleep for the pinned Linux v7.0.14 ath12k sources.
++
++The board queues an M3 enter/exit request (X1EWifiM3.h ABI) and the wifi worker
++applies it serially at the top of nw_wifi_step(): drain dev_wake/pending_pkts,
++disable HIF/CE interrupts, ath12k_hif_suspend() and check MHI_STATE_M3, with a
++force resume (mhi_pm_resume_force) on the way out. While the chip reports M3 the
++step loop returns idle, so no traffic touches BAR0 during s2idle.
++
++Everything is patched in memory while compiling src/nw_wifi.c, so neither the
++generated build/ath12k/src tree nor an upstream source is modified on disk and
++Ubuntu keeps incremental second-builds. The standalone audit equivalent is
++patches/ath12k/0002-wifi-mhi-m3-sleep.patch (kept byte-identical to this
++patcher's output by verify-0027b2.sh). The M3 handshake states/struct and the
++board declarations live in tools/stage1-kc/native-wifi/X1EWifiM3.h (single
++source of truth; compile adds -I native-wifi for this unit only).
++"""
++
++MARKER = "sfa14-0027d"
++
++# nw_wifi.c includes: insert the ath12k MHI internals + the shared board ABI
++# header between pci.h and dp_cmn.h (verified unique on refs+overlay).
++INCLUDE_ANCHOR = '#include "pci.h"\n#include "dp_cmn.h"\n'
++INCLUDE_BLOCK = (
++    '#include "pci.h"\n'
++    '#include "hif.h"\n'
++    '#include "mhi.h"\n'
++    '#include "X1EWifiM3.h"\n'
++    '#include "dp_cmn.h"\n'
++)
++
++STEP_ANCHOR = "int nw_wifi_step(void) {\n"
++STEP_HOOK = (
++    "  nw_wifi_m3_process();\n"
++    "  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) == NW_WIFI_M3_SUSPENDED)\n"
++    "    return 0;\n"
++)
++
++# Queued MHI M3 state machine (adapted from upstream PR #196, host2318), placed
++# directly above nw_wifi_step(). States/struct come from X1EWifiM3.h.
++BLOCK = '''/* sfa14-0027d: Queued MHI M3 platform sleep executed serially on the wifi worker thread. */
++enum {
++  NW_M3_REQ_NONE  = 0,
++  NW_M3_REQ_ENTER = 1,
++  NW_M3_REQ_EXIT  = 2,
++};
++
++static volatile uint32_t g_m3_req = NW_M3_REQ_NONE;
++static volatile uint32_t g_m3_state = NW_WIFI_M3_AWAKE;
++static volatile uint32_t g_m3_entries = 0;
++static volatile uint32_t g_m3_exits = 0;
++static volatile uint32_t g_m3_fails = 0;
++static volatile int32_t  g_m3_last_err = 0;
++static volatile uint32_t g_m3_dev_state = 0;
++static volatile uint32_t g_m3_pm_state = 0;
++
++int nw_wifi_m3_request(int enter) {
++  __atomic_store_n(&g_m3_req, enter ? NW_M3_REQ_ENTER : NW_M3_REQ_EXIT, __ATOMIC_RELEASE);
++  return 0;
++}
++
++int nw_wifi_m3_state(struct nw_wifi_m3_info *out) {
++  uint32_t st = __atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE);
++  if (out) {
++    out->state     = st;
++    out->entries   = __atomic_load_n(&g_m3_entries, __ATOMIC_RELAXED);
++    out->exits     = __atomic_load_n(&g_m3_exits, __ATOMIC_RELAXED);
++    out->fails     = __atomic_load_n(&g_m3_fails, __ATOMIC_RELAXED);
++    out->last_err  = __atomic_load_n(&g_m3_last_err, __ATOMIC_RELAXED);
++    out->dev_state = __atomic_load_n(&g_m3_dev_state, __ATOMIC_RELAXED);
++    out->pm_state  = __atomic_load_n(&g_m3_pm_state, __ATOMIC_RELAXED);
++  }
++  return (int)st;
++}
++
++static void nw_wifi_m3_process(void) {
++  uint32_t req = __atomic_exchange_n(&g_m3_req, NW_M3_REQ_NONE, __ATOMIC_ACQ_REL);
++  if (req == NW_M3_REQ_NONE)
++    return;
++  if (!g_hw) {
++    __atomic_store_n(&g_m3_last_err, -ENODEV, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_state, req == NW_M3_REQ_ENTER ? NW_WIFI_M3_ERROR : NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++    return;
++  }
++  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
++  struct ath12k_base *ab = ar ? ar->ab : NULL;
++  struct ath12k_pci *ab_pci = ab ? ath12k_pci_priv(ab) : NULL;
++  struct mhi_controller *mhi = ab_pci ? ab_pci->mhi_ctrl : NULL;
++  if (!ab || !mhi) {
++    __atomic_store_n(&g_m3_last_err, -ENODEV, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_state, req == NW_M3_REQ_ENTER ? NW_WIFI_M3_ERROR : NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++    return;
++  }
++  if (req == NW_M3_REQ_ENTER) {
++    if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) == NW_WIFI_M3_SUSPENDED)
++      return;
++    __atomic_store_n(&g_m3_state, NW_WIFI_M3_ENTERING, __ATOMIC_RELEASE);
++    for (int i = 0; i < 60; i++) {
++      nw_wifi_control_poll();
++      nw_mainline_run();
++      lx_pump();
++      if (!atomic_read(&mhi->dev_wake) && !atomic_read(&mhi->pending_pkts))
++        break;
++      lx_idle(2);
++    }
++    ath12k_hif_irq_disable(ab);
++    ath12k_hif_ce_irq_disable(ab);
++    (void)ath12k_hif_suspend(ab);
++    __atomic_store_n(&g_m3_dev_state, (uint32_t)mhi->dev_state, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_pm_state, (uint32_t)mhi->pm_state, __ATOMIC_RELAXED);
++    if (mhi->dev_state == MHI_STATE_M3) {
++      __atomic_add_fetch(&g_m3_entries, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, 0, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_SUSPENDED, __ATOMIC_RELEASE);
++      lx_log(6, "wifi: MHI M3 entered (dev_state=%u pm_state=%#x)", (unsigned)mhi->dev_state, (unsigned)mhi->pm_state);
++    } else {
++      ath12k_hif_ce_irq_enable(ab);
++      ath12k_hif_irq_enable(ab);
++      __atomic_add_fetch(&g_m3_fails, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, -EIO, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_ERROR, __ATOMIC_RELEASE);
++      lx_log(3, "wifi: MHI M3 enter failed (dev_state=%u pm_state=%#x wake=%d pend=%d)",
++             (unsigned)mhi->dev_state, (unsigned)mhi->pm_state,
++             atomic_read(&mhi->dev_wake), atomic_read(&mhi->pending_pkts));
++    }
++    return;
++  }
++  if (req == NW_M3_REQ_EXIT) {
++    if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_SUSPENDED) {
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++      return;
++    }
++    __atomic_store_n(&g_m3_state, NW_WIFI_M3_EXITING, __ATOMIC_RELEASE);
++    (void)ath12k_hif_resume(ab);
++    if (mhi->dev_state != MHI_STATE_M0) {
++      const uint32_t before_state = (uint32_t)mhi->dev_state;
++      int fr = mhi_pm_resume_force(mhi);
++      if (mhi->dev_state == MHI_STATE_M0) {
++        clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
++      }
++      lx_log(4, "wifi: MHI M3 normal resume left dev_state=%u, force resume -> %d (now %u)",
++             before_state, fr, (unsigned)mhi->dev_state);
++    }
++    ath12k_hif_ce_irq_enable(ab);
++    ath12k_hif_irq_enable(ab);
++    __atomic_store_n(&g_m3_dev_state, (uint32_t)mhi->dev_state, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_pm_state, (uint32_t)mhi->pm_state, __ATOMIC_RELAXED);
++    if (mhi->dev_state == MHI_STATE_M0) {
++      __atomic_add_fetch(&g_m3_exits, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, 0, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++      lx_log(6, "wifi: MHI M3 exited to M0 (pm_state=%#x)", (unsigned)mhi->pm_state);
++    } else {
++      __atomic_add_fetch(&g_m3_fails, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, -EIO, __ATOMIC_RELAXED);
++      /* Exit failed: report ERROR (not AWAKE) so the board counts exitFails
++         instead of a success; nw_wifi_step only parks on SUSPENDED and the
++         next ENTER is not blocked by ERROR, so the state machine self-heals. */
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_ERROR, __ATOMIC_RELEASE);
++      lx_log(3, "wifi: MHI M3 exit incomplete (dev_state=%u pm_state=%#x)",
++             (unsigned)mhi->dev_state, (unsigned)mhi->pm_state);
++    }
++  }
++}
++
++'''
++
++
++def patch_nw_wifi(s):
++    """Return nw_wifi.c with the M3 state machine injected (idempotent, anchored)."""
++    if MARKER in s:
++        return s
++    if s.count(INCLUDE_ANCHOR) != 1:
++        raise ValueError("unexpected nw_wifi.c layout at pci.h/dp_cmn.h includes")
++    if s.count(STEP_ANCHOR) != 1:
++        raise ValueError("unexpected nw_wifi.c layout at nw_wifi_step")
++    s = s.replace(INCLUDE_ANCHOR, INCLUDE_BLOCK, 1)
++    s = s.replace(STEP_ANCHOR, BLOCK + STEP_ANCHOR, 1)
++    s = s.replace(STEP_ANCHOR, STEP_ANCHOR + STEP_HOOK, 1)
++    if MARKER not in s:
++        raise ValueError("nw_wifi.c M3 injection failed")
++    return s
+diff --git a/tools/stage5-wifi/build-ath12k-objs.py b/tools/stage5-wifi/build-ath12k-objs.py
+index af3632a..affc14b 100644
+--- a/tools/stage5-wifi/build-ath12k-objs.py
++++ b/tools/stage5-wifi/build-ath12k-objs.py
+@@ -31,6 +31,9 @@ MAINLINE_UNIT = "src/nw_mainline.c"
+ AWDL_MAC_UNIT = "ath12k:mac.c"
+ AWDL_RESTART = Path(__file__).with_name("ath12k_awdl_restart.py")
+ STATION_PS = Path(__file__).with_name("ath12k_station_ps.py")
++WIFI_M3_UNIT = "src/nw_wifi.c"
++MHI_M3 = Path(__file__).with_name("ath12k_mhi_m3.py")
++X1E_WIFI_M3_ABI = ROOT / "tools/stage1-kc/native-wifi/X1EWifiM3.h"
+ AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
+ AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
+ 
+@@ -80,6 +83,8 @@ def job(line):
+         # nw_wifi_start() zeroes ath12k_debug_mask; send that store to a board-owned sink so X1EWifi can
+         # enable BOOT/QMI/PCI/HTC/MAC debug lines during bring-up (x1e-wifi-debug).
+         extra += ["-Dath12k_debug_mask=nw_board_debug_mask_sink"]
++        # 0027B-2: the in-memory M3 patch includes the shared board ABI header X1EWifiM3.h.
++        extra += ["-I", str(ROOT / "tools/stage1-kc/native-wifi")]
+     if name.startswith("src/") and not name.startswith("src/nw_cfg80211_") and name not in ("src/nw_awdl_bridge.c", "src/nw_fils.c", "src/nw_crypto_mac80211.c"):
+         extra += ["-I", str(SRC / "out/ath12k-src"), "-I", str(SRC / "out/ath12k-src/wifi7")]
+     if tree == "crypto" and name == "aes-siv.c":
+@@ -97,12 +102,14 @@ def compile_one(j):
+     source, dest, extra = j
+     unit = [str(source)]
+     contents = None
+-    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/mac.c"):
++    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / WIFI_M3_UNIT, SRC / "out/ath12k-src/mac.c"):
+         try:
+             if source == SRC / AWDL_UNIT:
+                 contents = patched_bridge(source)
+             elif source == SRC / MAINLINE_UNIT:
+                 contents = patched_mainline(source)
++            elif source == SRC / WIFI_M3_UNIT:
++                contents = patched_nw_wifi(source)
+             else:
+                 contents = patched_mac(source)
+         except ValueError as error:
+@@ -183,6 +190,18 @@ def station_ps_module():
+     return mod
+ 
+ 
++def m3_module():
++    spec = importlib.util.spec_from_file_location("ath12k_mhi_m3", MHI_M3)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def patched_nw_wifi(source):
++    # 0027B-2: patch in memory so a generated tree or an upstream source is never modified.
++    return m3_module().patch_nw_wifi(source.read_text())
++
++
+ def patched_mainline(source):
+     # 0024: patch in memory so a generated tree or an upstream source is never modified.
+     return station_ps_module().patch_mainline(source.read_text())
+@@ -204,6 +223,8 @@ def awdl_signature(source, extra):
+         patches = (AWDL_FIX, AWDL_SESSION)
+     elif source == SRC / MAINLINE_UNIT:
+         patches = (STATION_PS,)
++    elif source == SRC / WIFI_M3_UNIT:
++        patches = (MHI_M3, X1E_WIFI_M3_ABI)
+     else:
+         patches = (AWDL_RESTART, STATION_PS)
+     for path in (source, *patches, Path(__file__)):
+@@ -240,9 +261,9 @@ def build(incremental):
+     manifest = OBJ / "objects.json"
+     objects = [str(dest) for _, dest, _ in jobs]
+     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
+-        if all(dest.is_file() or source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT) for source, dest, _ in jobs):
++        if all(dest.is_file() or source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / WIFI_M3_UNIT) for source, dest, _ in jobs):
+             return (refresh_awdl_unit(AWDL_UNIT) or refresh_awdl_unit(AWDL_MAC_UNIT)
+-                    or refresh_awdl_unit(MAINLINE_UNIT))
++                    or refresh_awdl_unit(MAINLINE_UNIT) or refresh_awdl_unit(WIFI_M3_UNIT))
+     patch_bhie_hooks()
+     patch_reg_freq_range()
+     patch_dp_peer_id_zero()
