@@ -1,0 +1,388 @@
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 605859d..8c1f9be 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -5234,6 +5234,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+                 hidFn();
+             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
+                 gpuFn();
++            if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
++                wifiFn();
+         }
+         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+ #if X1E_USB4_HANDOFF
+@@ -5260,6 +5262,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+                 gpuFn();
+             if (auto hidFn = __atomic_load_n(&shared->hidPostWakeFn, __ATOMIC_ACQUIRE))
+                 hidFn();
++            if (auto wifiFn = __atomic_load_n(&shared->wifiPostWakeFn, __ATOMIC_ACQUIRE))
++                wifiFn();
+             __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
+         }
+         if (gov >= 1 && gX1ECpuGovCall) {
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+index 614d179..fa25545 100644
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -54,6 +54,12 @@ struct X1EPlatformShared {
+     // 0024 Tier-B: 1 while the battery saver is active -- GPU DCVS floors relax and
+     // NVMe APST / Wi-Fi PS follow the saver transitions (see X1ESaver.h).
+     volatile uint32_t batterySaver;
++
++    // 0027B-1: sleep IRQ quiescing for the PCIe4 Wi-Fi DWC iMSI line
++    // (INTID 173 / SPI 141, level-triggered). Tail-append only; adapted from
++    // upstream sqlsec/Snapdragon-Hackintosh PR #95 (Tinnci).
++    void (*volatile wifiPreSleepFn)(void);
++    void (*volatile wifiPostWakeFn)(void);
+ };
+ 
+ static inline X1EPlatformShared *x1ePlatformShared()
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index fbcad92..55680f2 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -47,6 +47,7 @@ extern "C" {
+ #include <libkern/c++/OSString.h>
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
++#include "X1EWifiSleepMask.h"
+ 
+ // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
+ extern "C" {
+@@ -604,6 +605,51 @@ volatile uint32_t gMsiIrqEmpty = 0;
+ uint32_t gMsiReadback = 0;
+ uint64_t gMsiRouter = 0;
+ 
++// 0027B-1: mask the DWC internal-MSI group during s2idle so the level-triggered
++// Wi-Fi line (SPI 141 / GIC INTID 173) cannot wake the SoC, while draining and
++// preserving latched 0x830 status bits. Adapted from upstream
++// sqlsec/Snapdragon-Hackintosh PR #95 (Tinnci).
++x1e_wifi_sleep::State gWifiSleepState;
++
++uint32_t wifiDbiR32(void *, uint32_t off) { return gDbi.r32(off); }
++void wifiDbiW32(void *, uint32_t off, uint32_t val) { gDbi.w32(off, val); }
++void wifiDbiBarrier() { __asm__ volatile("dsb sy" ::: "memory"); }
++const x1e_wifi_sleep::RegOps kWifiSleepOps = { nullptr, wifiDbiR32, wifiDbiW32, wifiDbiBarrier };
++
++void wifiPreSleep()
++{
++    if (!gDbi.va)
++        return;
++    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
++    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
++    const uint32_t drained = x1e_wifi_sleep::enterSleep(&gWifiSleepState, &kWifiSleepOps,
++                                                        attached, fallback, &gMsiPending);
++    const uint32_t cyc = __atomic_load_n(&gWifiSleepState.sleepCycles, __ATOMIC_RELAXED);
++    if (cyc <= 8u || (cyc & 63u) == 0u) {
++        xlog("sleep mask enter #%u: attached=%u fallback=%u mask=%#x->%#x drained=%#x\n",
++             cyc, attached ? 1u : 0u, fallback ? 1u : 0u, gWifiSleepState.savedMask,
++             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), drained);
++    }
++}
++
++void wifiPostWake()
++{
++    if (!gDbi.va)
++        return;
++    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
++    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
++    const uint32_t latched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps,
++                                                       attached, fallback, &gMsiPending);
++    const uint32_t cyc = __atomic_load_n(&gWifiSleepState.wakeCycles, __ATOMIC_RELAXED);
++    if (cyc <= 8u || (cyc & 63u) == 0u) {
++        xlog("sleep mask exit #%u: attached=%u fallback=%u mask=%#x latched=%#x pending=%#x\n",
++             cyc, attached ? 1u : 0u, fallback ? 1u : 0u,
++             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), latched,
++             __atomic_load_n(&gMsiPending, __ATOMIC_RELAXED));
++    }
++    wifiWake();
++}
++
+ void msiIrq(void *)
+ {
+     const uint32_t status = gDbi.r32(0x830);
+@@ -613,7 +659,7 @@ void msiIrq(void *)
+         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
+         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
+         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
+-    } else {
++    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
+         const uint32_t empty = gMsiIrqEmpty + 1u;
+         gMsiIrqEmpty = empty;
+         if (empty > 100000u) {
+@@ -641,6 +687,10 @@ void msiAttach()
+     const IOReturn rc = armcpu_spi_attach(32u + kWifiMsiSpi, false, msiIrq, nullptr, &gMsiReadback, &gMsiRouter);
+     if (rc == kIOReturnSuccess) {
+         __atomic_store_n(&gMsiAttached, true, __ATOMIC_RELEASE);
++        if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
++            __atomic_store_n(&shared->wifiPreSleepFn, wifiPreSleep, __ATOMIC_RELEASE);
++            __atomic_store_n(&shared->wifiPostWakeFn, wifiPostWake, __ATOMIC_RELEASE);
++        }
+         nw_wifi_irq_mode(1);
+         xlog("MSI IRQ attached: SPI %u (INTID %u) rb=%#x router=%#llx\n",
+              kWifiMsiSpi, 32u + kWifiMsiSpi, gMsiReadback, static_cast<unsigned long long>(gMsiRouter));
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h b/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+new file mode 100644
+index 0000000..c64020a
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EWifiSleepMask.h: Pure testable state machine for masking PCIe DWC internal-MSI
++// group 0 (0x82C) during system s2idle sleep so level-triggered INTID 173 (SPI 141)
++// does not wake the SoC every ~80 ms, while preserving latched 0x830 status bits.
++//
++// SFA14-11 0027B-1: adapted from upstream sqlsec/Snapdragon-Hackintosh PR #95
++// (Tinnci, fix(wifi): mask DWC iMSI group 0 during s2idle sleep).
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_wifi_sleep {
++
++static constexpr uint32_t kDwcMsiEnableOff = 0x828u;
++static constexpr uint32_t kDwcMsiMaskOff   = 0x82Cu;
++static constexpr uint32_t kDwcMsiStatusOff = 0x830u;
++
++struct RegOps {
++    void *ctx;
++    uint32_t (*r32)(void *ctx, uint32_t off);
++    void (*w32)(void *ctx, uint32_t off, uint32_t val);
++    void (*barrier)(void);
++};
++
++struct State {
++    volatile uint32_t sleeping = 0u;
++    volatile uint32_t maskedBySleep = 0u;
++    volatile uint32_t sleepCycles = 0u;
++    volatile uint32_t wakeCycles = 0u;
++    volatile uint32_t drainedBits = 0u;
++    uint32_t savedMask = 0u;
++};
++
++// Enter sleep: mask DWC iMSI group 0 (0x82C) while leaving enable (0x828) intact,
++// then drain any already-latched 0x830 status bits into *pendingOut and W1C them
++// so the level-triggered SPI 141 / INTID 173 line drops low before WFI.
++static inline uint32_t enterSleep(State *st, const RegOps *ops, bool msiAttached,
++                                  bool stormFallback, volatile uint32_t *pendingOut)
++{
++    if (!st || !ops || !ops->r32 || !ops->w32)
++        return 0u;
++    __atomic_store_n(&st->sleeping, 1u, __ATOMIC_RELEASE);
++    if (!msiAttached || stormFallback)
++        return 0u;
++    if (!__atomic_load_n(&st->maskedBySleep, __ATOMIC_ACQUIRE)) {
++        st->savedMask = ops->r32(ops->ctx, kDwcMsiMaskOff);
++        __atomic_store_n(&st->maskedBySleep, 1u, __ATOMIC_RELEASE);
++    }
++    ops->w32(ops->ctx, kDwcMsiMaskOff, 0xffffffffu);
++    if (ops->barrier)
++        ops->barrier();
++    const uint32_t stale = ops->r32(ops->ctx, kDwcMsiStatusOff);
++    if (stale) {
++        if (pendingOut)
++            __atomic_fetch_or(pendingOut, stale, __ATOMIC_RELEASE);
++        ops->w32(ops->ctx, kDwcMsiStatusOff, stale);
++        if (ops->barrier)
++            ops->barrier();
++        __atomic_fetch_or(&st->drainedBits, stale, __ATOMIC_RELAXED);
++    }
++    __atomic_add_fetch(&st->sleepCycles, 1u, __ATOMIC_RELAXED);
++    return stale;
++}
++
++// Exit sleep: drain any status bits latched while masked (without losing them),
++// clear them via W1C before unmasking 0x82C, restore savedMask if MSI is still
++// active, and clear sleeping.
++static inline uint32_t exitSleep(State *st, const RegOps *ops, bool msiAttached,
++                                 bool stormFallback, volatile uint32_t *pendingOut)
++{
++    if (!st || !ops || !ops->r32 || !ops->w32)
++        return 0u;
++    const bool wasMasked = __atomic_exchange_n(&st->maskedBySleep, 0u, __ATOMIC_ACQ_REL) != 0u;
++    uint32_t latched = 0u;
++    if (wasMasked) {
++        latched = ops->r32(ops->ctx, kDwcMsiStatusOff);
++        if (latched) {
++            if (pendingOut)
++                __atomic_fetch_or(pendingOut, latched, __ATOMIC_RELEASE);
++            ops->w32(ops->ctx, kDwcMsiStatusOff, latched);
++            if (ops->barrier)
++                ops->barrier();
++            __atomic_fetch_or(&st->drainedBits, latched, __ATOMIC_RELAXED);
++        }
++        if (msiAttached && !stormFallback) {
++            ops->w32(ops->ctx, kDwcMsiMaskOff, st->savedMask);
++            if (ops->barrier)
++                ops->barrier();
++        }
++        __atomic_add_fetch(&st->wakeCycles, 1u, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&st->sleeping, 0u, __ATOMIC_RELEASE);
++    return latched;
++}
++
++} // namespace x1e_wifi_sleep
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_sleep_mask.cpp b/tools/stage1-kc/native-wifi/test_wifi_sleep_mask.cpp
+new file mode 100644
+index 0000000..8807c21
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_sleep_mask.cpp
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// Host ASan/UBSan tests for X1EWifiSleepMask (PCIe DWC iMSI sleep masking).
++// SFA14-11 0027B-1: adapted from upstream sqlsec/Snapdragon-Hackintosh PR #95
++// (Tinnci, test_wifi_sleep_mask.cpp).
++#include "X1EWifiSleepMask.h"
++
++#include <cstdint>
++#include <cstdio>
++
++using namespace x1e_wifi_sleep;
++
++static int gFailures = 0;
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++        ++gFailures; \
++    } \
++} while (0)
++
++struct FakeDbi {
++    uint32_t enable = 0xffffffffu;
++    uint32_t mask = 0u;
++    uint32_t status = 0u;
++    uint32_t writes = 0u;
++    uint32_t barriers = 0u;
++    bool unmaskedWhileStatusPending = false;
++
++    bool irqAsserted() const { return (status & enable & ~mask) != 0u; }
++};
++
++static uint32_t fakeR32(void *ctx, uint32_t off)
++{
++    auto *d = static_cast<FakeDbi *>(ctx);
++    switch (off) {
++    case kDwcMsiEnableOff: return d->enable;
++    case kDwcMsiMaskOff:   return d->mask;
++    case kDwcMsiStatusOff: return d->status;
++    default: return 0u;
++    }
++}
++
++static void fakeW32(void *ctx, uint32_t off, uint32_t val)
++{
++    auto *d = static_cast<FakeDbi *>(ctx);
++    d->writes++;
++    switch (off) {
++    case kDwcMsiEnableOff:
++        d->enable = val;
++        break;
++    case kDwcMsiMaskOff:
++        d->mask = val;
++        if ((d->status & d->enable & ~d->mask) != 0u)
++            d->unmaskedWhileStatusPending = true;
++        break;
++    case kDwcMsiStatusOff:
++        d->status &= ~val; // W1C
++        break;
++    default:
++        break;
++    }
++}
++
++static void fakeBarrier() {}
++
++static void testMaskDrainAndRestore()
++{
++    FakeDbi dbi;
++    dbi.mask = 0x00000010u; // non-zero prior mask must be preserved
++    dbi.status = 0x00000005u; // already-asserted level IRQ at sleep entry
++    CHECK(dbi.irqAsserted());
++
++    RegOps ops = { &dbi, fakeR32, fakeW32, fakeBarrier };
++    State st;
++    volatile uint32_t pending = 0u;
++
++    // Enter sleep: masks 0x82C, leaves 0x828 enabled, drains 0x830 into pending, drops IRQ line.
++    uint32_t stale = enterSleep(&st, &ops, true, false, &pending);
++    CHECK(stale == 0x00000005u);
++    CHECK(st.sleeping == 1u && st.maskedBySleep == 1u);
++    CHECK(dbi.enable == 0xffffffffu);
++    CHECK(dbi.mask == 0xffffffffu);
++    CHECK(dbi.status == 0u);
++    CHECK(!dbi.irqAsserted());
++    CHECK(pending == 0x00000005u);
++    CHECK(st.sleepCycles == 1u);
++
++    // Calling enterSleep twice must not clobber savedMask.
++    dbi.status = 0x00000002u;
++    CHECK(!dbi.irqAsserted());
++    uint32_t stale2 = enterSleep(&st, &ops, true, false, &pending);
++    CHECK(stale2 == 0x00000002u);
++    CHECK(st.savedMask == 0x00000010u);
++    CHECK(dbi.status == 0u && pending == 0x00000007u);
++
++    // New MSI arrives during sleep: latched in 0x830, line stays low because 0x82C is masked.
++    dbi.status = 0x00000008u;
++    CHECK(!dbi.irqAsserted());
++
++    // Exit sleep: drains 0x830 BEFORE unmasking 0x82C, restores savedMask 0x10.
++    uint32_t latched = exitSleep(&st, &ops, true, false, &pending);
++    CHECK(latched == 0x00000008u);
++    CHECK(!dbi.unmaskedWhileStatusPending);
++    CHECK(dbi.status == 0u);
++    CHECK(dbi.mask == 0x00000010u);
++    CHECK(dbi.enable == 0xffffffffu);
++    CHECK(pending == 0x0000000fu);
++    CHECK(st.sleeping == 0u && st.maskedBySleep == 0u);
++    CHECK(st.wakeCycles == 1u && st.drainedBits == 0x0000000fu);
++
++    // Idempotent second exitSleep is a no-op.
++    CHECK(exitSleep(&st, &ops, true, false, &pending) == 0u);
++    CHECK(st.wakeCycles == 1u);
++}
++
++static void testFallbackAndUnattached()
++{
++    FakeDbi dbi;
++    dbi.status = 0x1u;
++    RegOps ops = { &dbi, fakeR32, fakeW32, fakeBarrier };
++    State st;
++    volatile uint32_t pending = 0u;
++
++    // Unattached polling mode must not touch DBI registers.
++    CHECK(enterSleep(&st, &ops, false, false, &pending) == 0u);
++    CHECK(dbi.writes == 0u && dbi.mask == 0u && dbi.status == 0x1u);
++    CHECK(st.sleeping == 1u && st.maskedBySleep == 0u);
++    CHECK(exitSleep(&st, &ops, false, false, &pending) == 0u);
++    CHECK(dbi.writes == 0u && st.sleeping == 0u);
++
++    // Storm fallback happening during sleep must NOT unmask 0x82C on wake,
++    // while still draining 0x830 safely.
++    dbi.status = 0x4u;
++    CHECK(enterSleep(&st, &ops, true, false, &pending) == 0x4u);
++    dbi.status = 0x8u;
++    CHECK(exitSleep(&st, &ops, true, true, &pending) == 0x8u);
++    CHECK(dbi.mask == 0xffffffffu);
++    CHECK(pending == 0xcu);
++    CHECK(st.sleeping == 0u && st.maskedBySleep == 0u);
++
++    // Null arguments are ignored cleanly.
++    CHECK(enterSleep(nullptr, &ops, true, false, &pending) == 0u);
++    CHECK(exitSleep(&st, nullptr, true, false, &pending) == 0u);
++}
++
++int main()
++{
++    testMaskDrainAndRestore();
++    testFallbackAndUnattached();
++    if (gFailures != 0) {
++        std::fprintf(stderr, "test_wifi_sleep_mask: %d failure(s)\n", gFailures);
++        return 1;
++    }
++    std::printf("test_wifi_sleep_mask: PASS\n");
++    return 0;
++}
