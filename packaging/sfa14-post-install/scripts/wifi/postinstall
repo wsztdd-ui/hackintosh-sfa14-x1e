@@ -2,10 +2,16 @@
 set -eu
 
 LOG="/var/log/sfa14-post-install.log"
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/dev/null"
+fi
 TARGET="${3:-/}"
 
 log() {
-  printf '[%s] [wifi] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+  _msg="[${_ts}] [wifi] $*"
+  printf '%s\n' "$_msg" || true
+  printf '%s\n' "$_msg" >>"$LOG" 2>/dev/null || true
 }
 
 if [ "$TARGET" != "/" ]; then
@@ -15,13 +21,29 @@ fi
 
 if /usr/sbin/sysctl -n debug.x1e_wifi_install >/dev/null 2>&1; then
   WIFI_INST="$(mktemp /tmp/x1e-wifi-install.XXXXXX.sh)"
-  /usr/sbin/sysctl -b debug.x1e_wifi_install > "$WIFI_INST"
-  if sh "$WIFI_INST" >>"$LOG" 2>&1; then
-    log "Installed and started x1e-wpa_supplicant from kernel addon."
+  trap 'rm -f "$WIFI_INST"' EXIT
+  if ! /usr/sbin/sysctl -b debug.x1e_wifi_install >"$WIFI_INST" 2>>"$LOG"; then
+    log "WARN: reading debug.x1e_wifi_install failed; skipping."
+  elif [ ! -s "$WIFI_INST" ]; then
+    log "WARN: debug.x1e_wifi_install returned an empty script; skipping."
   else
-    log "WARN: x1e-wpa_supplicant installer script returned non-zero (see $LOG)."
+    BYTES="$(wc -c < "$WIFI_INST" | tr -d ' ')"
+    BAD_BYTES="$(LC_ALL=C od -An -tu1 "$WIFI_INST" | awk '{ for (i = 1; i <= NF; i++) { b = $i; if ((b < 32 && b != 9 && b != 10 && b != 13) || b == 127) n++ } } END { print n + 0 }')"
+    LINES="$(awk 'END { print NR + 0 }' "$WIFI_INST")"
+    if [ "$BYTES" -gt 524288 ]; then
+      log "WARN: debug.x1e_wifi_install is too large (${BYTES} bytes); skipping."
+    elif [ "$BAD_BYTES" -ne 0 ]; then
+      log "WARN: debug.x1e_wifi_install is not plain text (${BAD_BYTES} control byte(s)); skipping."
+    elif [ "$LINES" -lt 1 ] || [ "$LINES" -gt 2000 ]; then
+      log "WARN: debug.x1e_wifi_install has unexpected line count (${LINES}); skipping."
+    elif sh "$WIFI_INST" >>"$LOG" 2>&1; then
+      log "Installed and started x1e-wpa_supplicant from kernel addon."
+    else
+      log "WARN: x1e-wpa_supplicant installer script returned non-zero (see $LOG)."
+    fi
   fi
   rm -f "$WIFI_INST"
+  trap - EXIT
 else
   log "NOTE: debug.x1e_wifi_install sysctl not present; boot with Wi-Fi addon enabled and re-run to install x1e-wpa_supplicant."
 fi

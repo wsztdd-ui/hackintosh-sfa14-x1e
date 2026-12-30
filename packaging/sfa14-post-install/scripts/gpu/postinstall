@@ -2,6 +2,9 @@
 set -eu
 
 LOG="/var/log/sfa14-post-install.log"
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/dev/null"
+fi
 TARGET="${3:-/}"
 if [ "$TARGET" = "/" ]; then
   PREFIX=""
@@ -10,7 +13,10 @@ else
 fi
 
 log() {
-  printf '[%s] [gpu] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+  _msg="[${_ts}] [gpu] $*"
+  printf '%s\n' "$_msg" || true
+  printf '%s\n' "$_msg" >>"$LOG" 2>/dev/null || true
 }
 
 GPUB="${PREFIX}/Library/GPUBundles"
@@ -19,7 +25,9 @@ if [ ! -d "$GPUB" ]; then
   exit 0
 fi
 
-chown -R root:wheel "$GPUB"
+if [ -z "$PREFIX" ]; then
+  chown -R root:wheel "$GPUB" 2>/dev/null || log "WARN: could not chown $GPUB."
+fi
 
 if [ -d "$GPUB/XnuCpuMetal.bundle" ]; then
   chmod -R go-w "$GPUB/XnuCpuMetal.bundle"
@@ -28,17 +36,25 @@ fi
 
 if [ -d "$GPUB/NativeAdrenoMetalV2.bundle" ]; then
   chmod -R go-w "$GPUB/NativeAdrenoMetalV2.bundle"
-  /usr/bin/codesign --force --sign - --pagesize 4096 \
-    --identifier org.x1e.NativeAdrenoMetalV2 \
-    "$GPUB/NativeAdrenoMetalV2.bundle" >>"$LOG" 2>&1 || true
-  touch "$GPUB/NativeAdrenoMetal.publish"
-  chown root:wheel "$GPUB/NativeAdrenoMetal.publish"
-  chmod 644 "$GPUB/NativeAdrenoMetal.publish"
-  if /usr/bin/codesign --verify --strict "$GPUB/NativeAdrenoMetalV2.bundle" >>"$LOG" 2>&1; then
-    log "Installed and verified NativeAdrenoMetalV2.bundle + publish marker"
-  else
-    log "WARN: NativeAdrenoMetalV2.bundle codesign verification returned non-zero (see log)"
+  PUBLISH="$GPUB/NativeAdrenoMetal.publish"
+  # Never leave a publish marker behind unless signing AND strict verification both succeed.
+  rm -f "$PUBLISH"
+  if ! /usr/bin/codesign --force --sign - --pagesize 4096 \
+      --identifier org.x1e.NativeAdrenoMetalV2 \
+      "$GPUB/NativeAdrenoMetalV2.bundle" >>"$LOG" 2>&1; then
+    log "ERROR: ad-hoc codesign failed for NativeAdrenoMetalV2.bundle; publish marker not created."
+    exit 1
   fi
+  if ! /usr/bin/codesign --verify --strict "$GPUB/NativeAdrenoMetalV2.bundle" >>"$LOG" 2>&1; then
+    log "ERROR: codesign --verify --strict failed for NativeAdrenoMetalV2.bundle; publish marker not created."
+    exit 1
+  fi
+  touch "$PUBLISH"
+  if [ -z "$PREFIX" ]; then
+    chown root:wheel "$PUBLISH" 2>/dev/null || log "WARN: could not chown $PUBLISH."
+  fi
+  chmod 644 "$PUBLISH"
+  log "Installed and verified NativeAdrenoMetalV2.bundle + publish marker"
 fi
 
 exit 0

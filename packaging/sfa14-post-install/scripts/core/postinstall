@@ -2,6 +2,9 @@
 set -eu
 
 LOG="/var/log/sfa14-post-install.log"
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/dev/null"
+fi
 TARGET="${3:-/}"
 if [ "$TARGET" = "/" ]; then
   PREFIX=""
@@ -10,7 +13,18 @@ else
 fi
 
 log() {
-  printf '[%s] [core] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+  _msg="[${_ts}] [core] $*"
+  printf '%s\n' "$_msg" || true
+  printf '%s\n' "$_msg" >>"$LOG" 2>/dev/null || true
+}
+
+# Ownership is only changed on the running system volume; an alternate target
+# volume keeps whatever ownership the payload/installer gave it.
+fix_owner() {
+  if [ -z "$PREFIX" ]; then
+    chown root:wheel "$1" 2>/dev/null || log "WARN: could not chown $1."
+  fi
 }
 
 log "Applying CoreAnimation / WindowServer preferences..."
@@ -22,7 +36,7 @@ for base in com.apple.windowserver .GlobalPreferences; do
   /usr/bin/defaults write "$plist" CAEnableIOSurfaceCompression -int 0
   /usr/bin/defaults write "$plist" CAEnableDeepFramebuffer -int 0
   chmod 644 "${plist}.plist"
-  chown root:wheel "${plist}.plist"
+  fix_owner "${plist}.plist"
 done
 
 log "Disabling macOS automatic updates..."
@@ -33,13 +47,13 @@ SU_PLIST="${PREF_DIR}/com.apple.SoftwareUpdate"
 /usr/bin/defaults write "$SU_PLIST" ConfigDataInstall -bool false
 /usr/bin/defaults write "$SU_PLIST" CriticalUpdateInstall -bool false
 chmod 644 "${SU_PLIST}.plist"
-chown root:wheel "${SU_PLIST}.plist"
+fix_owner "${SU_PLIST}.plist"
 
 COMMERCE_PLIST="${PREF_DIR}/com.apple.commerce"
 /usr/bin/defaults write "$COMMERCE_PLIST" AutoUpdate -bool false
 /usr/bin/defaults write "$COMMERCE_PLIST" AutoUpdateRestartRequired -bool false
 chmod 644 "${COMMERCE_PLIST}.plist"
-chown root:wheel "${COMMERCE_PLIST}.plist"
+fix_owner "${COMMERCE_PLIST}.plist"
 
 if [ -z "$PREFIX" ] && command -v softwareupdate >/dev/null 2>&1; then
   /usr/sbin/softwareupdate --schedule off >>"$LOG" 2>&1 || true
@@ -47,7 +61,7 @@ fi
 
 ABSENTD="${PREFIX}/usr/local/libexec/x1e-absentd"
 if [ -f "$ABSENTD" ]; then
-  chown root:wheel "$ABSENTD"
+  fix_owner "$ABSENTD"
   chmod 755 "$ABSENTD"
   /usr/bin/codesign --force --sign - --timestamp=none "$ABSENTD" >>"$LOG" 2>&1 || true
   log "Verified x1e-absentd at $ABSENTD"

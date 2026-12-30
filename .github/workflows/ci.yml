@@ -1,0 +1,140 @@
+name: ci
+
+on:
+  push:
+    branches: [main, 'sfa14-11-*']
+  pull_request:
+
+jobs:
+  scripts:
+    name: shell syntax and patch headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bash syntax check (bash -n)
+        run: |
+          set -euo pipefail
+          status=0
+          while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            first="$(head -n 1 "$f" 2>/dev/null || true)"
+            case "$first" in
+              *bash*)
+                if ! bash -n "$f"; then echo "FAIL bash -n: $f"; status=1; else echo "ok bash -n: $f"; fi
+                ;;
+            esac
+          done < <(git ls-files '*.sh' 'scripts/*')
+          exit "$status"
+
+      - name: POSIX sh syntax check (sh -n)
+        run: |
+          set -euo pipefail
+          status=0
+          while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            first="$(head -n 1 "$f" 2>/dev/null || true)"
+            case "$first" in
+              *"/bin/sh"*)
+                if ! sh -n "$f"; then echo "FAIL sh -n: $f"; status=1; else echo "ok sh -n: $f"; fi
+                ;;
+            esac
+          done < <(git ls-files 'packaging/*' 'scripts/*')
+          exit "$status"
+
+      - name: Patch headers and series consistency
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path(".")
+          errors = []
+
+          def check_patch(path: Path) -> None:
+              data = path.read_bytes()
+              if not data.strip():
+                  errors.append(f"{path}: empty patch")
+                  return
+              if b"\x00" in data:
+                  errors.append(f"{path}: contains NUL bytes")
+              text = data.decode("utf-8", errors="replace")
+              lines = text.splitlines()
+              if not any(line.startswith("--- ") for line in lines) or not any(line.startswith("+++ ") for line in lines):
+                  errors.append(f"{path}: missing unified-diff ---/+++ header")
+              proc = subprocess.run(["git", "apply", "--numstat", str(path)], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  errors.append(f"{path}: git apply --numstat failed: {proc.stderr.strip()}")
+              elif not proc.stdout.strip():
+                  errors.append(f"{path}: no files parsed by git apply --numstat")
+
+          top = sorted(root.glob("patches/*.patch"))
+          xnu = sorted(root.glob("patches/xnu/*.patch"))
+          ath = sorted(root.glob("patches/ath12k/*.patch"))
+          for p in top + xnu + ath:
+              check_patch(p)
+
+          script = (root / "scripts/apply-patches.sh").read_text(encoding="utf-8")
+
+          def array(name: str):
+              m = re.search(rf"^{name}=\((.*?)\)$", script, re.S | re.M)
+              if not m:
+                  errors.append(f"scripts/apply-patches.sh: missing {name}=(...) array")
+                  return []
+              return re.findall(r"[^\s()]+", m.group(1))
+
+          kc = array("KC_PATCHES")
+          xnu_series = array("XNU_PATCHES")
+          special = {"0002-armcpu-irq-init-order.patch", "0003-unixnu-gop-max-mode.patch"}
+          for name in kc:
+              if not (root / "patches" / name).is_file():
+                  errors.append(f"KC_PATCHES references missing patches/{name}")
+          top_names = {p.name for p in top}
+          for name in sorted(top_names - set(kc) - special):
+              errors.append(f"patches/{name} is not listed in KC_PATCHES")
+          for name in xnu_series:
+              if not (root / "patches/xnu" / name).is_file():
+                  errors.append(f"XNU_PATCHES references missing patches/xnu/{name}")
+          xnu_names = {p.name for p in xnu}
+          for name in sorted(xnu_names - set(xnu_series)):
+              errors.append(f"patches/xnu/{name} is not listed in XNU_PATCHES")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"OK: {len(top)} top-level patches, {len(xnu)} XNU patches, {len(ath)} ath12k patches; series lists consistent")
+          PY
+
+  apply-patches:
+    name: clean baseline apply + idempotency + negative control
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone clean Snapdragon-Hackintosh at c0d3d98
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/sqlsec/Snapdragon-Hackintosh.git /tmp/snapdragon-hackintosh
+          git -C /tmp/snapdragon-hackintosh checkout c0d3d9870e02ab16f64d8cd9a497426002b2ec89
+
+      - name: First apply
+        run: bash scripts/apply-patches.sh /tmp/snapdragon-hackintosh
+
+      - name: Idempotent re-run
+        run: bash scripts/apply-patches.sh /tmp/snapdragon-hackintosh
+
+      - name: Negative control (missing patched file must fail)
+        run: |
+          set -euo pipefail
+          rm /tmp/snapdragon-hackintosh/tools/stage1-kc/native-display/SfaPowerProfile.h
+          if bash scripts/apply-patches.sh /tmp/snapdragon-hackintosh > /tmp/apply-neg.log 2>&1; then
+            echo "ERROR: apply-patches.sh succeeded after deleting a patched file" >&2
+            cat /tmp/apply-neg.log
+            exit 1
+          fi
+          grep -q "patched file is missing" /tmp/apply-neg.log
+          echo "negative control OK"

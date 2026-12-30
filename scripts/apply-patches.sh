@@ -8,6 +8,11 @@
 # series entries added by 0018/0020 (0046/0047/0049/0050) target the XNU source
 # tree (build/xnu-x1e/xnu) and require a full kernel rebuild, not KC_ONLY=1.
 #
+# State: $TARGET/.sfa14-patches-applied/manifest.v1 records the target base SHA,
+# every applied patch's SHA256 and the post-apply SHA256 of every touched file.
+# Re-runs verify the manifest first; a missing or modified patched file is a hard
+# error instead of being silently treated as "already applied".
+#
 # Note: patches/ath12k/0001-station-power-save-sfa14.patch is a standalone audit
 # reference equivalent to the in-memory patcher wired by 0023f; do not apply it
 # separately.
@@ -17,24 +22,147 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:-$HOME/Snapdragon-Hackintosh}"
 
 [[ -d "$TARGET/.git" ]] || { echo "ERROR: $TARGET is not a Snapdragon-Hackintosh git repo" >&2; exit 1; }
+TARGET="$(cd "$TARGET" && pwd)"
 
 echo "==> Target: $TARGET"
 git -C "$TARGET" rev-parse --short HEAD
+BASE_SHA="$(git -C "$TARGET" rev-parse HEAD)"
 
 STATE_DIR="$TARGET/.sfa14-patches-applied"
+MANIFEST="$STATE_DIR/manifest.v1"
+STATE_VALID=0
+MANIFEST_DIRTY=0
+
+WORK="$(mktemp -d /tmp/sfa14-apply.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+RECORDS="$WORK/records"   # patch <name> <sha256>
+TOUCHED="$WORK/touched"   # target-relative paths
+: > "$RECORDS"
+: > "$TOUCHED"
+
+sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+record_patch() {
+  local name="$1"
+  local sha
+  sha="$(sha256_of "$REPO_ROOT/patches/$name")"
+  if ! grep -q "^patch $name " "$RECORDS"; then
+    printf 'patch %s %s\n' "$name" "$sha" >> "$RECORDS"
+    MANIFEST_DIRTY=1
+  fi
+}
+
+record_file() {
+  if ! grep -qxF "$1" "$TOUCHED"; then
+    printf '%s\n' "$1" >> "$TOUCHED"
+    MANIFEST_DIRTY=1
+  fi
+}
+
+record_git_patch_files() {
+  local p="$1"
+  local rel
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    record_file "$rel"
+  done < <(git -C "$TARGET" apply --numstat "$p" 2>/dev/null | awk '{print $3}')
+}
+
+# Verify an existing manifest: base SHA, every patch SHA256 and every touched file's SHA256.
+# Any mismatch is a hard error (prevents the old ".sfa14-patches-applied marker" false positive).
+verify_manifest() {
+  [[ -f "$MANIFEST" ]] || return 1
+  local mbase
+  mbase="$(awk '$1 == "base" { print $2; exit }' "$MANIFEST")"
+  if [[ -z "$mbase" ]]; then
+    echo "ERROR: corrupt patch-state manifest $MANIFEST (no base commit)" >&2
+    exit 1
+  fi
+  if [[ "$mbase" != "$BASE_SHA" ]]; then
+    echo "ERROR: patch-state base commit mismatch: manifest has ${mbase}, target HEAD is $BASE_SHA" >&2
+    echo "       Use a clean c0d3d98 checkout or restore the tree before re-running." >&2
+    exit 1
+  fi
+  local kind a b p cur rel
+  while read -r kind a b; do
+    case "$kind" in
+      patch)
+        p="$REPO_ROOT/patches/$a"
+        [[ -f "$p" ]] || { echo "ERROR: manifest references missing patch $a" >&2; exit 1; }
+        cur="$(sha256_of "$p")"
+        if [[ "$cur" != "$b" ]]; then
+          echo "ERROR: patch $a changed since the state was recorded (manifest $b, current $cur)" >&2
+          echo "       Use a clean c0d3d98 checkout and re-apply." >&2
+          exit 1
+        fi
+        printf 'patch %s %s\n' "$a" "$cur" >> "$RECORDS"
+        ;;
+      file)
+        rel="$a"
+        if [[ ! -f "$TARGET/$rel" ]]; then
+          echo "ERROR: patched file is missing: $rel (state manifest in $STATE_DIR is stale)" >&2
+          echo "       Restore $rel or use a clean c0d3d98 checkout." >&2
+          exit 1
+        fi
+        cur="$(sha256_of "$TARGET/$rel")"
+        if [[ "$cur" != "$b" ]]; then
+          echo "ERROR: patched file was modified after patching: $rel (manifest $b, current $cur)" >&2
+          echo "       Restore $rel or use a clean c0d3d98 checkout." >&2
+          exit 1
+        fi
+        printf '%s\n' "$rel" >> "$TOUCHED"
+        ;;
+    esac
+  done < <(grep -v '^[[:space:]]*#' "$MANIFEST" || true)
+  STATE_VALID=1
+  return 0
+}
+
+write_manifest() {
+  [[ "$MANIFEST_DIRTY" == 1 || "$STATE_VALID" == 0 ]] || return 0
+  mkdir -p "$STATE_DIR"
+  local tmp="$STATE_DIR/.manifest.v1.$$"
+  {
+    echo "# sfa14-patches manifest v1"
+    echo "base $BASE_SHA"
+    sort -u "$RECORDS"
+    while IFS= read -r rel; do
+      [[ -n "$rel" && -f "$TARGET/$rel" ]] || continue
+      printf 'file %s %s\n' "$rel" "$(sha256_of "$TARGET/$rel")"
+    done < <(sort -u "$TOUCHED")
+  } > "$tmp"
+  mv -f "$tmp" "$MANIFEST"
+  # Drop legacy per-patch marker files (the old state format).
+  find "$STATE_DIR" -maxdepth 1 -type f ! -name manifest.v1 -delete 2>/dev/null || true
+  STATE_VALID=1
+  MANIFEST_DIRTY=0
+}
+
+if [[ -f "$MANIFEST" ]]; then
+  echo "==> Verifying existing patch-state manifest ($MANIFEST)..."
+  verify_manifest
+  echo "    manifest OK ($(grep -c '^patch ' "$RECORDS" || true) patches, $(grep -c '^file ' "$MANIFEST" || true) files)"
+fi
 
 apply_repo_patch() {
   local name="$1"
   local p="$REPO_ROOT/patches/$name"
+  local sha
   [[ -f "$p" ]] || { echo "ERROR: missing $p" >&2; exit 1; }
-  if [[ -f "$STATE_DIR/$name" ]] && ! git -C "$TARGET" apply --check "$p" 2>/dev/null; then
-    echo "    skipped  $name (already applied)"
-    return 0
+  sha="$(sha256_of "$p")"
+  if [[ "$STATE_VALID" == 1 ]]; then
+    if grep -qxF "patch $name $sha" "$RECORDS"; then
+      echo "    present  $name"
+      return 0
+    fi
+    echo "ERROR: state manifest exists but $name is not recorded; state is inconsistent" >&2
+    echo "       Use a clean c0d3d98 checkout." >&2
+    exit 1
   fi
   if git -C "$TARGET" apply --check "$p" 2>/dev/null; then
     git -C "$TARGET" apply "$p"
-    mkdir -p "$STATE_DIR"
-    touch "$STATE_DIR/$name"
+    record_patch "$name"
+    record_git_patch_files "$p"
     echo "    applied  $name"
   else
     echo "ERROR: $name does not apply cleanly to $TARGET (this script expects a clean c0d3d98 checkout, patches applied in order)" >&2
@@ -88,22 +216,42 @@ for p in "${KC_PATCHES[@]}"; do
 done
 
 # 0002: ArmCpu IRQ init order — patch the generated build tree (not tracked in the repo).
-PATCH2="$REPO_ROOT/patches/0002-armcpu-irq-init-order.patch"
-for ARMCPU in \
-  "$TARGET/build/xnu-x1e/platform/ArmCpu/ArmCpu.cpp" \
-  "$TARGET/build/xnu-x1e/26C60/platform/ArmCpu/ArmCpu.cpp"; do
-  if [[ -f "$ARMCPU" ]]; then
-    echo "==> Checking ArmCpu IRQ init order in $ARMCPU..."
+PATCH2_NAME="0002-armcpu-irq-init-order.patch"
+PATCH2="$REPO_ROOT/patches/$PATCH2_NAME"
+[[ -f "$PATCH2" ]] || { echo "ERROR: missing $PATCH2" >&2; exit 1; }
+if ! head -n 5 "$PATCH2" | grep -q '^--- ' || ! head -n 5 "$PATCH2" | grep -q '^+++ '; then
+  echo "ERROR: $PATCH2 is not a unified diff (missing ---/+++ header)" >&2
+  exit 1
+fi
+ARMCPU_FILES=()
+if [[ -d "$TARGET/build" ]]; then
+  while IFS= read -r f; do
+    ARMCPU_FILES+=("$f")
+  done < <(find "$TARGET/build" -type f -path '*/platform/ArmCpu/ArmCpu.cpp' | sort)
+fi
+if [[ ${#ARMCPU_FILES[@]} -eq 0 ]]; then
+  echo "==> Note: build/*/platform/ArmCpu/ArmCpu.cpp not found under $TARGET/build; 0002 will be applied once the build tree exists."
+else
+  for ARMCPU in "${ARMCPU_FILES[@]}"; do
+    rel="${ARMCPU#"$TARGET"/}"
     if grep -q "Newer kernels boot the processor from ml_processor_register" "$ARMCPU"; then
-      echo "    already patched (skipping)."
-    else
-      cp -n "$ARMCPU" "${ARMCPU}.orig" 2>/dev/null || true
-      (cd "$TARGET" && patch -p0 -i "$PATCH2") || {
-        echo "WARNING: could not auto-patch $ARMCPU (apply $PATCH2 manually)" >&2
-      }
+      echo "    present  $PATCH2_NAME ($rel)"
+      record_patch "$PATCH2_NAME"
+      record_file "$rel"
+      continue
     fi
-  fi
-done
+    echo "==> Patching ArmCpu IRQ init order in $rel..."
+    cp -n "$ARMCPU" "${ARMCPU}.orig" 2>/dev/null || true
+    if patch --batch -N "$ARMCPU" "$PATCH2"; then
+      record_patch "$PATCH2_NAME"
+      record_file "$rel"
+      echo "    applied  $PATCH2_NAME ($rel)"
+    else
+      echo "ERROR: could not apply $PATCH2 to $rel" >&2
+      exit 1
+    fi
+  done
+fi
 
 # 0003: UniXNU GOP max mode — applies to the UniXNU (edk2) repo, not this checkout.
 echo "==> Note: patches/0003-unixnu-gop-max-mode.patch applies to the UniXNU bootloader repo (package/UniXNUPkg/Library/UniXNULib/Ui.c), not to $TARGET."
@@ -144,15 +292,30 @@ done
 if [[ -n "$XNU_ROOT" ]]; then
   echo "==> Checking XNU patches (${#XNU_PATCHES[@]} patches) against $XNU_ROOT ..."
   for xp in "${XNU_PATCHES[@]}"; do
-    p="$REPO_ROOT/patches/xnu/$xp"
+    name="xnu/$xp"
+    p="$REPO_ROOT/patches/$name"
     [[ -f "$p" ]] || { echo "ERROR: missing $p" >&2; exit 1; }
+    if grep -qxF "patch $name $(sha256_of "$p")" "$RECORDS"; then
+      echo "    present  $name"
+      continue
+    fi
     if patch -p1 -d "$XNU_ROOT" --dry-run < "$p" >/dev/null 2>&1; then
       patch -p1 -d "$XNU_ROOT" < "$p"
-      echo "    applied  xnu/$xp"
+      record_patch "$name"
+      while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        record_file "${XNU_ROOT#"$TARGET"/}/$rel"
+      done < <(sed -n 's|^+++ [^/]*/||p' "$p" | grep -v '^/dev/null$' || true)
+      echo "    applied  $name"
     elif patch -p1 -R -d "$XNU_ROOT" --dry-run < "$p" >/dev/null 2>&1; then
-      echo "    skipped  xnu/$xp (already applied)"
+      record_patch "$name"
+      while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        record_file "${XNU_ROOT#"$TARGET"/}/$rel"
+      done < <(sed -n 's|^+++ [^/]*/||p' "$p" | grep -v '^/dev/null$' || true)
+      echo "    present  $name (already applied)"
     else
-      echo "ERROR: xnu/$xp does not apply cleanly to $XNU_ROOT" >&2
+      echo "ERROR: $name does not apply cleanly to $XNU_ROOT" >&2
       exit 1
     fi
   done
@@ -160,6 +323,74 @@ else
   echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually once unpacked (0051-0053 are registered in patches/xnu-x1e/series)."
 fi
 
+write_manifest
+
 echo "==> Validating boot-args length (<= 1023 bytes)..."
-python3 "$TARGET/tools/check-bootargs-len.py"
+BOOTCHECK="$TARGET/tools/check-bootargs-len.py"
+if [[ -f "$BOOTCHECK" ]]; then
+  python3 "$BOOTCHECK"
+else
+  echo "    tools/check-bootargs-len.py not found; using built-in fallback check"
+  python3 - "$TARGET/config/unixnu.toml" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+MAX_BOOTARGS_BYTES = 1023
+path = Path(sys.argv[1])
+if not path.is_file():
+    print(f"WARNING: {path} not found; skipping boot-args length check")
+    raise SystemExit(0)
+text = path.read_text(encoding="utf-8")
+entries = []
+try:
+    import tomllib
+    for idx, entry in enumerate(tomllib.loads(text).get("entry", []), 1):
+        if isinstance(entry, dict) and "args" in entry:
+            entries.append((str(entry.get("id") or f"entry-{idx}"), entry["args"]))
+except Exception:
+    cur_id = None
+    in_entry = False
+    idx = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if re.fullmatch(r"\[\[\s*entry\s*\]\]\s*(?:#.*)?", line):
+            in_entry = True
+            idx += 1
+            cur_id = f"entry-{idx}"
+            continue
+        if line.startswith("["):
+            in_entry = False
+            continue
+        if not in_entry:
+            continue
+        m_id = re.match(r'^id\s*=\s*"([^"]*)"', line)
+        if m_id:
+            cur_id = m_id.group(1)
+            continue
+        m_args = re.fullmatch(r'args\s*=\s*"([^"\\]*)"\s*(?:#.*)?', line)
+        if m_args:
+            entries.append((cur_id, m_args.group(1)))
+if not entries:
+    print(f"ERROR: {path}: no [[entry]] with args found", file=sys.stderr)
+    raise SystemExit(1)
+errors = []
+max_seen = 0
+for entry_id, args in entries:
+    if not isinstance(args, str):
+        errors.append(f"entry '{entry_id}' args must be a string")
+        continue
+    nbytes = len(args.encode("utf-8"))
+    max_seen = max(max_seen, nbytes)
+    if not args.isascii() or "\0" in args:
+        errors.append(f"entry '{entry_id}' requires ASCII boot args without NUL")
+    if nbytes > MAX_BOOTARGS_BYTES:
+        errors.append(f"entry '{entry_id}' args is {nbytes} bytes (limit {MAX_BOOTARGS_BYTES}; XNU BOOT_LINE_LENGTH=1024)")
+if errors:
+    for err in errors:
+        print(f"ERROR: {err}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"OK (fallback): {path.name}: {len(entries)} entries checked, max {max_seen}/{MAX_BOOTARGS_BYTES} bytes")
+PY
+fi
 echo "==> Done."

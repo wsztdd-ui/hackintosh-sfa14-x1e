@@ -2,6 +2,9 @@
 set -eu
 
 LOG="/var/log/sfa14-post-install.log"
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/dev/null"
+fi
 TARGET="${3:-/}"
 if [ "$TARGET" = "/" ]; then
   PREFIX=""
@@ -10,12 +13,17 @@ else
 fi
 
 log() {
-  printf '[%s] [firmware] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+  _msg="[${_ts}] [firmware] $*"
+  printf '%s\n' "$_msg" || true
+  printf '%s\n' "$_msg" >>"$LOG" 2>/dev/null || true
 }
 
 FW_DIR="${PREFIX}/private/var/firmware/qcom/x1e80100/ACER/SFA14-11"
 if [ -d "$FW_DIR" ]; then
-  chown -R root:wheel "${PREFIX}/private/var/firmware"
+  if [ -z "$PREFIX" ]; then
+    chown -R root:wheel "${PREFIX}/private/var/firmware" 2>/dev/null || log "WARN: could not chown firmware directory."
+  fi
   find "$FW_DIR" -type f -exec chmod 644 {} +
   find "$FW_DIR" -type d -exec chmod 755 {} +
   COUNT="$(ls -1 "$FW_DIR" | wc -l | tr -d ' ')"

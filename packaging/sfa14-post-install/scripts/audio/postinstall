@@ -2,15 +2,21 @@
 set -eu
 
 LOG="/var/log/sfa14-post-install.log"
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/dev/null"
+fi
 TARGET="${3:-/}"
 DEST="${TARGET%/}/Library/Audio/Plug-Ins/HAL/X1EAudio.driver"
 
 log() {
-  printf '[%s] [audio] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+  _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+  _msg="[${_ts}] [audio] $*"
+  printf '%s\n' "$_msg" || true
+  printf '%s\n' "$_msg" >>"$LOG" 2>/dev/null || true
 }
 
 if [ -d "$DEST" ]; then
-  chown -R root:wheel "$DEST"
+  chown -R root:wheel "$DEST" 2>/dev/null || log "WARN: could not chown ${DEST}."
   chmod -R go-w "$DEST"
   /usr/bin/codesign --force --sign - --timestamp=none "$DEST" >>"$LOG" 2>&1 || \
     log "WARN: ad-hoc codesign failed for ${DEST} (see $LOG)."

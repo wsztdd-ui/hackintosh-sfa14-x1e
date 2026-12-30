@@ -1,0 +1,26 @@
+NOTICE
+
+This repository contains the Acer Swift 14 AI (SFA14-11 / X1E-78-100) port of
+sqlsec/Snapdragon-Hackintosh. The project's original scripts, app and
+documentation are released under the MIT License (see LICENSE). Files adapted
+from or patching third-party projects keep their own licenses as stated in
+each file's SPDX header or in the upstream project, including:
+
+- patches/0001..0025b (KC / native-kext patches): patches against
+  sqlsec/Snapdragon-Hackintosh (MIT) and upstream xnulinux/UniXNU work
+  (BSD-2-Clause-Patent, MIT, APSL-2.0); parts touching Ath12k Wi-Fi are
+  GPL-2.0-only.
+- patches/xnu/*: patches against Apple XNU (APSL-2.0).
+- patches/ath12k/* and the in-memory Wi-Fi station power-save patcher
+  (patches/0023f): patches against Linux Ath12k (GPL-2.0-only), built as a
+  separate component under its own license.
+- tools/stage1-kc/native-input/ and trackpad work: based on Snapintosh
+  SnapI2CHID (MIT) and upstream PRs; see the headers in the patches.
+- NativeAdrenoMetal / XnuCpuMetal bundles are built separately from upstream
+  xnulinux/UniXNU NativeMetal (MIT) and Mesa (MIT); no prebuilt bundle is
+  committed here.
+
+No Apple, Qualcomm, Lenovo or Acer firmware, disk images, Apple system
+binaries or other proprietary vendor assets are included or licensed in this
+repository. Firmware and OS images referenced by scripts are fetched locally
+at install time and remain under their respective owners' terms.
