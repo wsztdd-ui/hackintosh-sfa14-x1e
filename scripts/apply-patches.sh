@@ -2,7 +2,7 @@
 # Apply Acer Swift 14 AI (SFA14-11 / X1E-78-100) patches onto a clean
 # sqlsec/Snapdragon-Hackintosh checkout (base commit: c0d3d9870e02ab16f64d8cd9a497426002b2ec89).
 #
-# Verified on 2026-12-30: all 36 KC patches (0001, 0004-0021, 0022a-0025b) apply
+# Verified on 2026-12-30: all 41 KC patches (0001, 0004-0021, 0022a-0026e) apply
 # cleanly in the order below (0002 applies to the generated build tree; 0003
 # targets UniXNU edk2). patches/xnu/* (0012, 0014, 0051, 0052, 0053) and the XNU
 # series entries added by 0018/0020 (0046/0047/0049/0050) target the XNU source
@@ -176,7 +176,7 @@ apply_repo_patch() {
   fi
 }
 
-# KC / native-kext patch series (ordered, 36 patches). 0002 and 0003 are handled separately below.
+# KC / native-kext patch series (ordered, 41 patches). 0002 and 0003 are handled separately below.
 KC_PATCHES=(
   0001-sfa14-11-snapdragon-hackintosh.patch
   0004-sfa14-11-usb-usb4-bus-mapping.patch
@@ -214,6 +214,11 @@ KC_PATCHES=(
   0024f-sfa14-11-dp0-ctrl13-underrun-settle.patch
   0025a-sfa14-11-pcie-aspm-stage0-ro.patch
   0025b-sfa14-11-ext-display-single-vig3-sky28u1.patch
+  0026a-dp0-ps8830-0x85-and-diag.patch
+  0026b-power-sfa-profile-fixes.patch
+  0026c-dualhead-gpu-diag.patch
+  0026d-ext-cursor-park.patch
+  0026e-dp0-clear-stale-ctl-and-dump.patch
 )
 
 echo "==> Applying KC patch series (${#KC_PATCHES[@]} patches)..."

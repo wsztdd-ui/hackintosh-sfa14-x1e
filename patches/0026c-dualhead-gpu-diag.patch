@@ -1,0 +1,616 @@
+diff --git a/tools/stage1-kc/native-display/X1EExtDiag.h b/tools/stage1-kc/native-display/X1EExtDiag.h
+new file mode 100644
+index 0000000..caf93f2
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EExtDiag.h
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <sys/errno.h>
++
++// Static zero-initialized storage only. No allocation, logging or waiting on producers.
++namespace x1ed {
++enum Kind : uint32_t { Submit, Program, Notify, Fence, Flip, Latch, Cursor, Slow, Reset, Recovered, Failed, Queued, Kinds };
++enum Reason : uint32_t { Query=1, Budget=2, Stale=4, RefreshBusy=8, WaitFailed=16 };
++inline uint32_t reasons(bool queried, bool ok, bool failed, uint32_t seq, uint32_t active, bool refresh)
++{
++    return (!queried ? uint32_t(Query) : !ok ? uint32_t(failed ? WaitFailed : Budget) : 0u) |
++           (seq && seq != active ? uint32_t(Stale) : 0u) |
++           (refresh && active ? uint32_t(RefreshBusy) : 0u);
++}
++struct Event {
++    uint64_t tick;
++    uint32_t kind, id, seq, layers, missing, zero, sid, flags, token;
++    uint32_t v[12];
++};
++struct Link { uint32_t id, state, zero, missing, layers, sid; };
++struct Data {
++    uint64_t total, counts[Kinds], zeros[3], empty[3], absent[3], unknown[3], skips[5], exceptions;
++    Event rows[64], rare[12], first[Kinds], firstSkip, firstNoFlip;
++};
++struct Ring {
++    uint32_t lock, lost, next;
++    Link links[64];
++    uint32_t seqTag[16], swapTag[16];
++    uint64_t pages[64];
++    Data data;
++    bool take() { return !__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE); }
++    void give() { __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE); }
++    void account(unsigned k, const Event &e) {
++        data.zeros[k] += e.zero != 0;
++        data.empty[k] += e.layers == 0;
++        data.absent[k] += e.missing != 0;
++    }
++    void push(Event e, uint64_t pa = 0) {
++        if (e.kind >= Kinds) return;
++        if (!take()) { __atomic_fetch_add(&lost, 1u, __ATOMIC_RELAXED); return; }
++        const unsigned k = e.kind;
++        Link &l = links[e.id % 64u];
++        if (k == Submit) {
++            // Raw record SID offsets are unverified. Attribute resolved layers retrospectively.
++            if (l.state == 1) ++data.unknown[Submit];
++            l = {e.id, 1, 0, 0, 0, 0};
++        } else if (k == Program) {
++            if (l.state == 1 && l.id == e.id) account(Submit, e);
++            else if (l.state == 1) ++data.unknown[Submit];
++            l = {e.id, 2, e.zero, e.missing, e.layers, e.sid};
++            account(Program, e);
++        } else if (k == Notify) {
++            if (l.state == 2 && l.id == e.id) {
++                e.zero = l.zero; e.missing = l.missing; e.layers = l.layers; e.sid = l.sid;
++                account(Notify, e);
++                l.state = 0;
++            } else { ++data.unknown[Notify]; e.flags |= 128u; }
++        }
++        if (e.seq && (k == Fence || k == Flip) && seqTag[e.seq % 16u] == e.seq)
++            e.id = swapTag[e.seq % 16u];
++        if (k == Queued && e.seq) {
++            seqTag[e.seq % 16u] = e.seq;
++            swapTag[e.seq % 16u] = e.id;
++        }
++        if (k == Fence && e.flags && !data.firstSkip.flags) data.firstSkip=e;
++        if (k == Latch && (e.flags & 2u) && !data.firstNoFlip.flags) data.firstNoFlip=e;
++        if (pa) {
++            for (unsigned i=0; i<64u && i<next; ++i) {
++                if (pages[(next-1u-i)%64u] == pa) { e.token=next-i; break; }
++            }
++            if (!e.token) { pages[next%64u]=pa; e.token=++next; }
++        }
++        if (k == Fence)
++            for (unsigned i=0; i<5; ++i) data.skips[i] += (e.flags >> i) & 1u;
++        if (!data.counts[k]++) data.first[k]=e;
++        data.rows[data.total++ % 64u]=e;
++        if ((k == Fence && e.flags) || (k == Latch && e.flags) || (k >= Reset && k <= Failed))
++            data.rare[data.exceptions++ % 12u]=e;
++        give();
++    }
++    bool copy(Data &d) {
++        if (!take()) return false;
++        d=data;
++        give();
++        return true;
++    }
++};
++struct Text {
++    char *buf;
++    size_t cap, used;
++    template<typename... A> void add(const char *fmt, A... a) {
++        if (used >= cap) return;
++        int n=snprintf(buf+used,cap-used,fmt,a...);
++        if (n < 0 || size_t(n) >= cap-used) used=cap;
++        else used+=size_t(n);
++    }
++    void row(const char *tag, const Event &e) {
++        add("\n%s %llu k=%u id=%u seq=%u layers=%x missing=%x zero=%x sid=%u flags=%x page=%u v=",
++            tag,(unsigned long long)e.tick,e.kind,e.id,e.seq,e.layers,e.missing,e.zero,e.sid,e.flags,e.token);
++        for (unsigned i=0; i<12; ++i) add("%x,",e.v[i]);
++    }
++    void render(unsigned head, const Data &d, uint32_t lost) {
++        add("head=%u total=%llu lost=%u counts=",head,(unsigned long long)d.total,lost);
++        for (auto n:d.counts) add("%llu,",(unsigned long long)n);
++        for (unsigned k=0; k<3; ++k)
++            add(" k%u(zero/empty/missing/unresolved)=%llu/%llu/%llu/%llu",k,
++                (unsigned long long)d.zeros[k],(unsigned long long)d.empty[k],
++                (unsigned long long)d.absent[k],(unsigned long long)d.unknown[k]);
++        add("%s"," skip=");
++        for (auto n:d.skips) add("%llu,",(unsigned long long)n);
++        if (d.firstSkip.flags) row("firstSkip",d.firstSkip);
++        if (d.firstNoFlip.flags) row("firstNoFlip",d.firstNoFlip);
++        for (unsigned i=Slow; i<=Failed; ++i) if (d.counts[i]) row("first",d.first[i]);
++        for (uint64_t i=d.exceptions>12 ? d.exceptions-12 : 0; i<d.exceptions; ++i) row("rare",d.rare[i%12]);
++        for (uint64_t i=d.total>64 ? d.total-64 : 0; i<d.total; ++i) row("ev",d.rows[i%64]);
++        add("%s","\n");
++    }
++};
++struct Export {
++    uint32_t busy;
++    Data snap;
++    char buf[65536];
++    template<typename Out> int read(Ring *rings, unsigned count, Out out) {
++        if (__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE)) return EBUSY;
++        Text t{buf,sizeof(buf),0};
++        int err=0;
++        for (unsigned i=0; i<count; ++i) {
++            if (!rings[i].copy(snap)) { err=EBUSY; break; }
++            t.render(i,snap,__atomic_load_n(&rings[i].lost,__ATOMIC_RELAXED));
++        }
++        if (!err) err=t.used==t.cap ? EOVERFLOW : out(buf,t.used+1);
++        __atomic_store_n(&busy,0u,__ATOMIC_RELEASE);
++        return err;
++    }
++};
++} // namespace x1ed
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 3fdce27..eb360a6 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -6038,6 +6038,25 @@ bool XnuDisplay::checkPendingCopy_gated(bool atVBL)
+     return false;
+ }
+ 
++#include "X1EExtDiag.h"
++static x1ed::Ring *gX1EHeads = nullptr;
++static int x1eHeadRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (!req->oldptr) return SYSCTL_OUT(req, nullptr, sizeof(x1ed::Export::buf));
++    auto *rings = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE);
++    if (!rings) return ENODEV;
++    auto *out = static_cast<x1ed::Export *>(IOMallocData(sizeof(x1ed::Export)));
++    if (!out) return ENOMEM;
++    bzero(out, sizeof(*out));
++    const int err = out->read(rings, 2, [req](char *buf, size_t n) {
++        return SYSCTL_OUT(req, buf, n);
++    });
++    IOFreeData(out, sizeof(*out));
++    return err;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_head_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eHeadRead, "A", "Dual head events");
++
+ // XnuDrm's scanout table (callPlatformFunction "XnuDrmScanout"): where the IOSurface's last published frame is.
+ bool XnuDisplay::lookupScanout(uint32_t sid, xnudrm_scanout *out)
+ {
+@@ -6661,6 +6680,13 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
+         __atomic_add_fetch(&gX1EIomfb273Swaps, 1u, __ATOMIC_RELAXED);
+ #endif
+         const unsigned idx = at<uint32_t>(rec, kSwapRecordID) % 16;
++        if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++            x1ed::Event ev{};
++            ev.tick = mach_absolute_time();
++            ev.kind = x1ed::Submit;
++            ev.id = at<uint32_t>(rec, kSwapRecordID);
++            heads[fPanel ? 1 : 0].push(ev);
++        }
+         fSubmitTime[idx] = mach_absolute_time();
+         fSubmitWork[idx] = fGpu.ready() ? droidvm_virtgpu_submitted() : adrenoLastFence();
+     }
+@@ -7522,6 +7548,22 @@ void XnuDisplay::program_hardware_gated()
+     }
+     // Layer 1 is the independent cursor. The largest surface is the desktop; cursor-only swaps leave its scanout unchanged.
+     uint8_t layers = at<uint8_t>(swap, kSwapLayers);
++    if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++        x1ed::Event ev{};
++        ev.tick = mach_absolute_time();
++        ev.kind = x1ed::Program;
++        ev.id = at<uint32_t>(swap, kSwapRequestID);
++        ev.layers = layers;
++        ev.v[4] = static_cast<uint32_t>(work);
++        for (unsigned i = 0; i < kSwapLayerCount; ++i) {
++            if (!(layers & (1u << i))) continue;
++            IOSurface *obj = at<IOSurface *>(swap, kSwapMainSurface + 8 * i);
++            if (!obj) ev.missing |= 1u << i;
++            else if (!(ev.v[i] = ioSurfaceID(obj))) ev.zero |= 1u << i;
++        }
++        ev.sid = ev.v[0];
++        heads[fPanel ? 1 : 0].push(ev);
++    }
+     if (layers & 2) {
+         memcpy(fCursorSwapRaw, swap, sizeof(fCursorSwapRaw));
+         if (IOSurface *cs = at<IOSurface *>(swap, kSwapMainSurface + 8)) {
+@@ -7640,6 +7682,15 @@ void XnuDisplay::program_hardware_gated()
+             if (latch) {
+                 fLatchSeq = fLatchSeq + 1u ? fLatchSeq + 1u : 1u;
+                 fLatchSeqToCopy = fLatchSeq;
++                if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++                    x1ed::Event ev{};
++                    ev.tick = mach_absolute_time();
++                    ev.kind = x1ed::Queued;
++                    ev.id = at<uint32_t>(swap, kSwapRequestID);
++                    ev.seq = fLatchSeq;
++                    ev.sid = ioSurfaceID(surface);
++                    heads[fPanel ? 1 : 0].push(ev);
++                }
+                 __atomic_store_n(&fActiveCopySeq, fLatchSeq, __ATOMIC_RELEASE);
+             }
+             requestCopy(surface, false, work);
+@@ -7796,6 +7847,7 @@ void XnuDisplay::copyLoop()
+             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
+             const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
+                                     (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
++            bool waitFailed = false;
+             const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
+                 [requestedAt]() {
+                     uint64_t elapsed = 0;
+@@ -7805,6 +7857,7 @@ void XnuDisplay::copyLoop()
+                 [&](uint64_t target, uint64_t remaining) {
+                     const uint32_t before = frameGpuWaitUs;
+                     const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
++                    waitFailed |= !ok;
+                     if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+                         ++fGpuLateWork;
+                         frameLateWork = true;
+@@ -7812,6 +7865,25 @@ void XnuDisplay::copyLoop()
+                     return ok;
+                 });
+             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
++            if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++                x1ed::Event ev{};
++                ev.tick = mach_absolute_time();
++                ev.kind = x1ed::Fence;
++                ev.seq = seq;
++                ev.sid = ioSurfaceID(surface);
++                ev.flags = x1ed::reasons(queried, waitedOk, waitFailed, seq, active, refresh);
++                ev.v[0] = active;
++                ev.v[1] = sf.matched;
++                ev.v[2] = sf.unmanifestedFallback;
++                ev.v[3] = static_cast<uint32_t>(sf.ringFence[0]);
++                ev.v[4] = static_cast<uint32_t>(sf.ringFence[1]);
++                ev.v[5] = static_cast<uint32_t>(sf.globalFence);
++                ev.v[6] = sf.recoveryEpoch;
++                ev.v[7] = frameGpuWaitUs;
++                ev.v[8] = refresh;
++                ev.v[9] = static_cast<uint32_t>(work);
++                heads[fPanel ? 1 : 0].push(ev, firstPa);
++            }
+             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
+                 fGpuFrameSkips++;
+                 if (!refresh && (!seq || active == seq) && fTraceOn)
+@@ -7849,6 +7921,19 @@ void XnuDisplay::copyLoop()
+         }
+         releasePreUbwc();
+         const bool current = !seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
++        if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++            x1ed::Event ev{};
++            ev.tick = mach_absolute_time();
++            ev.kind = x1ed::Flip;
++            ev.seq = seq;
++            ev.sid = ioSurfaceID(surface);
++            ev.flags = (presented ? 1u : 0u) | (flipped ? 2u : 0u) | (current ? 4u : 0u);
++            const int slot = fDpuActiveSlot;
++            ev.v[0] = static_cast<uint32_t>(slot);
++            ev.v[1] = static_cast<uint32_t>(fDpuPrevSlot);
++            ev.v[2] = refresh;
++            heads[fPanel ? 1 : 0].push(ev, flipped && static_cast<uint32_t>(slot) < kDpuSmmuSlots ? fDpuSlots[slot].pa0 : 0);
++        }
+         if (seq && current) {
+             __atomic_store_n(&fFlipDoneHw, needsLatch ? 1u : 0u, __ATOMIC_RELAXED);
+             __atomic_store_n(&fFlipDoneSeq, seq, __ATOMIC_RELEASE);
+@@ -8314,6 +8399,16 @@ IOReturn XnuDisplay::setTraceEnabled(bool enable)
+ 
+ void XnuDisplay::initDpuVsync()
+ {
++    static uint32_t registered;
++    if (gX1ESecondPort && !__atomic_exchange_n(&registered, 1u, __ATOMIC_RELAXED)) {
++        // Boot lifetime. Never race a producer or a reader with teardown.
++        auto *heads = static_cast<x1ed::Ring *>(IOMallocData(2 * sizeof(x1ed::Ring)));
++        if (heads) {
++            bzero(heads, 2 * sizeof(*heads));
++            __atomic_store_n(&gX1EHeads, heads, __ATOMIC_RELEASE);
++        }
++        sysctl_register_oid(&sysctl__debug_x1e_head_diag);
++    }
+     uint32_t enable = 1;
+     PE_parse_boot_argn("x1e-dpu-vsync", &enable, sizeof(enable));
+     if (!enable)
+@@ -9406,6 +9501,15 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
+             }
+             dpuExternalCursorLayer(fDpuMdp, options, vis);
+             __asm__ volatile("dsb sy" ::: "memory");
++            if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++                x1ed::Event ev{};
++                ev.tick = mach_absolute_time();
++                ev.kind = x1ed::Cursor;
++                ev.flags = vis ? 1u : 0u;
++                ev.v[0] = glyphW;
++                ev.v[1] = glyphH;
++                heads[fPanel ? 1 : 0].push(ev);
++            }
+             fDpuHwCursorUpdates++;
+         }
+         IOLockUnlock(fDpuCtlLock);
+@@ -9558,6 +9662,18 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
+     if (!ready)
+         fLatchTimeouts++;
+     fLatchDone++;
++    if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++        x1ed::Event ev{};
++        ev.tick = mach_absolute_time();
++        ev.kind = x1ed::Latch;
++        ev.seq = fLatchSeq;
++        ev.flags = !ready ? 1u : !__atomic_load_n(&fFlipDoneHw, __ATOMIC_RELAXED) ? 2u : 0u;
++        ev.v[0] = fLatchTicks;
++        ev.v[1] = __atomic_load_n(&fFlipDoneSeq, __ATOMIC_ACQUIRE);
++        auto *req = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
++        if (req) ev.id = at<uint32_t>(req, kSwapRequestID);
++        heads[fPanel ? 1 : 0].push(ev);
++    }
+     fLatchHist[fLatchTicks < 4 ? fLatchTicks : 3]++;
+     if (fLatchTicks > fLatchMaxTicks)
+         fLatchMaxTicks = fLatchTicks;
+@@ -11582,6 +11698,15 @@ IOReturn XnuDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob
+     uint64_t ts = fSwapDoneTime;
+     if (!ts)
+         ts = mach_absolute_time();
++    if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
++        x1ed::Event ev{};
++        ev.tick = mach_absolute_time();
++        ev.kind = x1ed::Notify;
++        ev.id = swapID;
++        ev.flags = (swapID && gX1ERelbufInfo) ? 1u : 0u;
++        ev.v[0] = at<uint32_t>(swap, kSwapRequestID);
++        heads[fPanel ? 1 : 0].push(ev);
++    }
+     if (swapID && gX1ERelbufInfo) {
+         (void)iomfbRelbufInfoDispatch(this, swapID, ts, ts);
+         fRelbufSent++;
+diff --git a/tools/stage1-kc/native-display/test_ext_diag_host.cpp b/tools/stage1-kc/native-display/test_ext_diag_host.cpp
+new file mode 100644
+index 0000000..1440215
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_ext_diag_host.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <thread>
++#include "X1EExtDiag.h"
++using namespace x1ed;
++static Ring heads[2];
++static Export output;
++int main()
++{
++    Ring &r=heads[1];
++    Event e{};
++    e.id=7;
++    r.push(e);
++    e.kind=Program; e.layers=7; e.zero=2; e.missing=4; e.sid=5;
++    r.push(e);
++    e={}; e.kind=Notify; e.id=7;
++    r.push(e);
++    for (unsigned i=0;i<3;i++)
++        assert(r.data.zeros[i]==1 && r.data.absent[i]==1 && !r.data.empty[i]);
++    assert(r.data.rows[2].sid==5 && r.data.rows[2].zero==2);
++    e.id=71; r.push(e); assert(r.data.unknown[Notify]==1);
++    e.kind=Submit; r.push(e); e.id=7; r.push(e);
++    assert(r.data.unknown[Submit]==1);
++    e.kind=Program; r.push(e); assert(r.data.empty[Submit]==1 && r.data.zeros[Submit]==1);
++    e.kind=Fence;
++    e.flags=reasons(false,false,false,5,6,false); assert(e.flags==(Query|Stale));
++    r.push(e,0xdeadbeef);
++    e.flags=reasons(true,false,false,0,2,true); assert(e.flags==(Budget|RefreshBusy));
++    r.push(e,0xdeadbeef);
++    assert(r.data.rows[7].token==1 && r.data.rows[8].token==1);
++    e.flags=reasons(true,false,true,3,3,false); assert(e.flags==WaitFailed);
++    r.push(e,0xabcdef); assert(r.data.rows[9].token==2);
++    for (auto n:r.data.skips) assert(n==1);
++    assert(!reasons(true,true,false,1,1,false));
++    assert(r.take()); r.push(e); r.give(); assert(r.lost==1);
++    assert(!heads[0].data.total);
++    e={}; e.seq=55; e.id=11; e.kind=Queued; r.push(e);
++    e.id=0; e.kind=Flip; r.push(e); assert(r.data.rows[11].id==11);
++    e.seq=71; r.push(e); assert(!r.data.rows[12].id);
++    e.kind=Latch; e.flags=2; r.push(e); assert(r.data.firstNoFlip.seq==71);
++    for (auto &h:heads) {
++        for (unsigned i=0;i<200;++i) {
++            e.kind=Slow+i%4; e.tick=100+i;
++            h.push(e);
++        }
++        assert(h.data.first[Slow].tick==100 && h.data.first[Recovered].tick==102);
++    }
++    assert(r.data.firstSkip.flags==(Query|Stale));
++    assert(!output.read(heads,2,[](char *s,size_t n) {
++        assert(strlen(s)+1==n && strstr(s,"head=1") && strstr(s,"first 100") && !strstr(s,"deadbeef"));
++        return 0;
++    }));
++    assert(output.read(heads,1,[](char *,size_t){return 42;})==42);
++    char tiny[4]; Text text{tiny,sizeof(tiny),0};
++    text.render(0,r.data,r.lost); assert(text.used==sizeof(tiny));
++    auto writer=[] { for (unsigned i=0;i<10000;++i) {
++        Event w{}; w.kind=Flip; w.seq=i; w.id=i; heads[0].push(w);
++    }};
++    std::thread a(writer),b(writer);
++    Data d{};
++    for (int i=0;i<500;++i) if (heads[0].copy(d))
++        for (const auto &w:d.rows) if (w.kind==Flip) assert(w.id==w.seq);
++    a.join(); b.join();
++    assert(heads[0].data.counts[Flip]+heads[0].lost==20000);
++    puts("PASS SID attribution, empty/missing, collisions, skips, PA tokens, wrap, first/rare, export, contention");
++}
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+index ba94ce5..fea4657 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -40,8 +40,11 @@ extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(voi
+                                   uint32_t *readback, uint64_t *router);
+ }
+ 
++#include "../native-display/X1EExtDiag.h"
++x1ed::Ring *gX1ECpDiag = nullptr;
+ namespace {
+ 
++
+ static constexpr uint32_t kGmuGpuDelta = 0x6A000u;
+ static constexpr IOPhysicalAddress kZapPhys = 0x8D9FE000ULL; // X1E80100 DT gpu-microcode
+ static constexpr uint32_t kZapBytes = 0x2000u;
+@@ -1262,6 +1265,55 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
+ // G2 Hang Recovery: snapshot GPU/SMMU state, halt GBIF, clear CB0 faults,
+ // pulse RBBM_SW_RESET_CMD, re-initialize A740/X1-85 hardware & Ring 0, and
+ // wake any waiters blocked on stale fences. Caller must hold gCp.lock.
++// gCp.lock held. Memptrs are shared RAM. Only sample CB0 in the awake state.
++static void cpTraceLocked(x1ed::Event &e)
++{
++    e.seq = __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE);
++    e.v[0] = gCp.preempt.loadedRing;
++    e.v[1] = (gCp.preempt.armed ? 1u : 0u) | (gCp.preempt.dead ? 2u : 0u);
++    for (unsigned i = 0; i < 2; ++i) {
++        if ((i && !gCp.preemptAllocated) || !gCp.memptrs[i].cpu) continue;
++        e.v[2 + 3*i] = gCp.memptrs[i].cpu[1];
++        e.v[3 + 3*i] = gCp.memptrs[i].cpu[0];
++        e.v[4 + 3*i] = gCp.wptr[i];
++    }
++}
++
++static void cpTraceSlow(x1ed::Ring *diag, uint32_t ring, uint32_t target, uint32_t done, uint64_t us)
++{
++    x1ed::Event e{};
++    e.tick = mach_absolute_time();
++    e.kind = x1ed::Slow;
++    e.id = target;
++    e.flags = ring & 1u;
++    e.v[10] = static_cast<uint32_t>(us);
++    e.v[11] = done;
++    if (gCp.lock && IOLockTryLock(gCp.lock)) {
++        cpTraceLocked(e);
++        if (gCp.ready && gCp.smmu && !gCp.slumbering && !gCp.systemSleepBlocked && !gCp.poisoned) {
++            e.v[8] = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
++            e.v[9] = rd32(gCp.smmu, gCp.cb0Off + 0x68u);
++            e.flags |= 2u;
++        }
++        IOLockUnlock(gCp.lock);
++    } else e.flags |= 4u;
++    diag->push(e);
++}
++
++static void cpTraceRecovery(uint32_t kind, uint32_t fsr = 0, uint32_t syn = 0)
++{
++    auto *diag = __atomic_load_n(&gX1ECpDiag, __ATOMIC_ACQUIRE);
++    if (!diag) return;
++    x1ed::Event e{};
++    e.tick = mach_absolute_time();
++    e.kind = kind;
++    cpTraceLocked(e);
++    e.v[8] = fsr;
++    e.v[9] = syn;
++    e.flags = kind == x1ed::Reset ? 2u : 0u;
++    diag->push(e);
++}
++
+ static bool recoverHungGpuLocked(const char *reason)
+ {
+     volatile uint32_t *gpu = gCp.gpu;
+@@ -1273,6 +1325,7 @@ static bool recoverHungGpuLocked(const char *reason)
+     uint64_t far = static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x60u)) |
+                    (static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x64u)) << 32);
+     uint32_t fsynr0 = rd32(smmu, gCp.cb0Off + 0x68u);
++    cpTraceRecovery(x1ed::Reset, fsr, fsynr0);
+     IOLog("[x1e-gpu] HANG RECOVERY START (reason=%s): seqno=%llu done=%u/%u rptr=%u/%u wptr=%u/%u loaded=%u armed=%u RBBM=%#x STATUS3=%#x INT0=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x\n",
+           reason ? reason : "unknown",
+           static_cast<unsigned long long>(gCp.seqno),
+@@ -1369,6 +1422,7 @@ static bool recoverHungGpuLocked(const char *reason)
+         updateSharedStatus();
+         __atomic_add_fetch(&gCp.irqEpoch, 1u, __ATOMIC_RELEASE);
+         thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)));
++        cpTraceRecovery(x1ed::Recovered);
+         IOLog("[x1e-gpu] *** GPU HANG RECOVERY SUCCEEDED (reason=%s, resets=%llu, epoch=%u, RBBM_STATUS3=%#x) ***\n",
+               reason ? reason : "unknown",
+               static_cast<unsigned long long>(gCp.recoveries), ep,
+@@ -1381,6 +1435,7 @@ static bool recoverHungGpuLocked(const char *reason)
+     updateSharedStatus();
+     __atomic_add_fetch(&gCp.irqEpoch, 1u, __ATOMIC_RELEASE);
+     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)));
++    cpTraceRecovery(x1ed::Failed);
+     IOLog("[x1e-gpu] *** GPU HANG RECOVERY FAILED (reason=%s, failures=%llu) ***\n",
+           reason ? reason : "unknown",
+           static_cast<unsigned long long>(gCp.recoveryFailures));
+@@ -1971,6 +2026,16 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
+ {
+     uint32_t rawArg = 0u;
+     gRawEnabled = PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) && rawArg == 1u;
++    uint32_t extDiag = 0;
++    PE_parse_boot_argn("x1e-ext", &extDiag, sizeof(extDiag));
++    static uint32_t allocated;
++    if ((extDiag == 1 || extDiag == 2) && !__atomic_exchange_n(&allocated, 1u, __ATOMIC_RELAXED)) {
++        auto *diag = static_cast<x1ed::Ring *>(IOMallocData(sizeof(x1ed::Ring)));
++        if (diag) {
++            bzero(diag, sizeof(*diag));
++            __atomic_store_n(&gX1ECpDiag, diag, __ATOMIC_RELEASE);
++        }
++    }
+     uint32_t preemptArg = 0u;
+     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
+     if (preemptArg > 3u)
+@@ -2793,6 +2858,17 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
+                                NSEC_PER_USEC, &deadline);
+ 
+     if (rawLimit && deadline > rawLimit) deadline = rawLimit;
++    auto *diag = __atomic_load_n(&gX1ECpDiag, __ATOMIC_ACQUIRE);
++    const uint64_t diagStart = diag ? nowUs() : 0;
++    bool sampled = false;
++    auto checkSlow = [&]() {
++        if (!diagStart || sampled) return;
++        const uint64_t us = nowUs() - diagStart;
++        if (us > 50000u) {
++            sampled = true;
++            cpTraceSlow(diag, ringIdx, target, done, us);
++        }
++    };
+ 
+     // Only the cross-ring dependency path supplies a known ring. The
+     // submitter has released gCp.lock. Request ordinary scheduler service,
+@@ -2829,6 +2905,7 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
+ 
+         while (__atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
+             done = readDone();
++            if (diagStart && !sampled) checkSlow();
+             if (static_cast<int32_t>(done - target) >= 0)
+                 return kIOReturnSuccess;
+             if (mach_absolute_time() >= deadline) {
+@@ -2920,6 +2997,7 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
+     uint64_t waitedUs = 0;
+     for (;;) {
+         done = readDone();
++        if (diagStart && !sampled) checkSlow();
+         if (static_cast<int32_t>(done - target) >= 0)
+             return kIOReturnSuccess;
+         if (mach_absolute_time() >= deadline) {
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index ceabae1..c7019cb 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -1873,6 +1873,25 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_compute_boost,
+                   x1eGpuOppSysctl, "I",
+                   "X1E B4: compute DCVS floor OPP on compute submits (0=off, 1..effMaxOpp)");
+ 
++#include "../native-display/X1EExtDiag.h"
++extern x1ed::Ring *gX1ECpDiag;
++static int x1eCpDiagRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    if (!req->oldptr) return SYSCTL_OUT(req, nullptr, sizeof(x1ed::Export::buf));
++    auto *rings = __atomic_load_n(&gX1ECpDiag, __ATOMIC_ACQUIRE);
++    if (!rings) return ENODEV;
++    auto *out = static_cast<x1ed::Export *>(IOMallocData(sizeof(x1ed::Export)));
++    if (!out) return ENOMEM;
++    bzero(out, sizeof(*out));
++    const int err = out->read(rings, 1, [req](char *buf, size_t n) {
++        return SYSCTL_OUT(req, buf, n);
++    });
++    IOFreeData(out, sizeof(*out));
++    return err;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cp_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eCpDiagRead, "A", "Slow GPU waits and recovery");
++
+ static int x1eGpuPreemptModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1;
+@@ -2189,6 +2208,7 @@ void x1eAdrenoServicePublish()
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_swap_opp);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_anim_opp);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_compute_boost);
++        sysctl_register_oid(&sysctl__debug_x1e_cp_diag);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_preempt_aging_us);
+         sysctl_register_oid(&sysctl__debug_x1e_gpu_r1_depth);

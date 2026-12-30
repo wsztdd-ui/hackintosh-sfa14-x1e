@@ -1,0 +1,353 @@
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 7b0128c..605859d 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -10496,7 +10496,8 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+             if (opts & kMirOptEarlySend) dp0WriteStateCtrl(hw, kDpStateSendVideo);
+             fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;
+             if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+-            dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : vbif, st->mode, opts, rep, hw);
++            dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : vbif, st->mode, opts, rep, hw,
++                            [](uint32_t us) { IODelay(us); });
+             __asm__ volatile("dsb sy" ::: "memory");
+             if (!(opts & kMirOptBorderOnly)) {
+                 __atomic_store_n(&gX1EDp0Mirror, opts | 0x80000000u, __ATOMIC_RELEASE);
+@@ -10558,11 +10559,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+             }
+             snprintf(st->status, sizeof(st->status),
+                      "mirror %s port=%u intf=%u opt=0x%x te=%u frames/s=%u line=%u->%u und0=%d und0Retry=%d intr=0x%x flush=0x%x fsr=0x%x undInt=%llu "
+-                     "src=%ux%u+%u+%u img=0x%x ctl0L=0x%x extL=0x%x lmOp=0x%x cfg=0x%x fmt=0x%x vbif(lim %x->%x halt %x->%x) %s %s",
++                     "src=%ux%u+%u+%u img=0x%x ctl0L=0x%x extL=0x%x lmOp=0x%x cfg=0x%x fmt=0x%x vbif(lim %x->%x halt %x->%x) stale=0x%x %s %s",
+                      valid ? "on" : "failed", st->portIndex, hw.intf, opts, te, f1 - f0, l0, l1, (intr & hw.underrun) ? 1 : 0, und0Retry, intr, flush, fsr,
+                      (unsigned long long)(fDpuUnderrunCount - undInt0), rep.w, rep.h, rep.sx, rep.sy, rep.imgSize,
+                      rep.ctl0Layer, rep.ctlLayer, rep.lmOp, rep.intfCfg, rep.panelFmt, rep.vbifLimBefore, rep.vbifLimAfter,
+-                     rep.vbifHaltBefore, rep.vbifHaltAfter, dh, err);
++                     rep.vbifHaltBefore, rep.vbifHaltAfter, rep.staleCtlMask, dh, err);
+             snapshot(true);
+             IOLog("XnuDisplay: DP0 %s\n", st->status);
+             if (!valid) {
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index fbac87d..4cd903d 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -1927,6 +1927,9 @@ static inline TpgRegs dpTpgRegs(const VideoMode &m)
+ static constexpr uint32_t kMdpCtl0           = 0x15000u;
+ static constexpr uint32_t kMdpCtl1           = 0x16000u;
+ static constexpr uint32_t kMdpCtl2           = 0x17000u;
++static constexpr uint32_t kMdpCtl3           = 0x18000u;
++static constexpr uint32_t kMdpCtl4           = 0x19000u;
++static constexpr uint32_t kMdpCtl5           = 0x1A000u;
+ static constexpr uint32_t kMdpDma1           = 0x26000u;
+ static constexpr uint32_t kMdpVig0           = 0x4000u;
+ static constexpr uint32_t kMdpVig2           = 0x8000u;
+@@ -1942,12 +1945,18 @@ static constexpr uint32_t kMdpIntrClear      = 0x018u;
+ /* CTL */
+ static constexpr uint32_t kCtlLayerLm0       = 0x000u;
+ static constexpr uint32_t kCtlLayerLm2       = 0x008u;
++static constexpr uint32_t kCtlLayerLm3       = 0x00Cu;
+ static constexpr uint32_t kCtlLayerExtLm2    = 0x048u;
++static constexpr uint32_t kCtlLayerExtLm3    = 0x04Cu;
+ static constexpr uint32_t kCtlLayerExt2Lm2   = 0x078u;
++static constexpr uint32_t kCtlLayerExt2Lm3   = 0x07Cu;
+ static constexpr uint32_t kCtlLayerExt3Lm2   = 0x0A8u;
++static constexpr uint32_t kCtlLayerExt3Lm3   = 0x0ACu;
+ static constexpr uint32_t kCtlLayerExt4Lm2   = 0x0C0u;
++static constexpr uint32_t kCtlLayerExt4Lm3   = 0x0C4u;
+ static constexpr uint32_t kCtlTop            = 0x014u;
+ static constexpr uint32_t kCtlFlush          = 0x018u;
++static constexpr uint32_t kCtlSwReset        = 0x030u;
+ static constexpr uint32_t kCtlIntfActive     = 0x0F4u;
+ static constexpr uint32_t kCtlFetchActive    = 0x0FCu;
+ static constexpr uint32_t kCtlIntfFlush      = 0x110u;
+@@ -1959,7 +1968,9 @@ static constexpr uint32_t kCtlFlushControl   = 1u << 17;
+ static constexpr uint32_t kCtlFlushVig3      = 1u << 18;
+ static constexpr uint32_t kCtlFlushLm2       = 1u << 8;
+ static constexpr uint32_t kCtlFlushIntf      = 1u << 31;
++static constexpr uint32_t kCtlFetchVig2      = 1u << 18;
+ static constexpr uint32_t kCtlFetchVig3      = 1u << 19;
++static constexpr uint32_t kCtlFetchDma1      = 1u << 1;
+ /* LM */
+ static constexpr uint32_t kLmOpMode          = 0x000u;
+ static constexpr uint32_t kLmOutSize         = 0x004u;
+@@ -2119,6 +2130,8 @@ struct MirrorReport {
+     uint32_t ctl0Layer = 0, ctlLayer = 0, imgSize = 0, sx = 0, sy = 0, w = 0, h = 0;
+     uint32_t vbifLimBefore = 0, vbifLimAfter = 0, vbifHaltBefore = 0, vbifHaltAfter = 0;
+     uint32_t lmOp = 0, intfCfg = 0, panelFmt = 0;
++    /* 0026d: CTL blocks whose stale LM_2/LM_3 or interface/pipe state dpuClearStaleExternalCtls cleaned. */
++    uint32_t staleCtlMask = 0, staleCtlLayer = 0, staleCtlExt = 0;
+ };
+ 
+ static inline bool dpuMirrorFitBox(uint32_t width, uint32_t height, uint32_t targetWidth, uint32_t targetHeight,
+@@ -2327,10 +2340,89 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
+     dpuExternalCursorLayer(mdp, opts, show);
+ }
+ 
++/* 0026d: Acer UEFI leaves VIG_2 on a leftover CTL (640x366 @ (0,57) on the SKY 28U1) and LM_2/LM_3
++ * layer registers behind; the single-VIG_3 extended desktop never overwrites them, so the stale
++ * layer stayed on top as a black block. Clear every non-target CTL's LM_2/LM_3 layer/extension
++ * state, its INTF interface and VIG_2/VIG_3/DMA_1 fetch bits, and soft-reset it when no timing
++ * engine runs on it. CTL_0 (the internal panel) only ever has its LM_2/LM_3 registers cleared --
++ * never LM_0/LM_1, INTF_ACTIVE, FETCH_ACTIVE or CTL_SW_RESET -- and a clean CTL_0 sees no writes.
++ * delayUs (if given) supplies the 10 us poll delay (IODelay in the kext). */
++static inline void dpuClearStaleExternalCtls(volatile uint32_t *mdp, uint32_t targetCtl, uint32_t intfMask,
++                                             MirrorReport &rep, void (*delayUs)(uint32_t) = nullptr)
++{
++    if (!mdp) return;
++    static const uint32_t kStaleRegs[] = {
++        kCtlLayerLm2, kCtlLayerLm3, kCtlLayerExtLm2, kCtlLayerExtLm3,
++        kCtlLayerExt2Lm2, kCtlLayerExt2Lm3, kCtlLayerExt3Lm2, kCtlLayerExt3Lm3,
++        kCtlLayerExt4Lm2, kCtlLayerExt4Lm3,
++    };
++    const uint32_t clearFlush = kCtlFlushControl | kCtlFlushLm2 | (1u << 9);
++    auto note = [&](uint32_t off, uint32_t value) {
++        if (!value) return;
++        if (off == kCtlLayerLm2 || off == kCtlLayerLm3) {
++            if (!rep.staleCtlLayer) rep.staleCtlLayer = value;
++        } else if (!rep.staleCtlExt) {
++            rep.staleCtlExt = value;
++        }
++    };
++    /* CTL_0 (internal panel): LM_2/LM_3 registers only, zero writes when already clean. */
++    {
++        bool stale = false;
++        for (uint32_t off : kStaleRegs)
++            if (mdp[(kMdpCtl0 + off) / 4u]) stale = true;
++        if (stale) {
++            rep.staleCtlMask |= 1u;
++            for (uint32_t off : kStaleRegs) {
++                const uint32_t v = mdp[(kMdpCtl0 + off) / 4u];
++                if (!v) continue;
++                note(off, v);
++                mdp[(kMdpCtl0 + off) / 4u] = 0u;
++            }
++            mdp[(kMdpCtl0 + kCtlFlush) / 4u] = clearFlush;
++        }
++    }
++    /* CTL_1..CTL_5, except the CTL this head drives itself. */
++    const uint32_t fetchClear = kCtlFetchVig2 | kCtlFetchVig3 | kCtlFetchDma1;
++    for (uint32_t ctl = 1u; ctl <= 5u; ++ctl) {
++        const uint32_t base = kMdpCtl0 + ctl * 0x1000u;
++        if (base == targetCtl) continue;
++        const uint32_t intfAct = mdp[(base + kCtlIntfActive) / 4u];
++        const uint32_t fetchAct = mdp[(base + kCtlFetchActive) / 4u];
++        bool stale = (intfAct & intfMask) != 0u || (fetchAct & (kCtlFetchVig2 | kCtlFetchVig3)) != 0u;
++        if (!stale) {
++            for (uint32_t off : kStaleRegs)
++                if (mdp[(base + off) / 4u]) stale = true;
++        }
++        if (!stale) continue;
++        rep.staleCtlMask |= 1u << ctl;
++        for (uint32_t off : kStaleRegs) {
++            const uint32_t v = mdp[(base + off) / 4u];
++            if (!v) continue;
++            note(off, v);
++            mdp[(base + off) / 4u] = 0u;
++        }
++        if ((intfAct & intfMask) && !rep.staleCtlExt) rep.staleCtlExt = intfAct;
++        if ((fetchAct & (kCtlFetchVig2 | kCtlFetchVig3)) && !rep.staleCtlExt) rep.staleCtlExt = fetchAct;
++        const uint32_t newIntf = intfAct & ~intfMask;
++        if (newIntf != intfAct) mdp[(base + kCtlIntfActive) / 4u] = newIntf;
++        const uint32_t newFetch = fetchAct & ~fetchClear;
++        if (newFetch != fetchAct) mdp[(base + kCtlFetchActive) / 4u] = newFetch;
++        mdp[(base + kCtlFlush) / 4u] = clearFlush | (1u << 2) | kCtlFlushVig3 | (1u << 12) | kCtlFlushIntf;
++        if (newIntf == 0u) {
++            mdp[(base + kCtlSwReset) / 4u] = 1u;
++            for (uint32_t i = 0; i < 200u; ++i) {
++                if ((mdp[(base + kCtlSwReset) / 4u] & 1u) == 0u) break;
++                if (delayUs) delayUs(10u);
++            }
++        }
++    }
++}
++
+ /* Programs the external mirror and starts the selected timing engine.
+  * mdp: MDP 0x0AE01000 words, vbif: 0x0AEB0000 words (may be null). */
+ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vbif, const VideoMode &m,
+-                                   uint32_t opts, MirrorReport &rep, const DpHardware &hw = kDpPorts[0])
++                                   uint32_t opts, MirrorReport &rep, const DpHardware &hw = kDpPorts[0],
++                                   void (*delayUs)(uint32_t) = nullptr)
+ {
+     auto R = [&](uint32_t off) -> uint32_t { return mdp[off / 4u]; };
+     auto W = [&](uint32_t off, uint32_t v) { mdp[off / 4u] = v; };
+@@ -2340,6 +2432,7 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
+     const bool dma = (opts & kMirOptDma1) != 0u;
+     const bool dual = (opts & kMirOptDualFetch) != 0u;
+     rep = MirrorReport{};
++    dpuClearStaleExternalCtls(mdp, mirrorCtl(opts), hw.intfMask(), rep, delayUs);
+ 
+     /* VBIF: xin 12 read limit and halt (UEFI only set up the pipes it used) */
+     if (vbif && !(opts & kMirOptNoVbif) && !borderOnly && !dma) {
+@@ -2466,9 +2559,13 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
+     W(C + kCtlLayerLm2, rep.ctlLayer);
+     W(C + 0x0cu, split ? rep.ctlLayer : 0u);
+     W(C + kCtlLayerExtLm2, 0u);
++    W(C + kCtlLayerExtLm3, 0u);
+     W(C + kCtlLayerExt2Lm2, 0u);
++    W(C + kCtlLayerExt2Lm3, 0u);
+     W(C + kCtlLayerExt3Lm2, 0u);
++    W(C + kCtlLayerExt3Lm3, 0u);
+     W(C + kCtlLayerExt4Lm2, 0u);
++    W(C + kCtlLayerExt4Lm3, 0u);
+     const uint32_t videoFetch = kCtlFetchVig3 | (dual ? 1u << 18 : 0u);
+     W(C + kCtlFetchActive, borderOnly ? 0u : (dma ? 2u : videoFetch));
+     W(C + kCtlIntfActive, hw.intfMask());
+@@ -2551,7 +2648,9 @@ static inline size_t dpuPipelineDump(const volatile uint32_t *mdp, const volatil
+             n += static_cast<size_t>(snprintf(out + n, cap - n, " %x=%x", offs[i], mdp[(base + offs[i]) / 4u]));
+         if (n + 2 < cap) { out[n++] = '\n'; out[n] = 0; }
+     };
+-    static const uint32_t kCtl[] = {0x00, 0x04, 0x08, 0x0c, 0x14, 0x18, 0x1c, 0x30, 0x3c, 0x64, 0x68, 0xd8, 0xdc, 0xe0, 0xE4, 0xF4, 0xFC, 0x110, 0x128, 0x250, 0x278};
++    static const uint32_t kCtl[] = {0x00, 0x04, 0x08, 0x0c, 0x14, 0x18, 0x1c, 0x30, 0x3c, 0x48, 0x4c, 0x64, 0x68,
++                                    0x78, 0x7c, 0xa8, 0xac, 0xc0, 0xc4, 0xd8, 0xdc, 0xe0, 0xE4, 0xF4, 0xFC, 0x110,
++                                    0x128, 0x12c, 0x130, 0x250, 0x278};
+     static const uint32_t kLm[] = {0x00, 0x04, 0x08, 0x10, 0x20, 0x24, 0x38, 0x3C, 0x50, 0x54, 0x68, 0x6C, 0x80, 0x84};
+     static const uint32_t kVig[] = {0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x1C, 0x24, 0x28, 0x30, 0x34, 0x38, 0x44,
+                                     0x48, 0x60, 0x64, 0x68, 0x6C, 0x74, 0x78, 0x108, 0x134, 0x330};
+@@ -2562,6 +2661,9 @@ static inline size_t dpuPipelineDump(const volatile uint32_t *mdp, const volatil
+     put("ctl0", kMdpCtl0, kCtl, sizeof(kCtl) / 4);
+     put("ctl1", kMdpCtl1, kCtl, sizeof(kCtl) / 4);
+     put("ctl2", kMdpCtl2, kCtl, sizeof(kCtl) / 4);
++    put("ctl3", kMdpCtl3, kCtl, sizeof(kCtl) / 4);
++    put("ctl4", kMdpCtl4, kCtl, sizeof(kCtl) / 4);
++    put("ctl5", kMdpCtl5, kCtl, sizeof(kCtl) / 4);
+     put("lm0", kMdpLm0, kLm, sizeof(kLm) / 4);
+     put("vig0", kMdpVig0, kVig, sizeof(kVig) / 4);
+     put("intf5", kMdpIntf5, kIntf, sizeof(kIntf) / 4);
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index c257131..2d679af 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -2150,6 +2150,126 @@ void testDp0ExternalCursorPark()
+     assert(mdp[C + kCtlLayerLm2 / 4u] == 0u);
+ }
+ 
++static int gStaleDelayCalls = 0;
++static volatile uint32_t *gStaleResetReg = nullptr;
++
++static void staleCtlDelay(uint32_t us)
++{
++    (void)us;
++    gStaleDelayCalls++;
++    if (gStaleResetReg) *gStaleResetReg = 0u;   /* the CTL clears its own SW_RESET bit */
++}
++
++static void stuckCtlDelay(uint32_t us)
++{
++    (void)us;
++    gStaleDelayCalls++;
++}
++
++void testDp0ClearStaleCtls()
++{
++    using namespace x1e_typec_dp;
++    static uint32_t mdp[0x100000u / 4u];
++    static uint32_t vbif[0x2008u / 4u];
++    const uint32_t clearFlush = kCtlFlushControl | kCtlFlushLm2 | (1u << 9);
++    const uint32_t ctlFlush = clearFlush | (1u << 2) | kCtlFlushVig3 | (1u << 12) | kCtlFlushIntf;
++
++    /* (1) CTL_3 holds UEFI's leftover VIG_2 fetch: cleaned + soft-reset; clean CTL_0 sees zero writes. */
++    memset(mdp, 0, sizeof(mdp));
++    mdp[(kMdpCtl0 + kCtlLayerLm0) / 4u] = 0x01000005u;
++    mdp[(kMdpCtl0 + 0x04u) / 4u] = 0x05000001u;
++    mdp[(kMdpCtl0 + kCtlIntfActive) / 4u] = 1u;
++    mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] = 0x30001u;
++    mdp[(kMdpCtl0 + kCtlFlush) / 4u] = 0xCAFEBABEu;
++    mdp[(kMdpCtl0 + kCtlSwReset) / 4u] = 0x5A5A5A5Au;
++    mdp[(kMdpCtl3 + kCtlFetchActive) / 4u] = kCtlFetchVig2;
++    mdp[(kMdpCtl3 + kCtlFlush) / 4u] = 0xDEADBEEFu;
++    MirrorReport rep{};
++    gStaleDelayCalls = 0;
++    gStaleResetReg = &mdp[(kMdpCtl3 + kCtlSwReset) / 4u];
++    dpuClearStaleExternalCtls(mdp, kMdpCtl1, 1u, rep, staleCtlDelay);
++    gStaleResetReg = nullptr;
++    assert(rep.staleCtlMask == (1u << 3));
++    assert(rep.staleCtlLayer == 0u && rep.staleCtlExt == kCtlFetchVig2);
++    assert(mdp[(kMdpCtl3 + kCtlFetchActive) / 4u] == 0u);
++    assert(mdp[(kMdpCtl3 + kCtlIntfActive) / 4u] == 0u);
++    assert(mdp[(kMdpCtl3 + kCtlFlush) / 4u] == ctlFlush);
++    assert(mdp[(kMdpCtl3 + kCtlSwReset) / 4u] == 0u);
++    assert(gStaleDelayCalls == 1);
++    assert(mdp[(kMdpCtl0 + kCtlLayerLm0) / 4u] == 0x01000005u);
++    assert(mdp[(kMdpCtl0 + 0x04u) / 4u] == 0x05000001u);
++    assert(mdp[(kMdpCtl0 + kCtlIntfActive) / 4u] == 1u);
++    assert(mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] == 0x30001u);
++    assert(mdp[(kMdpCtl0 + kCtlFlush) / 4u] == 0xCAFEBABEu);
++    assert(mdp[(kMdpCtl0 + kCtlSwReset) / 4u] == 0x5A5A5A5Au);
++
++    /* (2) CTL_0 with only the Stage-7 0x48 leftover: LM_2/LM_3 registers only, no LM_0/LM_1/0xF4/0xFC/reset. */
++    memset(mdp, 0, sizeof(mdp));
++    mdp[(kMdpCtl0 + kCtlLayerLm0) / 4u] = 0x01000005u;
++    mdp[(kMdpCtl0 + 0x04u) / 4u] = 0x05000001u;
++    mdp[(kMdpCtl0 + kCtlIntfActive) / 4u] = 1u;
++    mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] = 0x30001u;
++    mdp[(kMdpCtl0 + kCtlLayerExtLm2) / 4u] = 0x80000000u;
++    mdp[(kMdpCtl0 + kCtlLayerLm3) / 4u] = 0x00000040u;
++    rep = MirrorReport{};
++    gStaleDelayCalls = 0;
++    dpuClearStaleExternalCtls(mdp, kMdpCtl1, 1u, rep, staleCtlDelay);
++    assert(rep.staleCtlMask == 1u);
++    assert(rep.staleCtlLayer == 0x00000040u && rep.staleCtlExt == 0x80000000u);
++    assert(mdp[(kMdpCtl0 + kCtlLayerExtLm2) / 4u] == 0u);
++    assert(mdp[(kMdpCtl0 + kCtlLayerLm3) / 4u] == 0u);
++    assert(mdp[(kMdpCtl0 + kCtlFlush) / 4u] == clearFlush);
++    assert(mdp[(kMdpCtl0 + kCtlLayerLm0) / 4u] == 0x01000005u);
++    assert(mdp[(kMdpCtl0 + 0x04u) / 4u] == 0x05000001u);
++    assert(mdp[(kMdpCtl0 + kCtlIntfActive) / 4u] == 1u);
++    assert(mdp[(kMdpCtl0 + kCtlFetchActive) / 4u] == 0x30001u);
++    assert(mdp[(kMdpCtl0 + kCtlSwReset) / 4u] == 0u);
++    assert(gStaleDelayCalls == 0);
++
++    /* (2b) a stuck SW_RESET bit polls at most 200 x 10 us. */
++    memset(mdp, 0, sizeof(mdp));
++    mdp[(kMdpCtl4 + kCtlFetchActive) / 4u] = kCtlFetchVig3;
++    rep = MirrorReport{};
++    gStaleDelayCalls = 0;
++    dpuClearStaleExternalCtls(mdp, kMdpCtl1, 1u, rep, stuckCtlDelay);
++    assert(rep.staleCtlMask == (1u << 4));
++    assert(gStaleDelayCalls == 200);
++
++    /* (3) target CTL_1: dpuMirrorEnable also clears the target's LM_3 EXT0..EXT4 (0x4c/0x7c/0xac/0xc4). */
++    memset(mdp, 0, sizeof(mdp));
++    memset(vbif, 0, sizeof(vbif));
++    VideoMode m{};
++    m.pclkKhz = 241500u;
++    m.hdisplay = 2560u; m.hsyncStart = 2608u; m.hsyncEnd = 2640u; m.htotal = 2720u;
++    m.vdisplay = 1440u; m.vsyncStart = 1443u; m.vsyncEnd = 1448u; m.vtotal = 1481u;
++    mdp[(kMdpVig0 + kSsppImgSize) / 4u] = (1440u << 16) | 2560u;
++    mdp[(kMdpLm0 + kLmOpMode) / 4u] = 2u;
++    mdp[(kMdpCtl1 + kCtlLayerExtLm3) / 4u] = 0x1234u;
++    mdp[(kMdpCtl1 + kCtlLayerExt2Lm3) / 4u] = 0x5678u;
++    mdp[(kMdpCtl1 + kCtlLayerExt3Lm3) / 4u] = 0x9ABCu;
++    mdp[(kMdpCtl1 + kCtlLayerExt4Lm3) / 4u] = 0xDEF0u;
++    rep = MirrorReport{};
++    dpuMirrorEnable(mdp, vbif, m, kDesktopOptions & ~kMirOptScale, rep, kDpPorts[0], staleCtlDelay);
++    assert(mdp[(kMdpCtl1 + kCtlLayerExtLm3) / 4u] == 0u);
++    assert(mdp[(kMdpCtl1 + kCtlLayerExt2Lm3) / 4u] == 0u);
++    assert(mdp[(kMdpCtl1 + kCtlLayerExt3Lm3) / 4u] == 0u);
++    assert(mdp[(kMdpCtl1 + kCtlLayerExt4Lm3) / 4u] == 0u);
++    assert(rep.staleCtlMask == 0u);
++
++    /* (4) dpudump prints all six CTLs plus 0x48/0x4c and stays inside the 6144 B buffer. */
++    for (uint32_t i = 0; i < 0x100000u / 4u; ++i) mdp[i] = 0xDEADBEEFu;   /* worst-case 8-hex values */
++    char buf[6144];
++    const size_t n = dpuPipelineDump(mdp, vbif, true, buf, sizeof(buf));
++    assert(n > 0u && n < sizeof(buf));
++    assert(strstr(buf, "ctl3:") && strstr(buf, "ctl4:") && strstr(buf, "ctl5:"));
++    assert(strstr(buf, " 48=") && strstr(buf, " 4c="));
++    printf("dpudump worst-case length: %zu / %zu bytes\n", n, sizeof(buf));
++    memset(mdp, 0, sizeof(mdp));
++    const size_t z = dpuPipelineDump(mdp, vbif, true, buf, sizeof(buf));
++    assert(z > 0u && z < n);
++    printf("dpudump zeroed length: %zu / %zu bytes\n", z, sizeof(buf));
++}
++
+ } // namespace
+ 
+ int main()
+@@ -2193,6 +2313,7 @@ int main()
+     testDp0LiveClkReset();
+     testDp0MirrorWindowVerdict();
+     testDp0ExternalCursorPark();
++    testDp0ClearStaleCtls();
+     printf("test_typec_dp: ALL_PASSED\n");
+     return 0;
+ }

@@ -1,0 +1,207 @@
+diff --git a/tools/stage1-kc/native-display/SfaPowerProfile.h b/tools/stage1-kc/native-display/SfaPowerProfile.h
+index 0718268..03d7027 100644
+--- a/tools/stage1-kc/native-display/SfaPowerProfile.h
++++ b/tools/stage1-kc/native-display/SfaPowerProfile.h
+@@ -12,6 +12,7 @@ struct State {
+ inline unsigned low(unsigned a, unsigned b) { return a < b ? a : b; }
+ inline void applyBand(Policy &p, unsigned band) {
+     constexpr unsigned cpu[] = {12, 10, 8, 6}, gpu[] = {11, 9, 8, 6};
++    if (band > 3u) band = 3u;   /* 0026-power: defensive clamp (gSfaBand is an atomic, never trust its range) */
+     p.cpu = low(cpu[band], p.cpu);
+     p.gpu = low(gpu[band], p.gpu);
+     p.top = low(p.top, p.cpu);
+@@ -24,8 +25,13 @@ inline Policy step(State &s, unsigned mode, bool ac, int mc, bool valid, unsigne
+     if (goal > s.band) {
+         s.band = goal;
+         s.coolMs = 0;
+-    } else if (valid && s.band && mc <= t[s.band - 1] - 4000 && elapsedMs <= 900) {
+-        s.coolMs += elapsedMs;
++    } else if (valid && s.band && mc <= t[s.band - 1] - 4000) {
++        /* 0026-power: a >900 ms sampling gap is one clamped 900 ms step, never a counter reset.
++         * The old elapsedMs <= 900 gate cleared coolMs on every delayed sample, so under sustained
++         * load the band could never step back down (cooldown deadlock). coolMs is cleared only on
++         * an invalid sample or above the hysteresis edge (the else branch). */
++        const unsigned stepMs = elapsedMs > 900u ? 900u : elapsedMs;
++        s.coolMs += stepMs;
+         if (s.coolMs >= 5000) {
+             --s.band;
+             s.coolMs = 0;
+@@ -41,7 +47,9 @@ inline Policy step(State &s, unsigned mode, bool ac, int mc, bool valid, unsigne
+ } // namespace sfa
+ namespace sfa {
+ inline bool acStable(unsigned long long ageMs, unsigned long long latestMs, bool plugged) {
+-    return plugged && ageMs >= 3000 && latestMs <= 15000;
++    /* 0026-power: 120 s PMIC-silence window (was 15 s) -- a full / 80 %-limit pack stops reporting
++     * status for longer than 15 s and the old window flipped the profile to the battery table. */
++    return plugged && ageMs >= 3000 && latestMs <= 120000;
+ }
+ inline unsigned floorLevel(Policy p, bool top, bool busy) {
+     return low(p.cpu, top ? p.top + (busy ? 2u : 0u) : p.other + (busy ? 1u : 0u));
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 3fdce27..493c27e 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -2208,6 +2208,8 @@ extern "C" uint32_t sched_load_average;
+ static int gSfaMode = 1;
+ static unsigned gSfaBand = 3;
+ static uint64_t gSfaAcSince = 0, gSfaAcLast = 0;
++/* 0026-power: hard GPU thermal ceiling (OPP), shared between the tsens update and sfaPowerSysctl. */
++static int32_t gX1EGpuThermalOpp = 13;
+ 
+ static uint64_t sfaAgeMs(uint64_t now, uint64_t then)
+ {
+@@ -2229,7 +2231,9 @@ static sfa::Policy sfaCurrent(uint64_t now)
+     const uint64_t last = __atomic_load_n(&gSfaAcLast, __ATOMIC_ACQUIRE);
+     const bool ac = since && now >= since &&
+         sfa::acStable(sfaAgeMs(now, since), sfaAgeMs(now, last), true);
+-    auto policy = sfa::modes[__atomic_load_n(&gSfaMode, __ATOMIC_ACQUIRE)][ac];
++    unsigned mode = static_cast<unsigned>(__atomic_load_n(&gSfaMode, __ATOMIC_ACQUIRE));
++    if (mode >= 3u) mode = 0u;   /* 0026-power: defensive clamp, same fallback as step() */
++    auto policy = sfa::modes[mode][ac];
+     const unsigned band = __atomic_load_n(&gSfaBand, __ATOMIC_ACQUIRE);
+     sfa::applyBand(policy, band);
+     return policy;
+@@ -2272,7 +2276,9 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+     }
+ 
+     x1e_tsens::Snapshot snap = x1e_tsens::sampleAll(gX1ETsensBases);
+-    static int32_t sGpuThermalOpp = 13;
++    /* 0026-power: the hard thermal OPP lives in the file-scope gX1EGpuThermalOpp so sfaPowerSysctl can
++     * clamp an immediate profile-switch cap against it (was a function-local static). */
++    int32_t sGpuThermalOpp = __atomic_load_n(&gX1EGpuThermalOpp, __ATOMIC_ACQUIRE);
+     if (snap.valid) {
+         gX1ETsensLastSnap = snap;
+         int32_t limitC = __atomic_load_n(&gX1EThermalLimitC, __ATOMIC_RELAXED);
+@@ -2328,6 +2334,7 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+                       sGpuThermalOpp, gpuThermalOpp, whole, frac);
+             }
+             sGpuThermalOpp = gpuThermalOpp;
++            __atomic_store_n(&gX1EGpuThermalOpp, sGpuThermalOpp, __ATOMIC_RELEASE);
+         }
+     }
+     // Keep the existing GPU hard cap independent of profile changes.
+@@ -2338,8 +2345,10 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
+         const uint64_t now = mach_absolute_time();
+         const uint64_t elapsed = sfaAgeMs(now, previous);
+         previous = now;
++        /* 0026-power: a >900 ms sampling gap is clamped to one 900 ms step inside sfa::step (never the
++         * old 901 "poison" value that cleared coolMs and deadlocked the band under sustained load). */
+         sfa::step(state, 1, false, snap.valid ? snap.overallMaxMc : 0, snap.valid,
+-                  elapsed > 900 ? 901u : static_cast<unsigned>(elapsed), 12, 13);
++                  elapsed > 900 ? 900u : static_cast<unsigned>(elapsed), 12, 13);
+         __atomic_store_n(&gSfaBand, state.band, __ATOMIC_RELEASE);
+         const int32_t soft = static_cast<int32_t>(sfaCurrent(now).gpu);
+         if (soft < cap) cap = soft;
+@@ -2417,6 +2426,12 @@ static int sfaPowerSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
+     if (err || !req->newptr) return err;
+     if (v < 0 || v > 2) return EINVAL;
+     __atomic_store_n(&gSfaMode, v, __ATOMIC_RELEASE);
++    /* 0026-power: a profile switch re-caps the GPU at once instead of waiting for the next tsens
++     * sample. Atomics only (no locks -> no lock-order change); the hard thermal ceiling still wins. */
++    int32_t cap = __atomic_load_n(&gX1EGpuThermalOpp, __ATOMIC_ACQUIRE);
++    const int32_t soft = static_cast<int32_t>(sfaCurrent(mach_absolute_time()).gpu);
++    if (soft < cap) cap = soft;
++    __atomic_store_n(&x1e_gpu_thermal_max_opp, cap, __ATOMIC_RELEASE);
+     x1eWakeCpuGovAsync();
+     return 0;
+ }
+@@ -2561,6 +2576,11 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+                 if (wantL > thermalMaxLvl)
+                     wantL = thermalMaxLvl;
+ 
++                /* 0026-power: under the profile governor a sustained load keeps refreshing the hold stamp
++                 * while the cluster stays at (or wants above) its current level; the old code only
++                 * stamped on a rising step, so the hold expired during a flat sustained load. */
++                if (useProfile && wantL >= curL && curL > 0u)
++                    raised[d] = sampleTime;
+                 if (wantL > curL) {
+                     nextL[d] = wantL;
+                     raised[d] = useProfile ? sampleTime : 0;
+@@ -3609,9 +3629,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         const bool changedSource = gX1EBattSnap.external != ext || gX1EBattSnap.charging != chg;
+         gX1EBattSnap.percent = pct;
+         const uint64_t acNow = mach_absolute_time();
+-        if (!ext || !gX1EBattSnap.external ||
+-            sfaAgeMs(acNow, __atomic_load_n(&gSfaAcLast, __ATOMIC_ACQUIRE)) > 15000)
+-            __atomic_store_n(&gSfaAcSince, ext ? acNow : 0ULL, __ATOMIC_RELEASE);
++        /* 0026-power: restart the AC settle timer only on a real battery -> AC transition (or clear it
++         * on battery). A silent PMIC at full / 80 %-limit charge must not keep resetting gSfaAcSince,
++         * which used to drop the profile to the battery table for 3 s every 15 s. */
++        if (!ext)
++            __atomic_store_n(&gSfaAcSince, 0ULL, __ATOMIC_RELEASE);
++        else if (!gX1EBattSnap.external)
++            __atomic_store_n(&gSfaAcSince, acNow, __ATOMIC_RELEASE);
+         __atomic_store_n(&gSfaAcLast, acNow, __ATOMIC_RELEASE);
+         gX1EBattSnap.external = ext;
+         gX1EBattSnap.charging = chg;
+diff --git a/tools/stage1-kc/native-display/test_sfa_power.cpp b/tools/stage1-kc/native-display/test_sfa_power.cpp
+index 53952ed..ebb1b99 100644
+--- a/tools/stage1-kc/native-display/test_sfa_power.cpp
++++ b/tools/stage1-kc/native-display/test_sfa_power.cpp
+@@ -23,16 +23,63 @@ int main() {
+             assert(s.band == 2);
+             step(s, m, a, 0, false, 500, 12, 11);
+             assert(s.band == 3);
++            /* 0026-power: a 9 s gap clamps to one 900 ms step instead of clearing coolMs */
+             step(s, m, a, 20000, true, 9000, 12, 11);
+-            assert(s.band == 3 && s.coolMs == 0);
++            assert(s.band == 3 && s.coolMs == 900);
+         }
+     assert(!acStable(2999, 0, true) && acStable(3000, 0, true));
+-    assert(!acStable(4000, 0, false) && !acStable(20000, 15001, true));
++    assert(!acStable(4000, 0, false) && acStable(20000, 15001, true) && !acStable(20000, 120001, true));
+     assert(floorLevel(modes[1][0], true, true) == 9 && floorLevel(modes[0][0], false, false) == 2);
+     State h;
+     for (int t : {75000, 82000, 88000}) {
+         step(h, 1, true, t, true, 450, 12, 13);
+         assert(h.band == (t == 75000 ? 1u : t == 82000 ? 2u : 3u));
+     }
+-    puts("PASS 6 profiles, ramp, hard limits, hysteresis, invalid and gap");
++    /* 0026-power: elapsedMs=1000 cooldown rise -- 6 steps x 900 ms clamped = 5400 >= 5000 -> band 3 -> 2 */
++    {
++        State s;
++        step(s, 1, true, 88000, true, 100, 12, 13);
++        assert(s.band == 3 && s.coolMs == 0);
++        for (int i = 0; i < 5; i++) {
++            step(s, 1, true, 84000, true, 1000, 12, 13);
++            assert(s.band == 3);
++        }
++        assert(s.coolMs == 4500);
++        step(s, 1, true, 84000, true, 1000, 12, 13);
++        assert(s.band == 2 && s.coolMs == 0);
++    }
++    /* one degree over the hysteresis edge (or an invalid sample) still resets the accumulator */
++    {
++        State r;
++        step(r, 1, true, 88000, true, 100, 12, 13);
++        step(r, 1, true, 84000, true, 500, 12, 13);
++        assert(r.coolMs == 500 && r.band == 3);
++        step(r, 1, true, 84001, true, 500, 12, 13);
++        assert(r.coolMs == 0 && r.band == 3);
++        step(r, 1, true, 84000, true, 500, 12, 13);
++        assert(r.coolMs == 500);
++        step(r, 1, true, 0, false, 500, 12, 13);
++        assert(r.coolMs == 0 && r.band == 3);
++    }
++    /* 0026-power: 60 s steady AC is stable; 120 s of PMIC silence stays AC, 120 s + 1 ms expires */
++    assert(acStable(60000, 60000, true));
++    assert(acStable(60000, 120000, true));
++    assert(!acStable(60000, 120001, true));
++    /* 0026-power: out-of-range band clamps to the most restrictive row (was an OOB table read) */
++    {
++        Policy p = modes[2][1];
++        applyBand(p, 4u);
++        assert(p.cpu == 6 && p.gpu == 6 && p.top <= p.cpu && p.other <= p.cpu);
++        Policy q = modes[2][1];
++        applyBand(q, 99u);
++        assert(q.cpu == 6 && q.gpu == 6);
++        Policy ok = modes[1][0];
++        applyBand(ok, 2u);
++        assert(ok.cpu == 8 && ok.gpu == 8);   /* in-range bands unchanged */
++        /* step() already clamps an out-of-range mode to 0 (quiet) */
++        State s;
++        auto p2 = step(s, 9u, true, 20000, true, 100, 12, 13);
++        assert(p2.cpu == 7 && p2.gpu == 8 && p2.top == 6 && p2.other == 3);
++    }
++    puts("PASS 6 profiles, ramp, hard limits, hysteresis, invalid, gap clamp, acStable 120s, bounds");
+ }

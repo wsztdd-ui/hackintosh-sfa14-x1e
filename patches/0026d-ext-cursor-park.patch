@@ -1,0 +1,296 @@
+diff --git a/tools/stage1-kc/native-display/X1EExternalDisplay.h b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+index 1df3f0b..b1d7044 100644
+--- a/tools/stage1-kc/native-display/X1EExternalDisplay.h
++++ b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+@@ -315,7 +315,17 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
+             !x1e_extmode::programGeometry(fDpuMdp, options, plan)) return false;
+         fExternalWidth = width;
+         fExternalHeight = height;
+-        dpuExternalCursorLayer(fDpuMdp, options, false);
++        /* 0026c: with park on, the geometry init pre-mounts DMA_1 on the parked 1x1 transparent pixel
++         * before kIndependentFetch is armed: when the mirror cursor already staged the layer this is a
++         * single 1<<12 flush; otherwise it is the one and only mount (CTL_1 layer + bit 17). Every later
++         * cursor update -- and a geometry change -- is DMA_1 programming + 1<<12 only. */
++        if (__atomic_load_n(&gX1EExtCursorPark, __ATOMIC_ACQUIRE)) {
++            x1e_typec_dp::dpuExternalCursorProgram(fDpuMdp, (1u << 16) | 1u, (1u << 16) | 1u, (127u << 16) | 127u,
++                                                   0u, fDpuCursorFmt, fDpuCursorUnpack);
++            dpuExternalCursorLayer(fDpuMdp, options, true, true);
++        } else {
++            dpuExternalCursorLayer(fDpuMdp, options, false);
++        }
+     }
+     programVig01LinearLocked(iova, stride, fmt, unpack);
+     __asm__ volatile("dsb sy" ::: "memory");
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index b8f93d9..7b0128c 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -147,6 +147,10 @@ static volatile uint32_t gX1EDp0Mirror = 0;
+ static int gX1EDp0MirrorOpt = static_cast<int>(x1e_typec_dp::kDesktopOptions);
+ static int gX1EDp0Auto = 0;
+ static int gX1EExtend = 0;
++/* 0026c: external DMA_1 cursor parking. 1 = keep the DMA_1 stage mounted, hide by parking the fetch on
++ * a 1x1 transparent pixel (no CTL_1 layer / bit-17 re-latch -> no white flash); 0 = classic show/hide
++ * detach. Live-switchable via debug.x1e_ext_cursor_park (A/B). */
++static int gX1EExtCursorPark = 1;
+ static int gX1EExternalIrq = 0;
+ static int gX1EExternalRates = 0;
+ static uint32_t gX1EDpRecoveries = 0;
+@@ -4944,6 +4948,21 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFL
+             &gX1EExternalIrq, 0, x1eExtendSysctl, "I", "Use DP vsync for the external IOMFB (change while stopped)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             &gX1EExternalRates, 0, x1eExtendSysctl, "I", "Publish validated DP refresh rates (change while stopped)");
++static int x1eExtCursorParkSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int value = __atomic_load_n(&gX1EExtCursorPark, __ATOMIC_ACQUIRE);
++    int error = sysctl_handle_int(oidp, &value, 0, req);
++    if (!error && req->newptr != USER_ADDR_NULL) {
++        if (value < 0 || value > 1) return EINVAL;
++        /* 0026c: live A/B toggle; every cursor update re-reads the knob. 1->0 falls back to the classic
++         * detach on the next hidden frame, 0->1 re-stages on the next visible frame (!staged boundary). */
++        __atomic_store_n(&gX1EExtCursorPark, value, __ATOMIC_RELEASE);
++    }
++    return error;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ext_cursor_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++            nullptr, 0, x1eExtCursorParkSysctl, "I",
++            "0026c: external DMA_1 cursor stays staged, hidden = 1x1 park (1) or classic detach (0)");
+ static int x1eDpTouchSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ {
+     auto *shared = x1ePlatformShared();
+@@ -5361,6 +5380,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_dp_clocks);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_auto);
+     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
++    sysctl_register_oid(&sysctl__debug_x1e_ext_cursor_park);
+     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
+     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
+     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
+@@ -9444,6 +9464,9 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
+         fHwGlyphW = gw;
+         fHwGlyphH = gh;
+     }
++    /* 0026c: the external cursor's hide-park reads glyph pixel (127,127); keep it transparent even when
++     * a full 128x128 glyph filled the buffer. */
++    fDpuCursorVa[128u * 128u - 1u] = 0u;
+     const uint8_t *cp = reinterpret_cast<const uint8_t *>(fDpuCursorVa);
+     for (size_t off = 0; off < 128u * 128u * 4u; off += 64u)
+         __asm__ volatile("dc civac, %0" :: "r"(cp + off) : "memory");
+@@ -9504,26 +9527,21 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
+         const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
+         if ((options & kIndependentFetch) && !(options & kRetiming) &&
+             __atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE)) {
++            /* 0026c: with the park knob on, the DMA_1 stage stays mounted and a hidden cursor is parked
++             * on the 1x1 transparent pixel (127,127). Show/hide only rewrites the DMA_1 rectangle and one
++             * 1<<12 flush -- never CTL_LAYER / FETCH_ACTIVE / bit 17 (which flashed the screen white
++             * through the 0xFF INTF underflow colour and latched ExternalUnderrun). */
++            const bool park = __atomic_load_n(&gX1EExtCursorPark, __ATOMIC_ACQUIRE) != 0;
++            const bool staged = (fDpuMdp[(mirrorCtl(options) + kCtlFetchActive) / 4u] & 2u) != 0;
+             if (vis) {
+                 const uint32_t size = (uint32_t(y1 - y0) << 16) | uint32_t(x1 - x0);
+-                volatile uint32_t *pipe = fDpuMdp + kMdpDma1 / 4u;
+-                const volatile uint32_t *inner = fDpuMdp + 0x24000u / 4u;
+-                pipe[kSsppClkCtrl / 4u] = inner[kSsppClkCtrl / 4u];
+-                for (uint32_t off : kSsppQosRegs) pipe[off / 4u] = inner[off / 4u];
+-                pipe[kSsppSrcSize / 4u] = size;
+-                pipe[kSsppOutSize / 4u] = size;
+-                pipe[kSsppImgSize / 4u] = (128u << 16) | 128u;
+-                pipe[kSsppSrcXy / 4u] = (uint32_t(y0 - cy) << 16) | uint32_t(x0 - cx);
+-                pipe[kSsppOutXy / 4u] = (uint32_t(y0) << 16) | uint32_t(x0);
+-                pipe[0x14u / 4u] = kDpuCursorIova + 65536u;
+-                pipe[0x24u / 4u] = 512u;
+-                pipe[0x30u / 4u] = fDpuCursorFmt;
+-                pipe[0x34u / 4u] = fDpuCursorUnpack;
+-                pipe[0x38u / 4u] = 1u << 31;
+-                for (uint32_t channel = 0; channel < 3; ++channel)
+-                    pipe[(0x108u + channel * 0x10u) / 4u] = size;
++                dpuExternalCursorProgram(fDpuMdp, size, size, (uint32_t(y0 - cy) << 16) | uint32_t(x0 - cx),
++                                         (uint32_t(y0) << 16) | uint32_t(x0), fDpuCursorFmt, fDpuCursorUnpack);
++            } else if (park && staged) {
++                dpuExternalCursorProgram(fDpuMdp, (1u << 16) | 1u, (1u << 16) | 1u, (127u << 16) | 127u, 0u,
++                                         fDpuCursorFmt, fDpuCursorUnpack);
+             }
+-            dpuExternalCursorLayer(fDpuMdp, options, vis);
++            dpuExternalCursorLayer(fDpuMdp, options, vis, park);
+             __asm__ volatile("dsb sy" ::: "memory");
+             if (auto *heads = __atomic_load_n(&gX1EHeads, __ATOMIC_ACQUIRE)) {
+                 x1ed::Event ev{};
+diff --git a/tools/stage1-kc/native-display/X1ETypecDp.h b/tools/stage1-kc/native-display/X1ETypecDp.h
+index 1613eba..fbac87d 100644
+--- a/tools/stage1-kc/native-display/X1ETypecDp.h
++++ b/tools/stage1-kc/native-display/X1ETypecDp.h
+@@ -2192,14 +2192,23 @@ static inline void dpuMirrorSyncFetch(volatile uint32_t *mdp, uint32_t opts = 0u
+     mdp[(mirrorCtl(opts) + kCtlFlush) / 4u] = mirrorPipeFlush(opts);
+ }
+ 
+-static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts, bool show)
++/* 0026c: DMA_1 fetch address of the external head's cursor -- the second 64 KiB of the 128 KiB
++ * cursor buffer (panel VIG/DMA_0 fetches at kDpuCursorIova 0x18000000, the external head at +65536). */
++static constexpr uint32_t kDpuExtCursorIova = 0x18010000u;
++
++/* keepStaged (0026c, the x1e-ext single-head desktop): the DMA_1 stage is mounted once and never
++ * cleared on hide -- the caller parks it on a 1x1 transparent pixel, so a hide/show toggle costs
++ * one 1<<12 (DMA_1) flush and never re-latches the CTL (bit 17) or flushes LM_2/LM_3, which used
++ * to flash the external panel white through the 0xFF INTF underflow colour. keepStaged=false (the
++ * mirror cursor path, dpuMirrorCursor) keeps the classic show/hide detach bit for bit. */
++static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts, bool show, bool keepStaged = false)
+ {
+     const uint32_t control = mirrorCtl(opts) / 4u;
+     const uint32_t active = mdp[control + kCtlFetchActive / 4u];
+     const bool staged = (active & 2u) != 0;
+     if (!show && !staged) return;
+     uint32_t flush = 1u << 12;
+-    if (show != staged) {
++    if (show != staged && !(keepStaged && !show)) {
+         const uint32_t mixers = (opts & kMirOptSplit) ? 2u : 1u;
+         for (uint32_t side = 0; side < mixers; ++side) {
+             volatile uint32_t &layer = mdp[control + kCtlLayerLm2 / 4u + side];
+@@ -2212,6 +2221,38 @@ static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts,
+     mdp[control + kCtlFlush / 4u] = flush;
+ }
+ 
++/* 0026c: the single writer for the external head's DMA_1 cursor fetch (the old inline fPanel block,
++ * one place so host tests can pin every register). Changes vs the old inline block: SSPP clock ctrl
++ * and the QoS/CDP registers are copied from VIG_3 (the external pipeline's own fetch pipe) instead
++ * of DMA_0's weaker tables, and SW_PIX_EXT LR/TB (0x100/0x104) are cleared explicitly -- they were
++ * never written before. Cursor hidden with keepStaged parks on: srcSize=dstSize=(1<<16)|1,
++ * srcXy=(127<<16)|127 (glyph pixel (127,127), forced transparent by uploadHwCursorGlyphLocked),
++ * outXy=0. */
++static inline void dpuExternalCursorProgram(volatile uint32_t *mdp, uint32_t srcSize, uint32_t dstSize,
++                                            uint32_t srcXy, uint32_t outXy, uint32_t fmt, uint32_t unpack)
++{
++    if (!mdp) return;
++    volatile uint32_t *pipe = mdp + kMdpDma1 / 4u;
++    const volatile uint32_t *vig = mdp + kMdpVig3 / 4u;
++    pipe[kSsppClkCtrl / 4u] = vig[kSsppClkCtrl / 4u];
++    for (uint32_t off : kSsppQosRegs) pipe[off / 4u] = vig[off / 4u];
++    pipe[kSsppSrcSize / 4u] = srcSize;
++    pipe[kSsppOutSize / 4u] = dstSize;
++    pipe[kSsppImgSize / 4u] = (128u << 16) | 128u;
++    pipe[kSsppSrcXy / 4u] = srcXy;
++    pipe[kSsppOutXy / 4u] = outXy;
++    pipe[0x14u / 4u] = kDpuExtCursorIova;
++    pipe[0x24u / 4u] = 512u;
++    pipe[0x30u / 4u] = fmt;
++    pipe[0x34u / 4u] = unpack;
++    pipe[0x38u / 4u] = 1u << 31u;
++    for (uint32_t channel = 0; channel < 3u; ++channel) {
++        pipe[(0x100u + channel * 0x10u) / 4u] = 0u;
++        pipe[(0x104u + channel * 0x10u) / 4u] = 0u;
++        pipe[(0x108u + channel * 0x10u) / 4u] = srcSize;
++    }
++}
++
+ static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height)
+ {
+     if (!mdp || !width || !height || (width & 1u) || width > 4096u || height > 2560u ||
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index d065826..c257131 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -2059,6 +2059,97 @@ void testDpuMirrorFitBox()
+     assert(mdp[(kMdpDma1 + kSsppOutXy) / 4u] == ((720u << 16) | 1280u));
+ }
+ 
++void testDp0ExternalCursorPark()
++{
++    using namespace x1e_typec_dp;
++    /* 0026c: external DMA_1 cursor parking (keepStaged) + the single DMA_1 writer. */
++    static uint32_t mdp[0x100000u / 4u];
++    const uint32_t opts = kDesktopOptions & ~kMirOptScale;   // 0x2ed300: single-VIG external desktop (CTL_1, split)
++    const uint32_t C = mirrorCtl(opts) / 4u;
++    const uint32_t mountFlush = (1u << 12) | kCtlFlushLm2 | (kCtlFlushLm2 << 1) | kCtlFlushControl;
++    assert(C == kMdpCtl1 / 4u);
++
++    /* (a) first show (keepStaged) is the one mount: layer bits on LM_2+LM_3, FETCH_ACTIVE bit1, bit 17 */
++    for (uint32_t i = 0; i < 0x100000u / 4u; ++i) mdp[i] = 0u;
++    dpuExternalCursorLayer(mdp, opts, true, true);
++    assert((mdp[C + kCtlLayerLm2 / 4u] & (7u << 21)) == (6u << 21));
++    assert((mdp[C + kCtlLayerLm2 / 4u + 1u] & (7u << 21)) == (6u << 21));
++    assert((mdp[C + kCtlFetchActive / 4u] & 2u) != 0u);
++    assert(mdp[C + kCtlFlush / 4u] == mountFlush);
++
++    /* (b) ten show<->hide toggles: only CTL_FLUSH == 1<<12; LAYER / FETCH_ACTIVE / bit 17 never written */
++    const uint32_t layerLm2 = mdp[C + kCtlLayerLm2 / 4u];
++    const uint32_t layerLm3 = mdp[C + kCtlLayerLm2 / 4u + 1u];
++    const uint32_t fetchAct = mdp[C + kCtlFetchActive / 4u];
++    for (int i = 0; i < 10; ++i) {
++        const bool show = (i & 1) == 0;
++        mdp[C + kCtlFlush / 4u] = 0xFFFFFFFFu;   // poison: the write must replace it with exactly 1<<12
++        dpuExternalCursorLayer(mdp, opts, show, true);
++        assert(mdp[C + kCtlFlush / 4u] == (1u << 12));
++        assert(mdp[C + kCtlLayerLm2 / 4u] == layerLm2);
++        assert(mdp[C + kCtlLayerLm2 / 4u + 1u] == layerLm3);
++        assert(mdp[C + kCtlFetchActive / 4u] == fetchAct);
++    }
++
++    /* (c) the DMA_1 writer: park rect, SW_PIX_EXT 0x100/0x104 cleared, 0x108 = rect, QoS/clk from VIG_3 */
++    for (uint32_t i = 0; i < 0x100000u / 4u; ++i) mdp[i] = 0xdeadbeefu;
++    mdp[(kMdpVig3 + kSsppClkCtrl) / 4u] = 0x00000004u;
++    for (uint32_t off : kSsppQosRegs) mdp[(kMdpVig3 + off) / 4u] = 0xABCD0000u | off;
++    mdp[(0x24000u + kSsppClkCtrl) / 4u] = 0x00000009u;      // DMA_0's (old copy source) must NOT be used
++    mdp[(0x24000u + 0x60u) / 4u] = 0x55aau;
++    for (uint32_t ch = 0; ch < 3u; ++ch) {                   // stale extensions must be cleared
++        mdp[(kMdpDma1 + 0x100u + ch * 0x10u) / 4u] = 0x1234u;
++        mdp[(kMdpDma1 + 0x104u + ch * 0x10u) / 4u] = 0x5678u;
++    }
++    dpuExternalCursorProgram(mdp, (1u << 16) | 1u, (1u << 16) | 1u, (127u << 16) | 127u, 0u, 0x237ffu, 0x3020001u);
++    {
++        const uint32_t D = kMdpDma1 / 4u;
++        assert(mdp[D + kSsppSrcSize / 4u] == ((1u << 16) | 1u));
++        assert(mdp[D + kSsppOutSize / 4u] == ((1u << 16) | 1u));
++        assert(mdp[D + kSsppImgSize / 4u] == ((128u << 16) | 128u));
++        assert(mdp[D + kSsppSrcXy / 4u] == ((127u << 16) | 127u));
++        assert(mdp[D + kSsppOutXy / 4u] == 0u);
++        assert(mdp[D + 0x14u / 4u] == 0x18010000u);
++        assert(mdp[D + 0x24u / 4u] == 512u);
++        assert(mdp[D + 0x30u / 4u] == 0x237ffu);
++        assert(mdp[D + 0x34u / 4u] == 0x3020001u);
++        assert(mdp[D + 0x38u / 4u] == (1u << 31));
++        assert(mdp[D + kSsppClkCtrl / 4u] == 0x00000004u);   // from VIG_3
++        for (uint32_t off : kSsppQosRegs) assert(mdp[D + off / 4u] == (0xABCD0000u | off));
++        for (uint32_t ch = 0; ch < 3u; ++ch) {
++            assert(mdp[D + (0x100u + ch * 0x10u) / 4u] == 0u);
++            assert(mdp[D + (0x104u + ch * 0x10u) / 4u] == 0u);
++            assert(mdp[D + (0x108u + ch * 0x10u) / 4u] == ((1u << 16) | 1u));
++        }
++    }
++    /* the visible glyph rect path through the same writer */
++    const uint32_t glyph = (36u << 16) | 8u;
++    dpuExternalCursorProgram(mdp, glyph, glyph, 0u, (987u << 16) | 2552u, 0x237ffu, 0x3020001u);
++    assert(mdp[(kMdpDma1 + kSsppSrcSize) / 4u] == glyph);
++    assert(mdp[(kMdpDma1 + kSsppOutXy) / 4u] == ((987u << 16) | 2552u));
++    assert(mdp[(kMdpDma1 + 0x108u) / 4u] == glyph);
++    assert(mdp[(kMdpDma1 + 0x100u) / 4u] == 0u);
++
++    /* (d) keepStaged=false (mirror path default): classic detach on hide, bit for bit */
++    for (uint32_t i = 0; i < 0x100000u / 4u; ++i) mdp[i] = 0u;
++    dpuExternalCursorLayer(mdp, opts, true);                 // 3-argument default == keepStaged=false
++    assert((mdp[C + kCtlLayerLm2 / 4u] & (7u << 21)) == (6u << 21));
++    assert((mdp[C + kCtlFetchActive / 4u] & 2u) != 0u);
++    mdp[C + kCtlFlush / 4u] = 0u;
++    dpuExternalCursorLayer(mdp, opts, false);                // classic hide clears layer + fetch + bit 17
++    assert((mdp[C + kCtlLayerLm2 / 4u] & (7u << 21)) == 0u);
++    assert((mdp[C + kCtlLayerLm2 / 4u + 1u] & (7u << 21)) == 0u);
++    assert((mdp[C + kCtlFetchActive / 4u] & 2u) == 0u);
++    assert(mdp[C + kCtlFlush / 4u] == mountFlush);
++
++    /* (e) hide while never staged: nothing is written */
++    for (uint32_t i = 0; i < 0x100000u / 4u; ++i) mdp[i] = 0u;
++    dpuExternalCursorLayer(mdp, opts, false, true);
++    assert(mdp[C + kCtlFlush / 4u] == 0u);
++    assert(mdp[C + kCtlFetchActive / 4u] == 0u);
++    assert(mdp[C + kCtlLayerLm2 / 4u] == 0u);
++}
++
+ } // namespace
+ 
+ int main()
+@@ -2101,6 +2192,7 @@ int main()
+     testDp0ParkForPhyReset();
+     testDp0LiveClkReset();
+     testDp0MirrorWindowVerdict();
++    testDp0ExternalCursorPark();
+     printf("test_typec_dp: ALL_PASSED\n");
+     return 0;
+ }
