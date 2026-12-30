@@ -4,7 +4,8 @@
 #
 # Verified on 2026-12-30: all 41 KC patches (0001, 0004-0021, 0022a-0026e) apply
 # cleanly in the order below (0002 applies to the generated build tree; 0003
-# targets UniXNU edk2). patches/xnu/* (0012, 0014, 0051, 0052, 0053) and the XNU
+# targets UniXNU edk2). patches/xnu/* (0012, 0014, 0051, 0052, 0053, 0054, 0055,
+# 0056, 0058) and the XNU
 # series entries added by 0018/0020 (0046/0047/0049/0050) target the XNU source
 # tree (build/xnu-x1e/xnu) and require a full kernel rebuild, not KC_ONLY=1.
 #
@@ -267,11 +268,15 @@ fi
 # 0003: UniXNU GOP max mode — applies to the UniXNU (edk2) repo, not this checkout.
 echo "==> Note: patches/0003-unixnu-gop-max-mode.patch applies to the UniXNU bootloader repo (package/UniXNUPkg/Library/UniXNULib/Ui.c), not to $TARGET."
 
-# Sync XNU series patches (0051/0052/0053) into $TARGET/patches/xnu-x1e/ so fresh full builds pick them up.
+# Sync XNU series patches (0051-0056, 0058) into $TARGET/patches/xnu-x1e/ so fresh full builds pick them up.
 XNU_SERIES_PATCHES=(
   0051-sfa14-sleep-bisect.patch
   0052-sfa14-sleep-runtime-bisect-and-gicv3-wfi.patch
   0053-sfa14-bootv-no-secondary-bars.patch
+  0054-sfa14-sleep-gwdt-fix.patch
+  0055-sfa14-sleep-park-state-machine.patch
+  0056-sfa14-sleep-sysctl-hygiene.patch
+  0058-sfa14-pm-ptrauth-override-checks.patch
 )
 if [[ -f "$TARGET/patches/xnu-x1e/series" ]]; then
   echo "==> Registering XNU series patches (${#XNU_SERIES_PATCHES[@]} patches) in $TARGET/patches/xnu-x1e/..."
@@ -287,7 +292,8 @@ if [[ -f "$TARGET/patches/xnu-x1e/series" ]]; then
 fi
 
 # XNU source patches: work-interval diagnostics/instance fix (0012/0014) + S2Idle
-# runtime bisection (0051/0052) + boot-v secondary-bar removal (0053).
+# scaffold/runtime/bisection/GWDT/park/sysctl (0051-0056) + boot-v secondary-bar
+# removal (0053) + ptrauth PM override checks (0058).
 # Full rebuild required whenever XNU patches change (do NOT use KC_ONLY=1).
 XNU_PATCHES=(
   0012-xnu-work-interval-diag.patch
@@ -295,6 +301,10 @@ XNU_PATCHES=(
   0051-sfa14-sleep-bisect.patch
   0052-sfa14-sleep-runtime-bisect-and-gicv3-wfi.patch
   0053-sfa14-bootv-no-secondary-bars.patch
+  0054-sfa14-sleep-gwdt-fix.patch
+  0055-sfa14-sleep-park-state-machine.patch
+  0056-sfa14-sleep-sysctl-hygiene.patch
+  0058-sfa14-pm-ptrauth-override-checks.patch
 )
 XNU_ROOT=""
 for cand in "$TARGET/build/xnu-x1e/xnu" "$TARGET/build/xnu-x1e"; do
@@ -331,7 +341,7 @@ if [[ -n "$XNU_ROOT" ]]; then
     fi
   done
 else
-  echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually once unpacked (0051-0053 are registered in patches/xnu-x1e/series)."
+  echo "==> Note: XNU source not found under $TARGET/build/xnu-x1e; apply patches/xnu/0012-*.patch and 0014-*.patch manually once unpacked (0051-0056/0058 are registered in patches/xnu-x1e/series)."
 fi
 
 write_manifest

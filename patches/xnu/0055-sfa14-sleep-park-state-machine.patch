@@ -1,0 +1,358 @@
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index 952e58c59337800a8bec65710b2c9bcb1fdcfeb6..965f349689f0160662a3d658f322bdc64d2714e9 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -103,12 +103,14 @@ static volatile uint32_t *x1e_gwdt_refresh = NULL;
+ static volatile uint32_t *x1e_gwdt_ctrl = NULL;
+ 
+ static thread_t x1e_park_threads[MAX_CPUS];
+-static uint32_t x1e_park_want = 0u;
++static _Atomic uint32_t x1e_park_want;
++static uint32_t x1e_attempt_want, x1e_attempt_missing;
++static _Atomic uint32_t x1e_park_poisoned, x1e_entering;
+ static _Atomic uint32_t x1e_parked = 0u;
+ static _Atomic uint32_t x1e_frozen_ack = 0u;
+ static _Atomic uint32_t x1e_park_gen = 0u;
+-static volatile uint32_t x1e_park_release = 0u;
+-static volatile uint32_t x1e_park_frozen = 0u;
++static _Atomic uint32_t x1e_park_release = 0u;
++static _Atomic uint32_t x1e_park_frozen = 0u;
+ 
+ static uint32_t x1e_sleep_count = 0u;
+ static uint32_t x1e_sleep_aborts = 0u;
+@@ -560,7 +562,7 @@ x1e_park_main(void *arg, wait_result_t wr __unused)
+ 			continue;
+ 		}
+ 		seen = gen;
+-		if ((x1e_park_want & (1u << cpu)) != 0u && cpu_number() == cpu) {
++		if (cpu < 32 && (x1e_park_want & (1u << cpu)) != 0u && cpu_number() == cpu) {
+ 			x1e_park_here(cpu);
+ 		}
+ 	}
+@@ -571,7 +573,7 @@ x1e_park_setup(void)
+ {
+ 	int boot = ml_get_boot_cpu_number();
+ 	int max_cpu = ml_get_max_cpu_number();
+-	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
++	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS && cpu < 32; cpu++) {
+ 		if (cpu == boot || x1e_park_threads[cpu] != THREAD_NULL || cpu_datap(cpu) == NULL) {
+ 			continue;
+ 		}
+@@ -587,13 +589,64 @@ static void
+ x1e_park_signal(uint32_t mask)
+ {
+ 	__builtin_arm_dsb(DSB_ISH);
+-	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++	for (int cpu = 0; cpu < MAX_CPUS && cpu < 32; cpu++) {
+ 		if (mask & (1u << cpu)) {
+ 			(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
+ 		}
+ 	}
+ }
+ 
++/* Fail closed before arming. Never narrow the target to the available workers. */
++static bool
++x1e_park_plan(int boot)
++{
++	const int last = ml_get_max_cpu_number();
++	x1e_attempt_want = x1e_attempt_missing = 0;
++	if (boot < 0 || boot != ml_get_boot_cpu_number() || last < boot ||
++	    last >= MAX_CPUS || last >= 32) {
++		return false;
++	}
++	for (int cpu = 0; cpu <= last; cpu++) {
++		processor_t p = cpu_to_processor(cpu);
++		if (cpu == boot || p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE) {
++			continue;
++		}
++		x1e_attempt_want |= 1u << cpu;
++		if (x1e_park_threads[cpu] == THREAD_NULL || cpu_datap(cpu) == NULL) {
++			x1e_attempt_missing |= 1u << cpu;
++		}
++	}
++	return x1e_attempt_missing == 0;
++}
++
++static void
++x1e_unpark(uint32_t want)
++{
++	x1e_park_frozen = 0u;
++	x1e_park_release = 1u;
++	__builtin_arm_dsb(DSB_ISH);
++	__builtin_arm_sev();
++	x1e_park_signal(want);
++}
++
++/* Abort waits with interrupts restored. Normal resume must drain while masked. */
++static uint32_t
++x1e_drain(uint64_t ticks, bool allow_delay)
++{
++	const uint64_t start = x1e_cntvct();
++	uint32_t stuck;
++	while ((stuck = os_atomic_load(&x1e_parked, acquire)) != 0u) {
++		if (x1e_cntvct() - start >= ticks) {
++			os_atomic_store(&x1e_park_poisoned, 1u, release);
++			break;
++		}
++		if (allow_delay) {
++			delay(100);
++		}
++	}
++	return stuck;
++}
++
+ /* ---- Boot CPU S2Idle loop & wake detection ---- */
+ 
+ static inline void
+@@ -633,22 +686,23 @@ x1e_take_pending_int(bool *ipi)
+ 	return id;
+ }
+ 
+-static void
++static bool
+ x1e_wait_pwrkey_release(bool *ipi)
+ {
+ 	const uint64_t step = __builtin_arm_rsr64("CNTFRQ_EL0") / 50u; /* 20 ms */
+ 	for (int i = 0; i < 150; i++) {
+ 		if (x1e_read_pwrkey() <= 0) {
+-			return;
++			return true;
+ 		}
+-		if ((i % 100) == 99) {
+-			x1e_gwdt_ping();
++		if ((i % 100) == 99 && x1e_sleep_wdt_en && !x1e_gwdt_ping()) {
++			return false;
+ 		}
+ 		x1e_timer_in(step);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 		(void)x1e_take_pending_int(ipi);
+ 	}
++	return true;
+ }
+ 
+ static int
+@@ -662,8 +716,8 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 	int lid_open_debounce = 0;
+ 
+ 	/* Wait briefly if power button was held right when entering sleep */
+-	if (x1e_read_pwrkey() == 1) {
+-		x1e_wait_pwrkey_release(ipi);
++	if (x1e_read_pwrkey() == 1 && !x1e_wait_pwrkey_release(ipi)) {
++		return X1E_WAKE_ABORTED;
+ 	}
+ 
+ 	x1e_sleep_last_polls = 0ULL;
+@@ -680,8 +734,7 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 		}
+ 
+ 		if (x1e_read_pwrkey() == 1) {
+-			x1e_wait_pwrkey_release(ipi);
+-			return X1E_WAKE_POWER_KEY;
++			return x1e_wait_pwrkey_release(ipi) ? X1E_WAKE_POWER_KEY : X1E_WAKE_ABORTED;
+ 		}
+ 
+ 		if (x1e_sleep_kbd_wake && cur_lid != 0) {
+@@ -696,7 +749,9 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 			return X1E_WAKE_TIMER;
+ 		}
+ 		if ((now - last_ping) >= 5u * frq) {
+-			x1e_gwdt_ping();
++			if (x1e_sleep_wdt_en && !x1e_gwdt_ping()) {
++				return X1E_WAKE_ABORTED;
++			}
+ 			last_ping = now;
+ 		}
+ 
+@@ -747,7 +802,7 @@ x1e_diag_mark(uint32_t tag)
+ 
+ /* Copy only after unpark. Never hold this lock across formatting or copyout. */
+ struct x1e_snapshot {
+-	uint32_t stage, count;
++	uint32_t stage, count, want, missing;
+ 	struct x1e_sample row[24];
+ };
+ static struct x1e_snapshot x1e_last;
+@@ -796,9 +851,11 @@ x1e_trace_format(char *buf, size_t len)
+ 	x1e_snapshot_lock();
+ 	snap = x1e_last;
+ 	x1e_snapshot_unlock();
+-	int n = snprintf(buf, len, "stage=%u count=%u gwdt=%u owner=%u gen=%u iidr=%#x err=%u",
++	int n = snprintf(buf, len, "stage=%u count=%u gwdt=%u owner=%u gen=%u iidr=%#x err=%u"
++	    " want=%#x missing=%#x park_poisoned=%u",
+ 	    snap.stage, snap.count, x1e_sleep_wdt_en, X1E_WDT_GET(owner),
+-	    X1E_WDT_GET(gen), X1E_WDT_GET(iidr), X1E_WDT_GET(err));
++	    X1E_WDT_GET(gen), X1E_WDT_GET(iidr), X1E_WDT_GET(err),
++	    snap.want, snap.missing, os_atomic_load(&x1e_park_poisoned, acquire));
+ 	if (n < 0 || (size_t)n >= len) {
+ 		return 0;
+ 	}
+@@ -822,6 +879,8 @@ static void
+ x1e_diag_dump(void)
+ {
+ 	x1e_snapshot_lock();
++	x1e_last.want = x1e_attempt_want;
++	x1e_last.missing = x1e_attempt_missing;
+ 	x1e_last.stage = x1e_diag_stage;
+ 	x1e_last.count = x1e_diag_count;
+ 	for (uint32_t i = 0; i < x1e_diag_count; i++) {
+@@ -922,12 +981,13 @@ x1e_probe5(uint64_t frq)
+ 	return reason;
+ }
+ 
+-int
+-x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
++static int
++x1e_enter_once(void (*quiesce)(void), void (*active)(void))
+ {
+ 	if (!x1e_sleep_enabled()) {
+ 		return X1E_WAKE_ABORTED;
+ 	}
++	x1e_attempt_want = x1e_attempt_missing = 0;
+ 	x1e_diag_stage = os_atomic_load(&x1e_next_stage, acquire);
+ 	if (x1e_diag_stage) {
+ 		x1e_diag_count = 0;
+@@ -956,6 +1016,19 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 
+ 	printf("[x1e-sleep] suspend %u enter (lid=%d kbd=%d tpad=%d max_s=%u poll=%u ms)\n",
+ 	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
++	if (!x1e_park_plan(boot)) {
++		x1e_sleep_aborts++;
++		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
++		if (x1e_diag_stage) {
++			x1e_diag_mark(55);
++			x1e_diag_dump();
++		}
++		printf("[x1e-sleep] invalid park plan boot=%d want=%#x missing=%#x\n",
++		    boot, x1e_attempt_want, x1e_attempt_missing);
++		thread_bind(prev);
++		thread_block(THREAD_CONTINUE_NULL);
++		return X1E_WAKE_ABORTED;
++	}
+ 	if (!x1e_gwdt_arm_for_sleep()) {
+ 		x1e_sleep_aborts++;
+ 		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
+@@ -972,18 +1045,10 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 
+ 	x1e_diag_mark(2);
+ 	/* 1. Park secondary CPUs */
+-	uint32_t want = 0u;
+-	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+-		if (cpu != boot && x1e_park_threads[cpu] != THREAD_NULL &&
+-		    cpu_to_processor(cpu) != PROCESSOR_NULL &&
+-		    cpu_to_processor(cpu)->state != PROCESSOR_OFF_LINE) {
+-			want |= (1u << cpu);
+-		}
+-	}
++	const uint32_t want = x1e_attempt_want;
+ 	x1e_park_release = 0u;
+ 	x1e_park_frozen = 0u;
+ 	x1e_park_want = want;
+-	os_atomic_store(&x1e_parked, 0u, relaxed);
+ 	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
+ 	os_atomic_inc(&x1e_park_gen, release);
+ 	thread_wakeup((event_t)&x1e_park_gen);
+@@ -995,6 +1060,8 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	while ((os_atomic_load(&x1e_parked, acquire) & want) != want) {
+ 		if (mach_absolute_time() > deadline) {
+ 			missing = want & ~os_atomic_load(&x1e_parked, acquire);
++			/* A late worker may still be between checking release and setting parked. */
++			os_atomic_store(&x1e_park_poisoned, 1u, release);
+ 			abort_why = "park timeout";
+ 			break;
+ 		}
+@@ -1023,18 +1090,19 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		abort_why = "diag freeze complete";
+ 	}
+ 	if (abort_why != NULL) {
+-		x1e_park_frozen = 0u;
+-		x1e_park_release = 1u;
+-		x1e_park_signal(want);
++		x1e_unpark(want);
+ 		x1e_masked_forget();
+ #if SCHED_HYGIENE_DEBUG
+ 		abandon_preemption_disable_measurement();
+ #endif
+ 		ml_set_interrupts_enabled(istate);
+ 		enable_preemption();
+-		for (int i = 0; i < 10000 && os_atomic_load(&x1e_parked, acquire) != 0u; i++) {
+-			delay(100);
++		uint32_t residual = x1e_drain(frq, true);
++		if (residual) {
++			abort_why = "unpark timeout";
++			missing |= residual;
+ 		}
++		x1e_attempt_missing = missing;
+ 		x1e_sleep_aborts++;
+ 		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
+ 		if (x1e_diag_stage) {
+@@ -1069,9 +1137,6 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	if (x1e_diag_stage) {
+ 		x1e_sleep_last_polls = 0;
+ 		x1e_sleep_last_irq = 1023u;
+-		if (reason == X1E_WAKE_ABORTED) {
+-			x1e_sleep_aborts++;
+-		}
+ 		if (x1e_diag_stage == 4u) {
+ 			__builtin_arm_wsr64("CNTV_CTL_EL0", 0);
+ 			__builtin_arm_isb(ISB_SY);
+@@ -1100,20 +1165,9 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 
+ 	x1e_diag_mark(10);
+-	/* 5. Release parked secondary CPUs */
+-	x1e_park_frozen = 0u;
+-	x1e_park_release = 1u;
+-	__builtin_arm_dsb(DSB_ISH);
+-	__builtin_arm_sev();
+-	x1e_park_signal(want);
+-	uint32_t stuck = 0u;
+-	for (uint64_t until = x1e_cntvct() + frq / 2u; os_atomic_load(&x1e_parked, acquire) != 0u;) {
+-		if (x1e_cntvct() > until) {
+-			stuck = os_atomic_load(&x1e_parked, acquire);
+-			break;
+-		}
+-	}
+-
++	x1e_unpark(want);
++	const uint32_t stuck = x1e_drain(frq / 2u, false);
++	x1e_attempt_missing = stuck;
+ 	x1e_diag_mark(11);
+ 	timer_resync_deadlines();
+ 	ClearIdlePop(FALSE);
+@@ -1137,6 +1191,9 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	x1e_sleep_last_ms = ms;
+ 	x1e_sleep_total_ms += ms;
+ 	x1e_sleep_last_reason_val = reason;
++	if (reason == X1E_WAKE_ABORTED) {
++		x1e_sleep_aborts++;
++	}
+ 
+ 	if (reason == X1E_WAKE_IRQ) {
+ 		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (irq=%u, polls=%llu)\n",
+@@ -1153,6 +1210,25 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	return reason;
+ }
+ 
++int
++x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
++{
++	if (!os_atomic_cmpxchg(&x1e_entering, 0u, 1u, acquire)) {
++		return X1E_WAKE_ABORTED;
++	}
++	int reason = X1E_WAKE_ABORTED;
++	if (!os_atomic_load(&x1e_park_poisoned, acquire) &&
++	    !os_atomic_load(&x1e_parked, acquire)) {
++		reason = x1e_enter_once(quiesce, active);
++	} else {
++		os_atomic_store(&x1e_park_poisoned, 1u, release);
++		x1e_sleep_last_reason_val = reason;
++		x1e_sleep_aborts++;
++	}
++	os_atomic_store(&x1e_entering, 0u, release);
++	return reason;
++}
++
+ bool
+ x1e_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs)
+ {

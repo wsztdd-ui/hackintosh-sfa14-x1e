@@ -1,0 +1,307 @@
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index 7f31e97..952e58c 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -35,7 +35,7 @@
+  *   - Keyboard IRQ: TLMM GPIO 67  @ 0x0F143000 (active-low)
+  *   - Trackpad IRQ: TLMM GPIO 3   @ 0x0F103000 (active-low)
+  *   - Power key:    PMK8350 PON   @ SPMI v7 observer (0x0C400000 / 0x0C440000, PPID 0x013, reg 0x10 bit 7)
+- *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (refresh) / 0x1C850000 (control)
++ *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (control) / 0x1C850000 (refresh)
+  */
+ 
+ #include <arm64/x1e_s2idle.h>
+@@ -81,8 +81,8 @@ static bool x1e_sleep_opted;
+ #define X1E_PON_INT_RT_STS    0x10u
+ #define X1E_PON_KPDPWR_BIT    0x80u
+ 
+-#define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
+-#define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
++#define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL
++#define X1E_GWDT_CTRL_PHYS    0x1C840000ULL
+ 
+ static volatile int x1e_sleep_on = 0;
+ static uint32_t x1e_sleep_poll_ms = 50u;
+@@ -120,11 +120,13 @@ static uint64_t x1e_sleep_last_polls = 0ULL;
+ static uint64_t x1e_slept_abs = 0ULL;
+ static bool     x1e_slept_pending = false;
+ 
+-static bool          x1e_wdt_owned = false;
+-static uint32_t      x1e_wdt_saved_wcs = 0u;
+-static uint32_t      x1e_wdt_saved_wor = 0u;
+-static uint64_t      x1e_wdt_until = 0ULL;
+-static thread_call_t x1e_wdt_call = NULL;
++enum x1e_wdt_owner {
++	X1E_WDT_DISABLED, X1E_WDT_EXTERNAL, X1E_WDT_OWNED_SLEEP, X1E_WDT_OWNED_ESCORT
++};
++static uint32_t x1e_wdt_owner, x1e_wdt_gen, x1e_wdt_err, x1e_wdt_iidr;
++static uint32_t x1e_wdt_closing, x1e_wdt_saved_lo, x1e_wdt_saved_hi;
++static uint64_t x1e_wdt_until;
++static thread_call_t x1e_wdt_call;
+ 
+ static const char *const x1e_wake_names[] = {
+ 	"none",
+@@ -290,8 +292,13 @@ x1e_s2idle_hw_setup(void)
+ 		}
+ 	}
+ 
+-	x1e_gwdt_refresh = (volatile uint32_t *)ml_io_map(X1E_GWDT_REFRESH_PHYS, 0x1000u);
+-	x1e_gwdt_ctrl    = (volatile uint32_t *)ml_io_map(X1E_GWDT_CTRL_PHYS, 0x1000u);
++	if (x1e_sleep_wdt_en) {
++		x1e_gwdt_ctrl = (volatile uint32_t *)ml_io_map(X1E_GWDT_CTRL_PHYS, 0x1000u);
++		x1e_gwdt_refresh = (volatile uint32_t *)ml_io_map(X1E_GWDT_REFRESH_PHYS, 0x1000u);
++		if (x1e_gwdt_ctrl) {
++			os_atomic_store(&x1e_wdt_iidr, x1e_gwdt_ctrl[0xfccu / 4u], release);
++		}
++	}
+ 
+ 	printf("[x1e-sleep] hw ready: lid(gpio92)=%d kbd(gpio67)=%d tpad(gpio3)=%d pon_apid=%d gwdt=%d\n",
+ 	    x1e_read_tlmm_io(x1e_gpio92), x1e_read_tlmm_io(x1e_gpio67),
+@@ -301,75 +308,162 @@ x1e_s2idle_hw_setup(void)
+ 
+ /* ---- ARM SBSA GWDT suspend/resume guard ---- */
+ 
+-static void
+-x1e_gwdt_ping(void)
++#define X1E_WDT_PERIOD (19200000u * 45u)
++#define X1E_WDT_GET(name) os_atomic_load(&x1e_wdt_##name, acquire)
++#define X1E_WDT_SET(name, value) os_atomic_store(&x1e_wdt_##name, (uint32_t)(value), release)
++
++static bool
++x1e_wdt_fail(uint32_t owner, uint32_t error)
++{
++	X1E_WDT_SET(owner, owner);
++	X1E_WDT_SET(err, error);
++	return false;
++}
++
++static bool
++x1e_wdt_valid(void)
++{
++	uint32_t id = X1E_WDT_GET(iidr);
++	return id != 0 && id != 0xffffffffu && ((id >> 16) & 15u) <= 1u &&
++	       x1e_gwdt_ctrl[0xfccu / 4u] == id;
++}
++
++static bool
++x1e_wdt_v1(void)
++{
++	return ((X1E_WDT_GET(iidr) >> 16) & 15u) == 1u;
++}
++
++static bool
++x1e_wdt_period_ok(uint32_t lo, uint32_t hi)
++{
++	return x1e_gwdt_ctrl[2] == lo &&
++	       (!x1e_wdt_v1() || (x1e_gwdt_ctrl[3] & 0xffffu) == hi);
++}
++
++/* Only while disabled. Never touch WORU on v0 or replay WCS status bits. */
++static bool
++x1e_wdt_period(uint32_t lo, uint32_t hi)
+ {
+-	if (x1e_gwdt_refresh != NULL) {
+-		x1e_gwdt_refresh[0] = 1u;
++	if (!x1e_sleep_wdt_en || (x1e_gwdt_ctrl[0] & 1u)) {
++		return false;
++	}
++	x1e_gwdt_ctrl[2] = lo;
++	__builtin_arm_dsb(DSB_SY);
++	if (x1e_gwdt_ctrl[2] != lo) {
++		return false;
++	}
++	if (x1e_wdt_v1()) {
++		x1e_gwdt_ctrl[3] = hi;
+ 		__builtin_arm_dsb(DSB_SY);
+ 	}
++	return x1e_wdt_period_ok(lo, hi);
+ }
+ 
+-static void
+-x1e_gwdt_arm_for_sleep(void)
++static bool
++x1e_wdt_matches(void)
+ {
+-	if (!x1e_sleep_wdt_en || x1e_gwdt_refresh == NULL || x1e_gwdt_ctrl == NULL) {
+-		return;
++	return x1e_wdt_valid() && (x1e_gwdt_ctrl[0] & 1u) &&
++	       x1e_wdt_period_ok(X1E_WDT_PERIOD, 0);
++}
++
++static bool
++x1e_gwdt_ping(void)
++{
++	uint32_t owner = X1E_WDT_GET(owner);
++	if (!x1e_sleep_wdt_en || (owner != X1E_WDT_OWNED_SLEEP && owner != X1E_WDT_OWNED_ESCORT)) {
++		return false;
+ 	}
+-	uint32_t cur_wcs = x1e_gwdt_ctrl[0];
+-	uint32_t cur_wor = x1e_gwdt_ctrl[2];
+-	if ((cur_wcs & 1u) != 0u && cur_wor >= 19200000u * 45u) {
+-		/* User watchdog already armed with >= 45s stage; keep & ping it */
+-		x1e_wdt_owned = false;
+-		x1e_gwdt_ping();
+-		return;
++	if (!x1e_wdt_matches()) {
++		return x1e_wdt_fail(X1E_WDT_EXTERNAL, EIO);
+ 	}
+-	x1e_wdt_saved_wcs = cur_wcs;
+-	x1e_wdt_saved_wor = cur_wor;
+-	x1e_gwdt_ctrl[0] = 0u;
+-	__builtin_arm_dsb(DSB_SY);
+-	x1e_gwdt_ctrl[2] = 19200000u * 45u; /* 45s WS0 / 90s WS1 hard reset */
++	x1e_gwdt_refresh[0] = 1u;
+ 	__builtin_arm_dsb(DSB_SY);
++	return true;
++}
++
++/* Single sleep coordinator. Drain while still schedulable, before parking any CPU. */
++static bool
++x1e_gwdt_arm_for_sleep(void)
++{
++	if (!x1e_sleep_wdt_en || !x1e_wdt_call || !x1e_gwdt_ctrl || !x1e_gwdt_refresh) {
++		return x1e_wdt_fail(X1E_WDT_DISABLED, ENODEV);
++	}
++	X1E_WDT_SET(closing, 1);
++	(void)thread_call_cancel_wait(x1e_wdt_call);
++	/* A running tick may have passed its closing check just before cancellation. */
++	(void)thread_call_cancel_wait(x1e_wdt_call);
++	uint32_t gen = X1E_WDT_GET(gen) + 1u;
++	X1E_WDT_SET(gen, gen ? gen : 1u);
++	X1E_WDT_SET(err, 0);
++	if (!x1e_wdt_valid()) {
++		return x1e_wdt_fail(X1E_WDT_DISABLED, EIO);
++	}
++	if (X1E_WDT_GET(owner) == X1E_WDT_OWNED_ESCORT) {
++		/* Preserve the original disabled configuration across consecutive sleeps. */
++		X1E_WDT_SET(owner, X1E_WDT_OWNED_SLEEP);
++		return x1e_gwdt_ping();
++	}
++	if (x1e_gwdt_ctrl[0] & 1u) {
++		return x1e_wdt_fail(X1E_WDT_EXTERNAL, EBUSY);
++	}
++	x1e_wdt_saved_lo = x1e_gwdt_ctrl[2];
++	x1e_wdt_saved_hi = x1e_wdt_v1() ? x1e_gwdt_ctrl[3] & 0xffffu : 0u;
++	if (!x1e_wdt_period(X1E_WDT_PERIOD, 0)) {
++		return x1e_wdt_fail(X1E_WDT_DISABLED, EIO);
++	}
+ 	x1e_gwdt_ctrl[0] = 1u;
+ 	__builtin_arm_dsb(DSB_SY);
+-	x1e_gwdt_ping();
+-	x1e_wdt_owned = true;
++	X1E_WDT_SET(owner, X1E_WDT_OWNED_SLEEP);
++	return x1e_gwdt_ping();
+ }
+ 
+ static void
+-x1e_gwdt_post_wake_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++x1e_wdt_enqueue(uint32_t gen)
+ {
+-	if (!x1e_wdt_owned) {
++	uint64_t dl = 0;
++	clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
++	if (!X1E_WDT_GET(closing) && gen == X1E_WDT_GET(gen)) {
++		thread_call_enter1_delayed(x1e_wdt_call, (thread_call_param_t)(uintptr_t)gen, dl);
++	}
++}
++
++static void
++x1e_gwdt_post_wake_tick(thread_call_param_t p0 __unused, thread_call_param_t p1)
++{
++	uint32_t gen = (uint32_t)(uintptr_t)p1;
++	if (!x1e_sleep_wdt_en || X1E_WDT_GET(closing) || gen != X1E_WDT_GET(gen) ||
++	    X1E_WDT_GET(owner) != X1E_WDT_OWNED_ESCORT) {
+ 		return;
+ 	}
+-	x1e_gwdt_ping();
+ 	if (mach_absolute_time() < x1e_wdt_until) {
+-		uint64_t dl = 0;
+-		clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
+-		thread_call_enter_delayed(x1e_wdt_call, dl);
++		if (x1e_gwdt_ping()) {
++			x1e_wdt_enqueue(gen);
++		}
+ 		return;
+ 	}
+-	if (x1e_gwdt_ctrl != NULL) {
+-		x1e_gwdt_ctrl[0] = x1e_wdt_saved_wcs & ~1u;
+-		__builtin_arm_dsb(DSB_SY);
+-		x1e_gwdt_ctrl[2] = x1e_wdt_saved_wor;
+-		__builtin_arm_dsb(DSB_SY);
++	if (!x1e_wdt_matches()) {
++		(void)x1e_wdt_fail(X1E_WDT_EXTERNAL, EIO);
++		return;
++	}
++	x1e_gwdt_ctrl[0] = 0u;
++	__builtin_arm_dsb(DSB_SY);
++	X1E_WDT_SET(owner, X1E_WDT_DISABLED);
++	if (!x1e_wdt_period(x1e_wdt_saved_lo, x1e_wdt_saved_hi)) {
++		X1E_WDT_SET(err, EIO);
+ 	}
+-	x1e_wdt_owned = false;
+-	printf("[x1e-sleep] post-wake GWDT escort disarmed cleanly\n");
+ }
+ 
+ static void
+ x1e_gwdt_start_wake_escort(void)
+ {
+-	if (!x1e_wdt_owned || x1e_wdt_call == NULL) {
++	if (!x1e_sleep_wdt_en || X1E_WDT_GET(owner) != X1E_WDT_OWNED_SLEEP || !x1e_gwdt_ping()) {
+ 		return;
+ 	}
+-	x1e_gwdt_ping();
+ 	clock_interval_to_deadline(180, NSEC_PER_SEC, &x1e_wdt_until);
+-	uint64_t dl = 0;
+-	clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
+-	thread_call_enter_delayed(x1e_wdt_call, dl);
++	X1E_WDT_SET(owner, X1E_WDT_OWNED_ESCORT);
++	X1E_WDT_SET(closing, 0);
++	x1e_wdt_enqueue(X1E_WDT_GET(gen));
+ }
+ 
+ /* ---- Secondary CPU parking ---- */
+@@ -702,7 +796,9 @@ x1e_trace_format(char *buf, size_t len)
+ 	x1e_snapshot_lock();
+ 	snap = x1e_last;
+ 	x1e_snapshot_unlock();
+-	int n = snprintf(buf, len, "stage=%u count=%u", snap.stage, snap.count);
++	int n = snprintf(buf, len, "stage=%u count=%u gwdt=%u owner=%u gen=%u iidr=%#x err=%u",
++	    snap.stage, snap.count, x1e_sleep_wdt_en, X1E_WDT_GET(owner),
++	    X1E_WDT_GET(gen), X1E_WDT_GET(iidr), X1E_WDT_GET(err));
+ 	if (n < 0 || (size_t)n >= len) {
+ 		return 0;
+ 	}
+@@ -860,7 +956,19 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 
+ 	printf("[x1e-sleep] suspend %u enter (lid=%d kbd=%d tpad=%d max_s=%u poll=%u ms)\n",
+ 	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
+-	x1e_gwdt_arm_for_sleep();
++	if (!x1e_gwdt_arm_for_sleep()) {
++		x1e_sleep_aborts++;
++		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
++		if (x1e_diag_stage) {
++			x1e_diag_mark(54);
++			x1e_diag_dump();
++		}
++		printf("[x1e-sleep] GWDT unavailable owner=%u err=%u\n",
++		    X1E_WDT_GET(owner), X1E_WDT_GET(err));
++		thread_bind(prev);
++		thread_block(THREAD_CONTINUE_NULL);
++		return X1E_WAKE_ABORTED;
++	}
+ 
+ 	x1e_diag_mark(2);
+ 	/* 1. Park secondary CPUs */
+@@ -1119,8 +1227,10 @@ x1e_sleep_init(void)
+ 	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
+ 	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
+ 
+-	x1e_wdt_call = thread_call_allocate_with_options(
+-	    x1e_gwdt_post_wake_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
++	if (x1e_sleep_opted && x1e_sleep_wdt_en) {
++		x1e_wdt_call = thread_call_allocate_with_priority(
++		    x1e_gwdt_post_wake_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
++	}
+ 
+ 	if (x1e_diag_stage) {
+ 		printf("[x1e-bisect] boot stage=%u\n", x1e_diag_stage);

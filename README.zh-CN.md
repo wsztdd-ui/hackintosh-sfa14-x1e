@@ -14,7 +14,7 @@
 
 ---
 
-## 核心进展亮点（截至补丁 `0026e` 与 Metal `0020`，2026-12-30）
+## 核心进展亮点（截至补丁 `0027a` 与 Metal `0020`，2026-12-30）
 
 - **3.5mm 耳机孔（`WCD9385`）实机验收通过（`0023a` + HAL v2.1）**：开启 `x1e-hp=1` 后支持耳机播音、视频播放、连续 4 次热插拔闭环（`bad=0`、`err=0`、`misses=0`，CoreAudio 在 `Headphones + Headset Microphone` 与 `Built-in Audio` 间自动切换），且耳麦硬件 DMA 采音实测有信号（`peak=1215`）。
 - **100% 纯黑干净 `-v` 跑码开机（`0022b` + `0023b` + XNU `0053`）**：延迟原分辨率 VIG 切换至首帧 swap、清除 UEFI 残留显存色块，并去掉 XNU 副核黄橙色启动彩条——保留 `-v vc-text=1` 的同时彻底消除开机花屏。
@@ -22,7 +22,8 @@
 - **续航与低功耗 Tier-A/B + PCIe ASPM Stage 0（`0023d–g`、`0024a/b`、`0025a`）**：IOMFB 去 YUV（`0023d`）、NVMe 增量 klog + APST（`0023e`）、WCN7850 Wi-Fi 省电（`0023f`）、电池/负载时钟联动省电（`0024a`，`debug.x1e_saver` 自动联动 NVMe APST 与 Wi-Fi PS 并受 `0021` 温控封顶保护）、USB-C xHCI 真中断驱动（`0024b`，`usb-host1` INTID 387），以及只读 PCIe ASPM 能力采集（`0025a`，`wrCnt=0`）。
 - **内屏原生 120 Hz + DPU 零拷贝 `flip=2` + SoC 三档温控（`0018`–`0021`）+ Metal `0020`**：BOE `0x0a92` 原生 `2560×1600 @ 120.00 Hz`（`x1e-dpu-90hz=2`）、`flip=2`（`0` 回退 / `0` 欠载）、`debug.x1e_power_profile`（日常 `51–58.5°C` / `0 RPM` 停转）及 `NativeAdrenoMetalV2.bundle`（`e2472811…`）。
 - **独立双屏扩展实机通过 + 双屏稳定性修复（`0026a`–`0026e`）**：USB-C DP0 独立扩展（`x1e-ext=1`）已与内屏 120 Hz 共存点亮 `SKY 28U1` `2560×1440 @ 60 Hz`，**外屏鼠标零白闪**（`0026d`：`debug.x1e_ext_cursor_park=1`，`DMA_1` 停泊 + `CTL_1 fc=80002`），**UEFI 左上 `640×366` 黑块彻底消失**（`0026e`：`dpuClearStaleExternalCtls` 清掉残留 `CTL_4`，`stale=0x10`），无 GPU Hang（`X1EExternalUnderrun=No`、`Skips=0`、`WindowServer` ~1.3% CPU）。同时合入 PS8830 `0x85` + swing 错误传播 + EDID 面板上限 `1600`（`0026a`）、功耗档冷却/AC 修复（`0026b`）与按需双屏诊断环（`0026c`，普通槽不分配）。
-- **已知未完项（截至 `0026e`）**：双屏下仍有间歇性 `SID: 0x0 buffer: 0 not found` 日志突发（突发性，均值 ~1–2 行/秒，不致崩；`0026d`/`0026e` 后无 GPU Hang/欠载），USB-C DP0 音频未实现，PCIe ASPM 仍为 Stage 0 只读遥测，S2Idle 运行时二分（`xnu/0051`–`0052`）已合入并验过普通槽 `EPERM` 锁定，待专槽 `macos-test-sleep` 人工值守实测。`x1e-ext=1` 为可选（测试槽 `macos-test-ext`）；日常槽保持关闭 `x1e-sleep=1`。
+- **首次真实 S2Idle 休眠闭环 + ptrauth PM 修复（`xnu/0054`–`0056`、`0058`）**：`0058`（改编自 Tinnci PR #92 `0cef8ab`）修复 Linux clang `arm64e` 下 `OSMemberFunctionCast` 覆盖检测（`fPCDFunctionOverride=true`），恢复 `IOPMrootDomain::powerChangeDone()` 与 `IOCPUSleepKernel()`。`macos-test-sleep` 实机：Stage 1–3 PASS，Stage 4 保护退出于 `tag=44`（HPPIR1 pending，后续加有界等待复核），Stage 5 未测；**真实 Stage 0 S2Idle 实测休眠 188ms**，由 `last_irq=173`（WCN7850 `pcie@1c08000` `msi0`）唤醒，Wi-Fi `en0` 自动重连 0% loss，12 核、`SleepDisabled=1`、零 `.ips`；`0054` SBSA GWDT v1（`iidr=0x71010070`、`owner=3`、`gen=1→4`、`err=0`）。`0057` 为内部临时 `[x1e-pm]` 探针，不随版本发布。
+- **已知未完项（截至 `0027a`）**：下轮 `0027B` 主目标为上游 PR #196（WCN7850 MHI M3）+ PR #95（屏蔽 INTID 173），因为 Stage 0 在 188ms 被 `last_irq=173` 提前唤醒；Stage 4 `tag=44` 需加 HPPIR1 有界等待；关机/重启 `systemWillShutdown` 驱动 ACK 待实机验证。双屏 `SID: 0x0` 突发、USB-C DP0 音频、PCIe ASPM Stage 0 与 USB-A `@03100000` 开机枚举重试（5–8 次失败）仍待处理。ESP 菜单已精简为 5+2 项：`macos`（0026）、`macos-0016-fallback`、`macos-safe`、`macos-test`（0027）、`macos-test-sleep`（0027）、`exit`、`reset`。硬件备忘：`GPIO71` 为 SPI17 CS，`INTID 173` 为 WCN7850 `msi0`。
 
 ---
 
@@ -50,7 +51,7 @@
 | **内置摄像头** | Sunplus UVC `1bcf:28c4` 挂于 `usb_2`（`0x0A200000`，单中断控制器） | **正常工作** | 补丁 `0008`–`0016`（虚拟 3 中断 xHCI + 等时工作循环唤醒）；Photo Booth 1080p MJPEG 实测 `~31.8 fps`，`0` 解码丢帧 |
 | **USB-C 接口（`DP0` 外接显示 & USB 3.x）** | `usb_1_ss0`（`0x0A600000`）+ Parade `PS8830` 重定时器（`i2c3@0x08`） | **镜像 + 独立扩展可用** | USB：`0017` bulk-IN 修复 + `0024b` 真中断驱动（`INTID 387`，`waiting for interrupts`）。DP0 镜像：`0022a` LTTPR（`HBR1 2.7G×4` / `HBR2 5.4G×4`）+ `0024d/e/f` 活时钟清 `0x8001` 与安全 `parkD` 释放已验。**DP0 独立扩展（`0024c`+`0025b`+`0026d`+`0026e`，`x1e-ext=1`）**：实机已验证 `SKY 28U1` `2560×1440@60`（`vig=1`、`Mirror: Off`）——`0026d` 光标停泊消除白闪（`debug.x1e_ext_cursor_park=1`、`DMA_1` 停泊、`CTL_1 fc=80002`），`0026e` 清 UEFI 残留 `CTL_4`（`stale=0x10`）消除 `640×366` 黑块；`X1EExternalUnderrun=No`、`Skips=0`、无 GPU Hang。已知：间歇性非致命 `SID: 0x0` 日志突发、无 DP 音频 |
 | **指纹识别** | Realtek USB 2.0 片上匹配（`3274:9003`） | **原型可用（CLI）** | macOS 正常枚举；用户态 `libusb` CLI 已在真机通过 0 号指纹槽匹配（`rc=0`）与错手指拦截（`rc=1`）；诊断版 PAM 原型已编好。骁龙平台无原生 SEP，无法实现原生 Touch ID |
-| **睡眠 / S2Idle** | `machdep.x1e_sleep`（`0038` + `xnu/0051`–`0052`） | **排查中（日常默认禁用）** | 已测明硬件唤醒源（合盖 GPIO92、键盘 GPIO67、触控板 GPIO3、PMIC 电源键）；`xnu/0052` 新增运行时 Stage 1–5 二分与 GICv3 PPI 27 WFI 探针（仅 `macos-test-sleep` 专槽）并强制普通槽 `EPERM` 锁定（已验）；日常槽保持 `SleepDisabled=1` |
+| **睡眠 / S2Idle** | `machdep.x1e_sleep`（`0038` + `xnu/0051`–`0056`、`0058`） | **首次真实 S2Idle 闭环（测试槽；日常槽禁用）** | `0058` ptrauth 覆盖修复恢复 `powerChangeDone()`/`IOCPUSleepKernel()`；`0054` SBSA GWDT v1（`0x1C840000` control / `0x1C850000` refresh，`iidr=0x71010070`）、`0055` park 状态机、`0056` sysctl 卫生。实机：Stage 1–3 PASS、Stage 4 保护退出 `tag=44`、Stage 5 未测；真实 Stage 0 休眠 188ms 由 `last_irq=173` 唤醒；`owner=3 gen=1→4 err=0`，日常槽保持 `SleepDisabled=1` |
 | **硬件虚拟化** | EL2 / `kern.hv_support` | **不支持** | Gunyah Hypervisor 占用 EL2，XNU 运行于 EL1 |
 
 ---
@@ -66,13 +67,13 @@
 - `0024a`–`0024f` — Tier-B 电池/负载时钟省电联动（`0024a`，已合入头文件顺序勘误）、USB 真中断 Phase 1（`0024b`）、实验性外屏独立扩展（`0024c`）、DP0 活时钟 `DP_SW_RESET` 与全指纹诊断（`0024d`）、`park` 门控前读回修复 AHB 挂起（`0024e`）与 `ctrl=13` 250 ms 沉定/复验窗（`0024f`，已合入编译勘误）
 - `0025a`–`0025b` — **PCIe ASPM Stage 0 纯只读能力诊断**（`0025a`：`debug.x1e_nvme_aspm_ro` / `debug.x1e_wifi_aspm_ro`，零 MMIO 写入）与单管 `VIG_3` SKY 28U1 独立扩展基础（`0025b`，经 `0026d`/`0026e` 修复后独立双屏可用）
 - `0026a`–`0026e` — DP0 PS8830 `0x85` + swing 错误传播 + EDID 面板上限 `1600`（`0026a`）、功耗档冷却/AC 修复（`0026b`）、按需双屏诊断环（`0026c`）、外屏光标 `DMA_1` 停泊（`0026d`，`debug.x1e_ext_cursor_park`）、残留 CTL 清理与全量 `ctl0..ctl5` dump（`0026e`，`stale=0x%x`）
-- `patches/xnu/0051`–`0053` — S2Idle 四阶段二分（`0051`）、运行时 Stage 1–5 二分 + GICv3 PPI 27 WFI + 普通槽 `EPERM` 锁定（`0052`），以及去除 XNU 副核开机黄橙彩条（`0053`）
+- `patches/xnu/0051`–`0056`、`0058` — S2Idle 二分（`0051`–`0052`）、纯黑副核启动条去除（`0053`）、GWDT v1 基址/所有权（`0054`）、park 状态机（`0055`）、sysctl 卫生（`0056`）与 ptrauth PM 覆盖检查（`0058`，改编自 Tinnci PR #92 `0cef8ab`）。`0057`（临时 `[x1e-pm]` 探针）仅内部使用，未发版
 
 各版本完整验证数据与已部署 KC/Metal 哈希见 **[docs/PATCHES.md](docs/PATCHES.md)**；任务清单与路线图见 **[TASKS.md](TASKS.md)**。
 
 ### 工具、应用与文档
 
-- [scripts/apply-patches.sh](scripts/apply-patches.sh) — 一键幂等应用全部 41 个 KC 补丁（`0001`–`0026e`）+ 5 个 XNU 补丁（`0012`/`0014`/`0051`–`0053`），SHA256 补丁状态清单、`build/**/ArmCpu.cpp` 扫描与启动参数校验
+- [scripts/apply-patches.sh](scripts/apply-patches.sh) — 一键幂等应用全部 41 个 KC 补丁（`0001`–`0026e`）+ 9 个 XNU 补丁（`0012`/`0014`/`0051`–`0056`/`0058`）+ 1 个 ath12k 参考补丁，SHA256 补丁状态清单、`build/**/ArmCpu.cpp` 扫描与启动参数校验
 - [apps/SFA14Control](apps/SFA14Control) — 原生 SwiftUI 控制面板 v1.2.0（简体中文；并发读写 stdout/stderr、后台串行快照刷新、CPU 功耗档位 + `debug.x1e_saver` + 运行时电池限充 + `0021`–`0025a` sysctl 面板、管理员参数白名单；`build.sh` 预检 + `SFA14_SIGN_IDENTITY`）
 - [LICENSE](LICENSE)（MIT）、[NOTICE](NOTICE)、[.github/workflows/ci.yml](.github/workflows/ci.yml) — 许可/声明与 shell/补丁序列 + 干净基线应用 CI
 - [scripts/patch-mac-img-data.sh](scripts/patch-mac-img-data.sh) / [scripts/install-metal-bundles.sh](scripts/install-metal-bundles.sh) / [scripts/post-install-macos.sh](scripts/post-install-macos.sh) — 离线 `mac.img` 修补、Metal 驱动安装与 macOS 初始化脚本
